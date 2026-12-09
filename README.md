@@ -86,6 +86,7 @@ Everything below the interface is a set of services with no interface of their o
 | Events | Topics any thread can post to; views subscribe and are woken on the window's thread |
 | Incidents | A structured log (`bin\incidents.jsonl`) written by its own thread, never blocking the caller |
 | Fault isolation | Each part is a component: a crash in one leaves a dump and an incident, and stops only that part |
+| Latency compensation | When every signal of a live graph arrives and how long each must wait so that what meets lines up, adding no more delay than the meeting needs. Policies as for the buses (coordinated, fast: never waits nor makes others wait, delayed by a set time) and sync groups (a scene's picture and sound delivered together). One pass, linear: 0.04 ms for 1 000 nodes, 0.8 ms for 10 000, 27 ms for 100 000 (`build\gr_latbench.exe`, which also checks a production worked by hand) |
 | Budgets | Deadlines per task (a frame, a pass), with misses counted and reported |
 | Selection | What the operator has selected, one thing Greedy-wide; browsers set it, Properties shows it, a change is an event |
 | Settings | Per workspace (`-workspace <name>`): each position (playout, ingest...) keeps its own panels and choices |
