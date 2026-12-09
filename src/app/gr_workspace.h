@@ -1,14 +1,19 @@
 #ifndef GR_WORKSPACE_H
 #define GR_WORKSPACE_H
 
-/* The workspace: where the panels are. Panels live in groups (tabs); a group is docked on the left or
-   the right of the main window or floats in a window of its own, as in image and video editors:
-   - a tab or a group's header dragged out of the main window floats it under the cursor;
-   - a floating window dragged near either edge of the main window docks there (a highlight shows
-     where), joining the group already docked on that side as more tabs;
-   - a tab dragged out of a floating group takes that panel into a window of its own.
-   Where every panel was (side, window position, size, tab order, which tab is shown) is kept in the
-   workspace settings, so the next start and the next opening of a panel put it back.
+/* The workspace: where the panels are, as in video and image editors. Panels live in groups (tabs).
+   The main window has four zones: left, right, bottom (between the sides) and center (what is left).
+   Each zone holds a stack of groups (top to bottom; the bottom zone left to right), each group with
+   its own tabs; a group can also float in a window of its own, anywhere.
+   - A tab or a group's header dragged out of the main window floats it under the cursor.
+   - A floating window dragged over the main window shows where it would dock, and docks there when
+     let go: on a group's header, as more tabs of it; near a group's top or bottom edge (left or right
+     in the bottom zone), as a new group above or below it; near an edge of the main window, into
+     that zone when it is empty; on the target in the middle, into the center. Anywhere else it just
+     moves, and with Ctrl held it never docks.
+   - A tab dragged out of a floating group takes that panel into a window of its own.
+   Where every panel was (zone, place in the stack, share of it, window, tab order, which tab is
+   shown) is kept in the workspace settings, so the next start and the next opening put it back.
 
    The workspace knows panels only as GrPanel: what a panel shows is its own business. */
 
@@ -31,18 +36,41 @@ typedef struct GrWsGroup GrWsGroup;
 typedef struct GrWsPanel {
     GrPanel* panel;
     GrPlace  place;             /* where it goes when it opens */
+    GrPlace  home;              /* the zone it was last docked in: where its dock button sends it */
     RECT     float_rect;        /* its window, when it floats */
-    int      key;               /* panels with the same key float together */
+    int      key;               /* panels with the same key open in the same group */
+    int      slot;              /* docked: its group's place in the zone's stack */
+    float    weight;            /* docked: its group's share of the stack */
 } GrWsPanel;
+
+#define GR_WS_ZONES 4           /* GR_PLACE_LEFT .. GR_PLACE_CENTER */
+
+typedef struct GrWsZone {
+    GR_VEC(GrWsGroup*) groups;  /* left, right, center: top to bottom; bottom: left to right */
+    float   size_dip;           /* left, right: width; bottom: height (kept while it is empty) */
+    GrRectF rect;               /* from the last layout; empty while the zone is */
+} GrWsZone;
+
+/* A line between parts that is dragged: a zone's inner edge (index -1) or the line after group i */
+typedef struct GrWsSplit { int zone, index; } GrWsSplit;
+
+typedef enum GrWsDropKind { GR_WS_DROP_NONE, GR_WS_DROP_TABS, GR_WS_DROP_BEFORE, GR_WS_DROP_AFTER, GR_WS_DROP_ZONE } GrWsDropKind;
+typedef struct GrWsDrop {
+    GrWsDropKind kind;
+    int          zone, index;   /* the zone, and the group it joins or goes beside */
+    GrRectF      show;          /* where it would go */
+} GrWsDrop;
 
 typedef struct GrWorkspace {
     GrWsHost         host;
     GR_VEC(GrWsPanel) panels;
-    GrWsGroup*       side[2];               /* docked: [0] left, [1] right */
+    GrWsZone         zone[GR_WS_ZONES];
     GR_VEC(GrWsGroup*) floats;
-    float            side_w[2];             /* DIP, kept while a side is empty */
     GrRectF          area;                  /* where docked groups go, from the last layout */
-    int              preview;               /* a floating group would dock here: -1 left, 1 right */
+    GrRectF          work;                  /* what is left: empty when the center holds groups */
+    GrRectF          target;                /* the center's target, shown while a window is dragged */
+    GrWsDrop         drop;                  /* where the window dragged now would dock */
+    bool             dragging;              /* a floating window is being moved */
     bool             active, reduced_motion;
     int              next_key;
     /* What the mouse is doing in the main window */
@@ -51,7 +79,9 @@ typedef struct GrWorkspace {
     int              press_tab;
     bool             header_down;
     float            press_x, press_y;
-    GrWsGroup*       sizing;                /* its splitter is dragged */
+    bool             sizing, split_hot;     /* a line is dragged; the mouse is over one */
+    GrWsSplit        split, hot_split;
+    float            split_offset;          /* the mouse minus the line when the drag began */
     GrWsGroup*       body;                  /* a press in its body goes on */
     GrPanel*         focus;                 /* takes the keyboard in the main window */
 } GrWorkspace;
@@ -64,7 +94,8 @@ bool     gr_ws_is_open(const GrWorkspace* ws, const GrPanel* p);
 void     gr_ws_restore(GrWorkspace* ws);         /* from the settings */
 void     gr_ws_save(GrWorkspace* ws);            /* into the settings */
 
-/* The main window: lay the docked groups out in `area`; returns what is left for the work */
+/* The main window: lay the docked groups out in `area`; returns what is left for the work (empty when
+   the center holds groups) */
 GrRectF  gr_ws_layout(GrWorkspace* ws, GrUi* ui, GrRectF area);
 void     gr_ws_draw(GrWorkspace* ws, GrUi* ui);
 /* Input in the main window's client area; true: the workspace took it */

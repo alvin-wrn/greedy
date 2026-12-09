@@ -3,35 +3,20 @@
 
 void gr_dock_init(GrDock* d) {
     memset(d, 0, sizeof(*d));
-    d->width_dip = GR_PANEL_W;
     d->hover_tab = -1;
 }
 
-static float clamp_width(const GrUi* ui, float px, GrRectF area) {
-    const float lo = gr_px(ui, GR_PANEL_MIN_W);
-    const float hi = fmaxf(lo, roundf(area.w * 0.45f));
-    return GR_CLAMP(px, lo, hi);
-}
-
-float gr_dock_width(const GrDock* d, const GrUi* ui, GrRectF area) {
-    return clamp_width(ui, roundf(d->width_dip * ui->scale), area);
-}
-
-void gr_dock_layout(GrDock* d, GrUi* ui, GrRectF area) {
-    const float w = d->floating ? area.w : gr_dock_width(d, ui, area);
-    const float hh = gr_px(ui, GR_PANEL_HEADER_H);
-    d->rect = (GrRectF){ d->left || d->floating ? area.x : area.x + area.w - w, area.y, w, area.h };
-    d->header = (GrRectF){ d->rect.x, d->rect.y, w, hh };
-    d->body = (GrRectF){ d->rect.x, d->rect.y + hh, w, fmaxf(0.0f, area.h - hh) };
+void gr_dock_layout(GrDock* d, GrUi* ui, GrRectF r) {
+    const float hh = fminf(gr_px(ui, GR_PANEL_HEADER_H), r.h);
+    d->rect = r;
+    d->header = (GrRectF){ r.x, r.y, r.w, hh };
+    d->body = (GrRectF){ r.x, r.y + hh, r.w, fmaxf(0.0f, r.h - hh) };
     const float cb = gr_px(ui, 24.0f);
-    d->close = (GrRectF){ d->rect.x + w - cb - gr_px(ui, 4.0f), d->rect.y + roundf((hh - cb) * 0.5f), cb, cb };
+    d->close = (GrRectF){ r.x + r.w - cb - gr_px(ui, 4.0f), r.y + roundf((hh - cb) * 0.5f), cb, cb };
     d->aux = (GrRectF){ d->close.x - cb - gr_px(ui, 2.0f), d->close.y, cb, cb };
-    const float grip = gr_px(ui, 3.0f);
-    const float edge = d->left ? d->rect.x + w : d->rect.x;      /* the side that faces the work */
-    d->splitter = d->floating ? (GrRectF){ 0, 0, 0, 0 } : (GrRectF){ edge - grip, d->rect.y, grip * 2.0f, area.h };
     /* Tabs from the left; when they don't fit, an equal share each, names cut short */
     GrFont* f = gr_font_get(ui->fonts, GR_FONT_UI, 600, GR_LABEL_PX * ui->scale);
-    const float x0 = d->rect.x + gr_px(ui, 4.0f), room = fmaxf(0.0f, d->aux.x - gr_px(ui, 4.0f) - x0);
+    const float x0 = r.x + gr_px(ui, 4.0f), room = fmaxf(0.0f, d->aux.x - gr_px(ui, 4.0f) - x0);
     const int n = GR_CLAMP(d->tabs, 0, GR_DOCK_TABS);
     float nat[GR_DOCK_TABS], want = 0.0f;
     for (int i = 0; i < n; ++i) {
@@ -41,14 +26,14 @@ void gr_dock_layout(GrDock* d, GrUi* ui, GrRectF area) {
     float x = x0;
     for (int i = 0; i < n; ++i) {
         const float tw = want <= room ? nat[i] : floorf(room / (float)n);
-        d->tab[i] = (GrRectF){ x, d->rect.y, tw, hh };
+        d->tab[i] = (GrRectF){ x, r.y, tw, hh };
         x += tw;
     }
 }
 
 GrDockHit gr_dock_hit(const GrDock* d, float x, float y, int* tab) {
     if (tab) *tab = -1;
-    if (gr_rectf_has(d->splitter, x, y)) return GR_DOCK_SPLITTER;
+    if (!gr_rectf_has(d->rect, x, y)) return GR_DOCK_NONE;
     if (gr_rectf_has(d->close, x, y)) return GR_DOCK_CLOSE;
     if (gr_rectf_has(d->aux, x, y)) return GR_DOCK_AUX;
     for (int i = 0; i < GR_CLAMP(d->tabs, 0, GR_DOCK_TABS); ++i)
@@ -62,11 +47,6 @@ void gr_dock_draw(const GrDock* d, GrUi* ui) {
     GrCanvas* c = ui->canvas;
     const float line = fmaxf(1.0f, gr_px(ui, 1.0f));
     if (gr_canvas_visible(c, d->body)) gr_canvas_rect(c, d->body, GR_C_PANEL, 0.0f);
-    const bool lit = d->hover == GR_DOCK_SPLITTER || d->dragging;
-    if (!d->floating) {
-        const GrRectF e = { d->left ? d->rect.x + d->rect.w - (lit ? line * 2.0f : line) : d->rect.x, d->rect.y, lit ? line * 2.0f : line, d->rect.h };
-        if (gr_canvas_visible(c, e)) gr_canvas_rect(c, e, lit ? GR_C_ACCENT : GR_C_LINE, 0.0f);
-    }
     if (!gr_canvas_visible(c, d->header)) return;
     gr_canvas_rect(c, d->header, GR_C_PANEL, 0.0f);
     gr_canvas_rect(c, (GrRectF){ d->header.x, d->header.y + d->header.h - line, d->header.w, line }, GR_C_LINE, 0.0f);
@@ -95,15 +75,4 @@ void gr_dock_draw(const GrDock* d, GrUi* ui) {
             gr_canvas_mask(c, (int)(b[i].r.x + roundf((b[i].r.w - (float)px) * 0.5f)), (int)(b[i].r.y + roundf((b[i].r.h - (float)px) * 0.5f)),
                            s, hot ? GR_C_TEXT : GR_C_TEXT_DIM);
     }
-}
-
-void gr_dock_chrome(const GrDock* d, GrRectF out[2]) {
-    out[0] = d->header;
-    out[1] = d->floating ? (GrRectF){ 0, 0, 0, 0 } : (GrRectF){ d->splitter.x, d->rect.y, d->splitter.w, d->rect.h };
-}
-
-void gr_dock_drag(GrDock* d, const GrUi* ui, float mouse_x, GrRectF area) {
-    const float edge = mouse_x - d->drag_offset;
-    const float w = clamp_width(ui, d->left ? edge - area.x : area.x + area.w - edge, area);
-    d->width_dip = w / ui->scale;
 }

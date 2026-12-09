@@ -48,8 +48,9 @@ It grew out of [RATA](https://github.com/alvin-wrn/rata), my audiovisual playgro
 ## Menus and panels
 
 - **Menus in the title bar**, after the logo: File, View, Window and Help. They open with a click, slide from one to the next as the mouse moves along the bar, and work from the keyboard too: Alt or F10 opens File, Alt plus a letter opens that menu, arrows move, Enter chooses, Esc closes.
-- **Panels dock or float**, as in the big editing suites. Drag a docked panel by its header to pull it out into a window of its own; drag that window near the left or right edge of the main window to dock it there again (the spot lights up before you let go). A double click on its header, or the button beside its ✕, does the same in one step.
-- **Docked**, a panel's inner edge is dragged to make it wider (up to 60% of the window). **Floating**, it is resized from every edge, stays above the main window and minimises with it. Closed, it reopens where it was.
+- **Four zones, stacks of tab groups**, as in the big editing suites: left, right, bottom (between the sides) and center. Each zone holds a stack of groups (the bottom one side by side), and each group has its own tabs, with no limit on how many.
+- **Panels dock or float.** Drag a tab or a group's header out to pull it into a window of its own, which can go anywhere. Dragged over the main window it turns see-through and shows where it would go: on a group's header it joins its tabs; near a group's top or bottom edge (left or right in the bottom zone) it becomes a new group above or below; near an edge of the main window it opens that zone; on the target in the middle it takes the center. Anywhere else it just floats, and with Ctrl held it never docks. The button beside its ✕ sends it back to the zone it came from, or out again.
+- **Every line between parts is dragged:** a zone's inner edge, and the line between two groups of a stack. **Floating**, a window is resized from every edge, stays above the main window and minimises with it. Closed, a panel reopens where it was, and the whole arrangement comes back with the workspace.
 - A floating panel draws with the main window's device, shaders, atlas and caches into a surface of its own, and redraws only what changed, like the main window.
 
 ## The core

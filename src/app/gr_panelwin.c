@@ -284,6 +284,11 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             break;
 
         case WM_MOVING: {
+            if (!p->moved) {
+                /* Seen through while it is dragged, so what lies under it (where it would dock) shows */
+                SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) | WS_EX_LAYERED);
+                SetLayeredWindowAttributes(h, 0, 150, LWA_ALPHA);
+            }
             p->moved = true;
             POINT c;
             GetCursorPos(&c);
@@ -293,6 +298,7 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_EXITSIZEMOVE: {
             p->moving = false;
             if (p->moved) {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & ~(LONG_PTR)WS_EX_LAYERED);
                 p->moved = false;
                 POINT c;
                 GetCursorPos(&c);
@@ -383,7 +389,6 @@ bool gr_panelwin_open(GrPanelWin* p, const GrPanelHost* host, GrGroup* g, HWND o
     p->active = true;
     p->tab_down = -1;
     g->dock.hover = g->dock.press = GR_DOCK_NONE;
-    g->dock.dragging = false;
     const GrPanel* first = gr_group_panel(g);
     /* A tool window owned by the main one: above it, minimised with it, not on the taskbar */
     HWND h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, kClass, first ? first->title : L"Panel",
