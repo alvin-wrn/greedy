@@ -49,7 +49,7 @@ It grew out of [RATA](https://github.com/alvin-wrn/rata), my audiovisual playgro
 
 - **Menus in the title bar**, after the logo: File, View, Window and Help. They open with a click, slide from one to the next as the mouse moves along the bar, and work from the keyboard too: Alt or F10 opens File, Alt plus a letter opens that menu, arrows move, Enter chooses, Esc closes.
 - **Four zones, stacks of tab groups**, as in the big editing suites: left, right, bottom and center. Each bottom corner belongs to the bottom zone (it runs under that side: room for timelines) or to the side (it runs the whole height), each on its own: where the two lines meet, a handle shows under the mouse, and a click hands the corner over. Nothing is undocked; the choice is kept with the workspace. Each zone holds a stack of groups (the bottom one side by side), and each group has its own tabs, with no limit on how many.
-- **Panels use the room they get.** The I/O Browser puts a bus's editor beside the list when the panel is wide enough, under it otherwise.
+- **One selection, one Properties panel.** What is selected in any browser (a bus, a device, a file) is Greedy's selection, and **Window › Properties** (Ctrl+Shift+R) shows everything about it. It works like a tool's details panel: the browsers stay lists, and editing happens in one place. Its sections fold and stay folded. Selecting a Greedy bus brings Properties up.
 - **Panels dock or float.** Drag a tab or a group's header out to pull it into a window of its own, which can go anywhere. Dragged over the main window it turns see-through and shows where it would go: on a group's header it joins its tabs; near a group's top or bottom edge (left or right in the bottom zone) it becomes a new group above or below; near an edge of the main window it opens that zone; on the target in the middle it takes the center. Anywhere else it just floats, and with Ctrl held it never docks. The button beside its ✕ sends it back to the zone it came from, or out again.
 - **Every line between parts is dragged:** a zone's inner edge, and the line between two groups of a stack. **Floating**, a window is resized from every edge, stays above the main window and minimises with it. Closed, a panel reopens where it was, and the whole arrangement comes back with the workspace.
 - A floating panel draws with the main window's device, shaders, atlas and caches into a surface of its own, and redraws only what changed, like the main window.
@@ -87,6 +87,7 @@ Everything below the interface is a set of services with no interface of their o
 | Incidents | A structured log (`bin\incidents.jsonl`) written by its own thread, never blocking the caller |
 | Fault isolation | Each part is a component: a crash in one leaves a dump and an incident, and stops only that part |
 | Budgets | Deadlines per task (a frame, a pass), with misses counted and reported |
+| Selection | What the operator has selected, one thing Greedy-wide; browsers set it, Properties shows it, a change is an event |
 | Settings | Per workspace (`-workspace <name>`): each position (playout, ingest...) keeps its own panels and choices |
 
 ## I/O Browser
@@ -95,7 +96,7 @@ Everything below the interface is a set of services with no interface of their o
 
 | Tab | Sections |
 |---|---|
-| ASIO | Greedy's buses (made and edited here) and every ASIO driver installed, 64- and 32-bit |
+| ASIO | Greedy's buses (made here, edited in Properties) and every ASIO driver installed, 64- and 32-bit |
 | Audio | Inputs, outputs, system loopbacks (what each output plays) and app loopbacks (what each application plays), with background apps (tray apps, helpers: no window on the taskbar) apart from open ones |
 | Video | Screens, windows, cameras |
 
@@ -130,7 +131,12 @@ Each Greedy bus is an ASIO driver of its own ("Greedy Bus 1", "Greedy Bus 2"...)
 - **Coordinated, fastest or delayed.** Lining things up is a choice per bus: coordinated (its margins follow the coordinator), fastest (smallest margins, left out of the compensation), or held back on purpose by a set time. The program's audio thread priority is set per bus too.
 - **Live changes.** Settings apply at once; a program is asked to reset only when it has to reopen (channels, format, buffer, rate, access).
 - **Before Greedy starts.** Settings are kept in the registry, so a program can open a bus while Greedy isn't running (it gets silence and its own clock until Greedy comes up). The control panel button in any program opens Greedy on that bus.
-- **Visible per program.** The editor lists the programs on the bus with their rate, buffer, latencies and dropouts, a meter each, and a meter for every channel.
+- **Edited in Properties.** Select a bus and Properties shows its whole editor, section by section:
+  - channels, access, format and timing;
+  - **what the timing makes**: each margin, any deliberate hold, and the round trip at the bus's buffer (two buffers plus both margins, the same figure the bench measures);
+  - the programs on the bus with their rate, buffer, latencies and dropouts, a meter each;
+  - a meter for every channel;
+  - **the transport's health**, refreshed every second: the service's work per pass, the share of its passes that came late, and its worst gap against the margins, flagged when the margins no longer hold it.
 - **Listing a bus as an ASIO driver** needs an administrator once per change: Greedy asks Windows with one prompt and does that one step elevated. 64- and 32-bit drivers are built and listed together.
 
 **How the signal travels.** Rings between Greedy and programs are laid out in blocks of 64 samples with every channel side by side, so a pass over all channels is one sequential sweep of memory. Each ring also carries the **peak of every channel's run of every block**, written by whoever writes the ring as it copies (the data is in its cache then). A zero peak is silence, so silence is neither written nor read: meters take one number per 64 samples, and the mix skips silent channels outright. With hundreds of channels, most are silent at any moment, so the cost follows what sounds, not what is open. The send is written straight into the ring for channels that are sounding and through a small cached scratch for the rest, so a channel that starts to sound costs one copy and a silent one costs nothing. Sample conversions (32-bit integer both ways) and the copies, sums and peaks are SSE2. Settings are written to the registry outside the lock the service takes every millisecond, so editing a bus never stalls it.
@@ -214,7 +220,7 @@ src/
   io/     live device, loopback, screen, window and camera detection
   media/  the file tree behind the Media Browser, the Preview's sources (screens, windows, cameras, video, image and audio files, audio and its waveform history)
   asio/   Greedy's buses: the driver DLL, the bus service, the sample-rate converter
-  ui/     theme, icons, widgets, title bar, menus, docked panels, status bar, the browsers', Preview's and monitor's views, the bus wiring
+  ui/     theme, icons, widgets, title bar, menus, docked panels, status bar, the browsers', Preview's, Properties' and monitor's views, the bus wiring
   app/    start-up, the frameless window, floating panel windows, the loop
 res/      manifest and resources
 tools/    gr_mkicon: builds greedy.ico from the logo with the app's own rasteriser

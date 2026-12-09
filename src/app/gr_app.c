@@ -22,6 +22,8 @@
 #include "ui/gr_io_panel.h"
 #include "ui/gr_media_panel.h"
 #include "ui/gr_preview_panel.h"
+#include "ui/gr_props_panel.h"
+#include "base/gr_select.h"
 #include "media/gr_preview.h"
 #include "ui/gr_menu.h"
 #include "ui/gr_perfmon_panel.h"
@@ -53,7 +55,7 @@ typedef struct MenuDef { const wchar_t* title; wchar_t mnemonic; const char* cmd
 static const MenuDef kMenuDefs[] = {
     { L"File",   L'f', { "app.exit" } },
     { L"View",   L'v', { "view.statusbar" } },
-    { L"Window", L'w', { "window.io_browser", "window.media_browser", "window.preview", "-", "window.perfmon" } },
+    { L"Window", L'w', { "window.io_browser", "window.media_browser", "window.preview", "window.properties", "-", "window.perfmon" } },
     { L"Help",   L'h', { "help.log", "help.incidents", "-", "help.website" } },
 };
 
@@ -84,6 +86,8 @@ typedef struct App {
     UINT          show_bus_msg;            /* a bus driver's control panel asking for its bus */
     GrPanel*      media_panel;
     GrPanel*      preview_panel;
+    GrPanel*      props_panel;
+    uint32_t      sel_shown;               /* the last selection that brought Properties up */
     GrRectF       work_r, status_r, dock_area;   /* layout, pixels */
     bool          mouse_tracking;
     GrCpuMark     cpu_mark;                      /* the window thread's share per processor */
@@ -524,15 +528,35 @@ static bool chk_io(void* ctx)    { App* a = (App*)ctx; return a->io_panel && gr_
 static bool chk_media(void* ctx) { App* a = (App*)ctx; return a->media_panel && gr_ws_is_open(&a->ws, a->media_panel); }
 static void cmd_preview(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ctx, ((App*)ctx)->preview_panel); }
 static bool chk_preview(void* ctx) { App* a = (App*)ctx; return a->preview_panel && gr_ws_is_open(&a->ws, a->preview_panel); }
+static void cmd_props(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ctx, ((App*)ctx)->props_panel); }
+static bool chk_props(void* ctx) { App* a = (App*)ctx; return a->props_panel && gr_ws_is_open(&a->ws, a->props_panel); }
+/* A Greedy bus selected: Properties is where it is edited, so it comes up (once per selection) */
+static void on_selection(void* ctx, const GrEvent* e) {
+    App* a = (App*)ctx;
+    GrResInfo r;
+    if (e->a != GR_SEL_RESOURCE || !a->props_panel || !gr_res_get((GrResId)e->b, &r) || r.kind != GR_RES_ASIO_BUS) return;
+    const uint32_t seq = gr_selection().seq;
+    if (seq == a->sel_shown) return;
+    a->sel_shown = seq;
+    gr_ws_open(&a->ws, a->props_panel, true);
+}
 /* Something was sent to the Preview: it opens, or comes to the front of its group */
 static void on_preview_source(void* ctx, const GrEvent* e) {
     App* a = (App*)ctx;
     if (e->a == GR_PREVIEW_SOURCE && a->preview_panel) gr_ws_open(&a->ws, a->preview_panel, true);
 }
 
-/* Buses: made and listed here, edited in the I/O Browser */
-static void show_buses(App* a) {
+/* Buses: made here, listed in the I/O Browser, edited in Properties. bus >= 0: that one is selected. front: asked
+   from outside (a driver's control panel), so Greedy comes to the front; never when the operator is already in it */
+static void show_buses(App* a, int bus, bool front) {
     if (a->io_panel && !gr_ws_is_open(&a->ws, a->io_panel)) gr_ws_open(&a->ws, a->io_panel, true);
+    if (bus >= 0) {
+        static GrResInfo list[GR_BUS_MAX];
+        const int n = GR_MIN(gr_res_list(GR_RES_ASIO_BUS, list, GR_BUS_MAX, false), GR_BUS_MAX);
+        for (int i = 0; i < n; ++i) if (list[i].ext == (uint64_t)bus) { gr_select_resource(list[i].id); break; }
+        if (a->props_panel) gr_ws_open(&a->ws, a->props_panel, true);
+    }
+    if (!front) return;
     if (IsIconic(a->hwnd)) ShowWindow(a->hwnd, SW_RESTORE);
     SetForegroundWindow(a->hwnd);
 }
@@ -540,7 +564,7 @@ static void cmd_bus_add(void* ctx, int64_t arg) {
     (void)arg;
     const int n = gr_bus_add(NULL);
     if (n < 0) gr_incident(GR_INC_WARN, gr_comp_register("asio.buses"), "bus.full", "no bus could be added (%d at most)", GR_BUS_MAX);
-    else show_buses((App*)ctx);
+    else show_buses((App*)ctx, n, false);
 }
 static void cmd_bus_remove(void* ctx, int64_t arg) { (void)ctx; if (arg >= 0) gr_bus_remove((uint32_t)arg); }
 static void cmd_bus_register(void* ctx, int64_t arg) { (void)arg; gr_buses_register(((App*)ctx)->hwnd); }
@@ -565,6 +589,7 @@ static void register_commands(App* a) {
         { "window.io_browser",    L"I/O Browser",           L"Ctrl+Shift+I", 'I', true,  true,  false, cmd_io, NULL, chk_io, a },
         { "window.media_browser", L"Media Browser",         L"Ctrl+Shift+E", 'E', true,  true,  false, cmd_media, NULL, chk_media, a },
         { "window.preview",       L"Preview",               L"Ctrl+Shift+P", 'P', true,  true,  false, cmd_preview, NULL, chk_preview, a },
+        { "window.properties",    L"Properties",            L"Ctrl+Shift+R", 'R', true,  true,  false, cmd_props, NULL, chk_props, a },
         { "window.perfmon",       L"Performance Monitor",   L"Ctrl+Shift+M", 'M', true,  true,  false, cmd_perf, NULL, chk_perf, a },
         { "asio.bus.add",         L"New ASIO Bus",          NULL,            0,   false, false, false, cmd_bus_add, NULL, NULL, a },
         { "asio.bus.remove",      L"Remove ASIO Bus",       NULL,            0,   false, false, false, cmd_bus_remove, NULL, NULL, a },
@@ -1005,7 +1030,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             PostQuitMessage(0);
             return 0;
     }
-    if (msg == a->show_bus_msg && msg) { show_buses(a); return 0; }
+    if (msg == a->show_bus_msg && msg) { show_buses(a, (int)wp, true); return 0; }
     return DefWindowProcW(h, msg, wp, lp);
 }
 
@@ -1088,6 +1113,7 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     gr_buses_start();
     gr_preview_start();
     gr_event_subscribe(gr_preview_topic(), on_preview_source, a);
+    gr_event_subscribe(gr_select_topic(), on_selection, a);
     a->show_bus_msg = RegisterWindowMessageW(GR_BUS_SHOW_MSG);
     ChangeWindowMessageFilterEx(a->hwnd, a->show_bus_msg, MSGFLT_ALLOW, NULL);   /* from programs at another integrity */
     a->perf_panel = gr_perfmon_panel_create(&a->hw.gpus, perf_extra, a);
@@ -1098,6 +1124,8 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     if (a->perf_panel) gr_ws_add(&a->ws, a->perf_panel, GR_PLACE_RIGHT);
     a->preview_panel = gr_preview_panel_create();
     if (a->preview_panel) gr_ws_add(&a->ws, a->preview_panel, GR_PLACE_CENTER);
+    a->props_panel = gr_props_panel_create();
+    if (a->props_panel) gr_ws_add(&a->ws, a->props_panel, GR_PLACE_RIGHT);
 
     a->dpi = GetDpiForWindow(a->hwnd);
     gr_frame_style(a->hwnd);
@@ -1121,7 +1149,7 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     relayout(a);
     render_now(a);
     gr_frame_set_cloaked(a->hwnd, false);
-    if (show_bus >= 0) show_buses(a);
+    if (show_bus >= 0) show_buses(a, show_bus, true);
     gr_log("Window   on screen %.1f ms after the process started", gr_clock_process_ms());
 
     MSG m;
@@ -1157,6 +1185,7 @@ done:
     gr_io_panel_destroy(a->io_panel);
     gr_media_panel_destroy(a->media_panel);
     gr_preview_panel_destroy(a->preview_panel);
+    gr_props_panel_destroy(a->props_panel);
     gr_preview_stop();
     gr_devices_stop();
     gr_buses_stop();

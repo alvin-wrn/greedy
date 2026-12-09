@@ -1,5 +1,6 @@
 #include "media/gr_preview.h"
 #include "ui/gr_media_panel.h"
+#include "base/gr_select.h"
 #include "base/gr_events.h"
 #include "base/gr_settings.h"
 #include "media/gr_mtree.h"
@@ -502,6 +503,10 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
             if (i >= n) return;
             const uint32_t node = rows[i].node;
             v->sel = node;
+            {   /* Greedy's selection: Properties shows the file */
+                wchar_t path[MAX_PATH];
+                if (gr_mt_path(v->tree, node, path, MAX_PATH) > 0) gr_select_file(path);
+            }
             /* A click anywhere on a folder opens or closes it; the second click of a double click doesn't undo the first */
             (void)x;
             if (clicks == 1) toggle(v, node);
