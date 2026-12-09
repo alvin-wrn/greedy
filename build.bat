@@ -1,0 +1,25 @@
+@echo off
+rem Greedy: C99, nothing but Windows. Needs gcc and windres (w64devkit) on PATH, or GREEDY_TOOLCHAIN.
+setlocal enabledelayedexpansion
+cd /d "%~dp0"
+
+if defined GREEDY_TOOLCHAIN set "PATH=%GREEDY_TOOLCHAIN%;%PATH%"
+where gcc >nul 2>nul || (echo gcc not found & exit /b 1)
+
+set "DEFS=-D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DUNICODE -D_UNICODE -DCOBJMACROS -DWIN32_LEAN_AND_MEAN"
+rem x86-64-v2 (SSE4.2, POPCNT): Windows 11 24H2 itself does not start without it
+set "CFLAGS=-std=c99 -O2 -march=x86-64-v2 -Wall -Wextra -Isrc %DEFS%"
+set "LIBS=-luser32 -lgdi32 -ldwmapi -ld3d11 -ldxgi -ldxguid -ldwrite -lmfplat -lmfuuid -lole32 -luuid -lshell32 -lshcore -luxtheme"
+
+if not exist build mkdir build
+if not exist bin mkdir bin
+
+rem The icon, drawn from the logo by the app's own rasteriser
+gcc %CFLAGS% -o build\gr_mkicon.exe tools\gr_mkicon.c src\ui\gr_icons.c src\gfx\gr_svg.c src\gfx\gr_atlas.c src\base\gr_vec.c src\base\gr_map.c || exit /b 1
+build\gr_mkicon.exe build\greedy.ico || exit /b 1
+windres --include-dir build --include-dir res -O coff -o build\greedy.res res\greedy.rc || exit /b 1
+
+set "SRCS="
+for /r src %%f in (*.c) do set "SRCS=!SRCS! "%%f""
+gcc %CFLAGS% -municode -mwindows -o bin\greedy.exe %SRCS% build\greedy.res %LIBS% || exit /b 1
+echo bin\greedy.exe
