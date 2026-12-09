@@ -82,6 +82,8 @@ typedef struct GrWorkspace {
     bool             sizing, split_hot;     /* a line is dragged; the mouse is over one */
     GrWsSplit        split, hot_split;
     float            split_offset;          /* the mouse minus the line when the drag began */
+    bool             side_full[2];          /* left, right: the side runs the whole height, past the bottom zone (by default the bottom has the corner) */
+    int              corner_hot, corner_press;   /* the junction under the mouse / pressed: 0 left, 1 right, -1 none */
     GrWsGroup*       body;                  /* a press in its body goes on */
     GrPanel*         focus;                 /* takes the keyboard in the main window */
 } GrWorkspace;

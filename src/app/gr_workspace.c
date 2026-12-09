@@ -21,6 +21,7 @@ struct GrWsGroup {
 #define TARGET_DIP  88.0f       /* the center's target */
 #define SLOP_DIP    6.0f        /* a press must move this far to become a drag */
 #define GRIP_DIP    3.0f        /* either side of a line that is dragged */
+#define CORNER_DIP  14.0f       /* the square around where a side's line meets the bottom's: a click there gives the corner to the other */
 #define MIN_BODY_DIP 56.0f      /* a stacked group keeps its header and this much of its body */
 #define BOTTOM_DIP  220.0f      /* the bottom zone opens this high */
 
@@ -199,34 +200,40 @@ static void stack_layout(GrWsZone* Z, GrUi* ui, bool row) {
     }
 }
 
-/* What the side zones have: above the bottom zone (which runs the whole width, for timelines and the like) */
-static GrRectF above_bottom(const GrWorkspace* ws) {
+/* The height a side zone has: above the bottom zone, unless it took the corner (k: 0 left, 1 right) */
+static GrRectF side_column(const GrWorkspace* ws, int k) {
     const GrRectF A = ws->area;
     const GrWsZone* B = &ws->zone[GR_PLACE_BOTTOM];
-    return B->groups.count ? (GrRectF){ A.x, A.y, A.w, fmaxf(0.0f, B->rect.y - A.y) } : A;
+    return B->groups.count && !ws->side_full[k] ? (GrRectF){ A.x, A.y, A.w, fmaxf(0.0f, B->rect.y - A.y) } : A;
 }
 
 
 GrRectF gr_ws_layout(GrWorkspace* ws, GrUi* ui, GrRectF area) {
     ws->area = area;
-    GrRectF mid = area;
-    /* The bottom first, the whole width; the sides above it */
+    /* Each bottom corner belongs to the bottom zone (it runs under that side: room for timelines) or to
+       the side (it runs the whole height), each on its own: clicked where their lines meet */
     GrWsZone* B = &ws->zone[GR_PLACE_BOTTOM];
-    if (B->groups.count) {
-        const float h = fminf(bottom_height(ui, B->size_dip, area), mid.h);
-        B->rect = (GrRectF){ mid.x, mid.y + mid.h - h, mid.w, h };
-        mid.h -= h;
-    } else {
-        B->rect = (GrRectF){ 0, 0, 0, 0 };
-    }
+    const float bh = B->groups.count ? fminf(bottom_height(ui, B->size_dip, area), area.h) : 0.0f;
+    float x0 = area.x, x1 = area.x + area.w;
     for (int s = GR_PLACE_LEFT; s <= GR_PLACE_RIGHT; ++s) {
         GrWsZone* Z = &ws->zone[s];
         if (!Z->groups.count) { Z->rect = (GrRectF){ 0, 0, 0, 0 }; continue; }
-        const float w = fminf(side_width(ui, Z->size_dip, area), mid.w);
-        Z->rect = s == GR_PLACE_LEFT ? (GrRectF){ mid.x, mid.y, w, mid.h } : (GrRectF){ mid.x + mid.w - w, mid.y, w, mid.h };
-        if (s == GR_PLACE_LEFT) mid.x += w;
-        mid.w = fmaxf(0.0f, mid.w - w);
+        const int k = s == GR_PLACE_LEFT ? 0 : 1;
+        const float w = fminf(side_width(ui, Z->size_dip, area), fmaxf(0.0f, x1 - x0));
+        const float h = ws->side_full[k] ? area.h : area.h - bh;
+        Z->rect = s == GR_PLACE_LEFT ? (GrRectF){ x0, area.y, w, h } : (GrRectF){ x1 - w, area.y, w, h };
+        if (s == GR_PLACE_LEFT) x0 += w; else x1 -= w;
     }
+    if (B->groups.count) {
+        const GrWsZone* L = &ws->zone[GR_PLACE_LEFT];
+        const GrWsZone* R = &ws->zone[GR_PLACE_RIGHT];
+        const float bx0 = L->groups.count && ws->side_full[0] ? x0 : area.x;
+        const float bx1 = R->groups.count && ws->side_full[1] ? x1 : area.x + area.w;
+        B->rect = (GrRectF){ bx0, area.y + area.h - bh, fmaxf(0.0f, bx1 - bx0), bh };
+    } else {
+        B->rect = (GrRectF){ 0, 0, 0, 0 };
+    }
+    GrRectF mid = { x0, area.y, fmaxf(0.0f, x1 - x0), area.h - bh };
     GrWsZone* C = &ws->zone[GR_PLACE_CENTER];
     C->rect = C->groups.count ? mid : (GrRectF){ 0, 0, 0, 0 };
     for (int z = 0; z < GR_WS_ZONES; ++z) if (ws->zone[z].groups.count) stack_layout(&ws->zone[z], ui, across(z));
@@ -313,6 +320,51 @@ static void set_split_hot(GrWorkspace* ws, bool on, GrWsSplit s) {
     if (on) inval_main(ws, split_rect(ws, &ui, s));
 }
 
+/* ---- The bottom corners ------------------------------------------------------------------------- */
+
+/* Where side k's line meets the bottom zone's, when both are there */
+static bool corner_point(const GrWorkspace* ws, int k, float* x, float* y) {
+    const GrWsZone* S = &ws->zone[k ? GR_PLACE_RIGHT : GR_PLACE_LEFT];
+    const GrWsZone* B = &ws->zone[GR_PLACE_BOTTOM];
+    if (!S->groups.count || !B->groups.count) return false;
+    *x = k ? S->rect.x : S->rect.x + S->rect.w;
+    *y = B->rect.y;
+    return true;
+}
+
+static GrRectF corner_rect(const GrWorkspace* ws, const GrUi* ui, int k) {
+    float x, y;
+    if (!corner_point(ws, k, &x, &y)) return (GrRectF){ 0, 0, 0, 0 };
+    const float s = gr_px(ui, CORNER_DIP);
+    return (GrRectF){ roundf(x - s * 0.5f), roundf(y - s * 0.5f), s, s };
+}
+
+static int corner_at(GrWorkspace* ws, float x, float y) {
+    const GrUi ui = ui_of(ws);
+    for (int k = 0; k < 2; ++k) if (gr_rectf_has(corner_rect(ws, &ui, k), x, y)) return k;
+    return -1;
+}
+
+static void set_corner_hot(GrWorkspace* ws, int k) {
+    if (k == ws->corner_hot) return;
+    const GrUi ui = ui_of(ws);
+    if (ws->corner_hot >= 0) inval_main(ws, corner_rect(ws, &ui, ws->corner_hot));
+    ws->corner_hot = k;
+    if (k >= 0) inval_main(ws, corner_rect(ws, &ui, k));
+}
+
+/* The handle, shown under the mouse: the line that a click makes run through the corner, lit */
+static void corner_draw(GrWorkspace* ws, GrUi* ui, int k) {
+    float x, y;
+    if (!corner_point(ws, k, &x, &y)) return;
+    const GrRectF r = corner_rect(ws, ui, k);
+    const float line = fmaxf(1.0f, gr_px(ui, 1.0f)), t = line * 2.0f;
+    gr_canvas_frame(ui->canvas, r, GR_C_PANEL, gr_px(ui, 4.0f), line, GR_C_ACCENT);
+    const float in = gr_px(ui, 3.0f);
+    if (ws->side_full[k]) gr_canvas_rect(ui->canvas, (GrRectF){ r.x + in, roundf(y - t * 0.5f), r.w - 2.0f * in, t }, GR_C_ACCENT, 0.0f);   /* to the bottom */
+    else gr_canvas_rect(ui->canvas, (GrRectF){ roundf(x - t * 0.5f), r.y + in, t, r.h - 2.0f * in }, GR_C_ACCENT, 0.0f);                /* to the side */
+}
+
 /* ---- Where a window would dock ------------------------------------------------------------------- */
 
 /* The space a zone would take if it got a group */
@@ -322,11 +374,15 @@ static GrRectF would_take(GrWorkspace* ws, int zone) {
     const GrWsZone* Z = &ws->zone[zone];
     if (Z->groups.count) return Z->rect;
     switch (zone) {
-        case GR_PLACE_LEFT:  { const GrRectF s = above_bottom(ws); const float w = side_width(&ui, GR_PANEL_MIN_W, A); return (GrRectF){ s.x, s.y, w, s.h }; }
-        case GR_PLACE_RIGHT: { const GrRectF s = above_bottom(ws); const float w = side_width(&ui, GR_PANEL_MIN_W, A); return (GrRectF){ s.x + s.w - w, s.y, w, s.h }; }
+        case GR_PLACE_LEFT:  { const GrRectF s = side_column(ws, 0); const float w = side_width(&ui, GR_PANEL_MIN_W, A); return (GrRectF){ s.x, s.y, w, s.h }; }
+        case GR_PLACE_RIGHT: { const GrRectF s = side_column(ws, 1); const float w = side_width(&ui, GR_PANEL_MIN_W, A); return (GrRectF){ s.x + s.w - w, s.y, w, s.h }; }
         case GR_PLACE_BOTTOM: {
             const float h = bottom_height(&ui, BOTTOM_DIP, A);
-            return (GrRectF){ A.x, A.y + A.h - h, A.w, h };
+            const GrWsZone* L = &ws->zone[GR_PLACE_LEFT];
+            const GrWsZone* R = &ws->zone[GR_PLACE_RIGHT];
+            const float x0 = L->groups.count && ws->side_full[0] ? L->rect.x + L->rect.w : A.x;
+            const float x1 = R->groups.count && ws->side_full[1] ? R->rect.x : A.x + A.w;
+            return (GrRectF){ x0, A.y + A.h - h, x1 - x0, h };
         }
         default: return ws->work;
     }
@@ -350,7 +406,10 @@ static GrWsDrop drop_at(GrWorkspace* ws, POINT screen) {
     const bool sides = !B->groups.count || y < B->rect.y;             /* beside the bottom zone, its own ends count */
     if (sides && !ws->zone[GR_PLACE_LEFT].groups.count && x < A.x + edge) zone = GR_PLACE_LEFT;
     else if (sides && !ws->zone[GR_PLACE_RIGHT].groups.count && x >= A.x + A.w - edge) zone = GR_PLACE_RIGHT;
-    else if (!ws->zone[GR_PLACE_BOTTOM].groups.count && y >= A.y + A.h - edge) zone = GR_PLACE_BOTTOM;   /* the whole width */
+    else if (!ws->zone[GR_PLACE_BOTTOM].groups.count && y >= A.y + A.h - edge) {                        /* the width it would take */
+        const GrRectF b = would_take(ws, GR_PLACE_BOTTOM);
+        if (x >= b.x && x < b.x + b.w) zone = GR_PLACE_BOTTOM;
+    }
     if (zone >= 0) { d.kind = GR_WS_DROP_ZONE; d.zone = zone; d.show = would_take(ws, zone); return d; }
     /* A docked group: its header, or near either end of it along its stack */
     for (int z = 0; z < GR_WS_ZONES; ++z)
@@ -608,6 +667,7 @@ void gr_ws_init(GrWorkspace* ws, const GrWsHost* host) {
     memset(ws, 0, sizeof *ws);
     ws->host = *host;
     ws->active = true;
+    ws->corner_hot = ws->corner_press = -1;
     ws->zone[GR_PLACE_LEFT].size_dip = ws->zone[GR_PLACE_RIGHT].size_dip = GR_PANEL_MIN_W;
     ws->zone[GR_PLACE_BOTTOM].size_dip = BOTTOM_DIP;
 }
@@ -732,6 +792,8 @@ static const char* const kZoneSize[] = { "dock.left.width", "dock.right.width", 
 void gr_ws_save(GrWorkspace* ws) {
     char k[96];
     for (int z = 0; z < 3; ++z) gr_put_num(kZoneSize[z], ws->zone[z].size_dip);
+    gr_put_bool("dock.left.full", ws->side_full[0]);
+    gr_put_bool("dock.right.full", ws->side_full[1]);
     for (size_t i = 0; i < ws->panels.count; ++i) {
         GrWsPanel* rp = &ws->panels.items[i];
         int tab = -1;
@@ -790,6 +852,8 @@ static int by_order(const void* a, const void* b) {
 void gr_ws_restore(GrWorkspace* ws) {
     char k[96];
     for (int z = 0; z < 3; ++z) ws->zone[z].size_dip = (float)gr_set_num(kZoneSize[z], z == 2 ? BOTTOM_DIP : GR_PANEL_MIN_W);
+    ws->side_full[0] = gr_set_bool("dock.left.full", false);
+    ws->side_full[1] = gr_set_bool("dock.right.full", false);
     Pending* list = (Pending*)calloc(ws->panels.count + 1u, sizeof(Pending));
     if (!list) return;
     int n = 0;
@@ -853,6 +917,7 @@ void gr_ws_draw(GrWorkspace* ws, GrUi* ui) {
             if (gr_canvas_visible(c, r)) gr_canvas_rect(c, r, lit ? GR_C_ACCENT : GR_C_LINE, 0.0f);
         }
     }
+    if (ws->corner_hot >= 0 && !ws->dragging) corner_draw(ws, ui, ws->corner_hot);
     /* While a window is dragged: the center's target, and where it would go */
     if (ws->dragging && !ws->zone[GR_PLACE_CENTER].groups.count && ws->work.w > ws->target.w && gr_canvas_visible(c, ws->target)) {
         const bool on = ws->drop.kind == GR_WS_DROP_ZONE && ws->drop.zone == GR_PLACE_CENTER;
@@ -898,7 +963,7 @@ static void set_hover(GrWorkspace* ws, GrWsGroup* G, GrDockHit h, int tab) {
     }
 }
 
-bool gr_ws_dragging(const GrWorkspace* ws) { return ws->sizing || ws->header_down || ws->body || ws->pressed; }
+bool gr_ws_dragging(const GrWorkspace* ws) { return ws->sizing || ws->header_down || ws->body || ws->pressed || ws->corner_press >= 0; }
 
 bool gr_ws_mouse_move(GrWorkspace* ws, float x, float y) {
     GrUi ui = ui_of(ws);
@@ -930,6 +995,10 @@ bool gr_ws_mouse_move(GrWorkspace* ws, float x, float y) {
         return true;
     }
     if (ws->pressed) return true;
+    if (ws->corner_press >= 0) return true;
+    const int corner = corner_at(ws, x, y);
+    set_corner_hot(ws, corner);
+    if (corner >= 0) { set_split_hot(ws, false, ws->hot_split); set_hover(ws, NULL, GR_DOCK_NONE, -1); return true; }
     GrWsSplit s;
     const bool on_split = split_at(ws, x, y, &s);
     set_split_hot(ws, on_split, s);
@@ -946,6 +1015,8 @@ bool gr_ws_mouse_move(GrWorkspace* ws, float x, float y) {
 }
 
 bool gr_ws_mouse_down(GrWorkspace* ws, float x, float y, int clicks) {
+    const int corner = corner_at(ws, x, y);
+    if (corner >= 0) { ws->corner_press = corner; SetCapture(ws->host.hwnd); return true; }
     GrWsSplit s;
     if (split_at(ws, x, y, &s)) {
         ws->sizing = true;
@@ -999,6 +1070,18 @@ bool gr_ws_mouse_down(GrWorkspace* ws, float x, float y, int clicks) {
 }
 
 bool gr_ws_mouse_up(GrWorkspace* ws, float x, float y) {
+    if (ws->corner_press >= 0) {
+        const int k = ws->corner_press;
+        ws->corner_press = -1;
+        ReleaseCapture();
+        if (corner_at(ws, x, y) == k) {                     /* the corner changes hands */
+            ws->side_full[k] = !ws->side_full[k];
+            layout_changed(ws);
+            layout_saved(ws);
+            inval_main(ws, ws->area);
+        }
+        return true;
+    }
     if (ws->sizing) {
         ws->sizing = false;
         ReleaseCapture();
@@ -1043,9 +1126,11 @@ void gr_ws_mouse_leave(GrWorkspace* ws) {
     if (gr_ws_dragging(ws)) return;
     set_hover(ws, NULL, GR_DOCK_NONE, -1);
     set_split_hot(ws, false, ws->hot_split);
+    set_corner_hot(ws, -1);
 }
 
 void gr_ws_capture_lost(GrWorkspace* ws) {
+    ws->corner_press = -1;
     if (ws->sizing) { ws->sizing = false; inval_main(ws, ws->area); }
     if (ws->pressed) { ws->pressed->g.dock.press = GR_DOCK_NONE; inval_main(ws, ws->pressed->g.dock.header); ws->pressed = NULL; }
     ws->header_down = false;
@@ -1069,6 +1154,7 @@ bool gr_ws_char(GrWorkspace* ws, wchar_t c) { return ws->focus && gr_panel_char(
 
 bool gr_ws_set_cursor(GrWorkspace* ws, float x, float y) {
     static const LPCWSTR ids[] = { IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE };
+    if (!ws->sizing && !ws->body && (ws->corner_press >= 0 || corner_at(ws, x, y) >= 0)) { SetCursor(LoadCursorW(NULL, IDC_HAND)); return true; }
     GrWsSplit s;
     if (ws->sizing || (!ws->body && split_at(ws, x, y, &s))) {
         SetCursor(LoadCursorW(NULL, split_vertical(ws->sizing ? ws->split : s) ? IDC_SIZEWE : IDC_SIZENS));
