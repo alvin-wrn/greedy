@@ -11,7 +11,7 @@ static const wchar_t kClass[] = L"GreedyPanel";
 static float scale_of(const GrPanelWin* p) { return (float)p->dpi / 96.0f; }
 
 static GrUi ui_of(GrPanelWin* p) {
-    GrUi ui = { p->host.canvas, p->host.fonts, p->host.icons, scale_of(p), 1.0f / 60.0f, p->active, p->reduced_motion };
+    GrUi ui = { p->host.canvas, p->host.fonts, p->host.icons, scale_of(p), 1.0f / 60.0f, p->active, p->reduced_motion, p->host.dev };
     return ui;
 }
 

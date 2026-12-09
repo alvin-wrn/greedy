@@ -42,6 +42,9 @@ void gr_canvas_rect(GrCanvas* c, GrRectF r, GrColor fill, float radius);
 void gr_canvas_frame(GrCanvas* c, GrRectF r, GrColor fill, float radius, float border, GrColor border_color);
 void gr_canvas_line(GrCanvas* c, float x0, float y0, float x1, float y1, float width, GrColor color);
 void gr_canvas_mask(GrCanvas* c, int x, int y, GrAtlasSlot s, GrColor color);   /* an atlas piece, pixel for pixel */
+/* A picture (premultiplied, on the canvas' device; with mip levels it shrinks smoothly) into r; uv: the part
+   of it, 0..1. The view must stay alive until gr_canvas_end. */
+void gr_canvas_image(GrCanvas* c, GrRectF r, ID3D11ShaderResourceView* srv, GrRectF uv, float alpha);
 /* Draws the frame into the canvas' surface. False: the atlas was emptied meanwhile: draw the frame again. */
 bool gr_canvas_end(GrCanvas* c, GrDevice* d);
 /* Copies an area of the surface into a texture of the same size (the window's back buffer) */

@@ -21,6 +21,8 @@
 #include "asio/gr_buses.h"
 #include "ui/gr_io_panel.h"
 #include "ui/gr_media_panel.h"
+#include "ui/gr_preview_panel.h"
+#include "media/gr_preview.h"
 #include "ui/gr_menu.h"
 #include "ui/gr_perfmon_panel.h"
 #include "ui/gr_statusbar.h"
@@ -51,7 +53,7 @@ typedef struct MenuDef { const wchar_t* title; wchar_t mnemonic; const char* cmd
 static const MenuDef kMenuDefs[] = {
     { L"File",   L'f', { "app.exit" } },
     { L"View",   L'v', { "view.statusbar" } },
-    { L"Window", L'w', { "window.io_browser", "window.media_browser", "-", "window.perfmon" } },
+    { L"Window", L'w', { "window.io_browser", "window.media_browser", "window.preview", "-", "window.perfmon" } },
     { L"Help",   L'h', { "help.log", "help.incidents", "-", "help.website" } },
 };
 
@@ -81,6 +83,7 @@ typedef struct App {
     GrPanel*      io_panel;
     UINT          show_bus_msg;            /* a bus driver's control panel asking for its bus */
     GrPanel*      media_panel;
+    GrPanel*      preview_panel;
     GrRectF       work_r, status_r, dock_area;   /* layout, pixels */
     bool          mouse_tracking;
     GrCpuMark     cpu_mark;                      /* the window thread's share per processor */
@@ -141,7 +144,7 @@ static GrRectI statusbar_rect(const App* a) {
 }
 
 static GrUi ui_of(App* a, float dt) {
-    GrUi ui = { a->canvas, a->fonts, a->icons, scale_of(a), dt, a->active, a->reduced_motion };
+    GrUi ui = { a->canvas, a->fonts, a->icons, scale_of(a), dt, a->active, a->reduced_motion, &a->dev };
     return ui;
 }
 
@@ -273,6 +276,7 @@ static int wanted_gpu(App* a) {
 
 static void gpu_down(App* a) {
     gr_ws_device_lost(&a->ws);                 /* its windows' swap chains and surfaces first: they are the device's */
+    gr_preview_device_lost();
     if (a->canvas) gr_canvas_unbind(a->canvas);
     gr_swap_destroy(&a->swap);
     if (a->has_dev) gr_device_destroy(&a->dev);
@@ -302,6 +306,7 @@ static bool gpu_up(App* a) {
     invalidate_all(a);
     update_status(a);
     gr_ws_device_new(&a->ws, &a->dev);
+    gr_preview_use_device(&a->dev);
     return true;
 }
 
@@ -517,6 +522,13 @@ static void cmd_media(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ct
 static bool chk_perf(void* ctx)  { App* a = (App*)ctx; return a->perf_panel && gr_ws_is_open(&a->ws, a->perf_panel); }
 static bool chk_io(void* ctx)    { App* a = (App*)ctx; return a->io_panel && gr_ws_is_open(&a->ws, a->io_panel); }
 static bool chk_media(void* ctx) { App* a = (App*)ctx; return a->media_panel && gr_ws_is_open(&a->ws, a->media_panel); }
+static void cmd_preview(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ctx, ((App*)ctx)->preview_panel); }
+static bool chk_preview(void* ctx) { App* a = (App*)ctx; return a->preview_panel && gr_ws_is_open(&a->ws, a->preview_panel); }
+/* Something was sent to the Preview: it opens, or comes to the front of its group */
+static void on_preview_source(void* ctx, const GrEvent* e) {
+    App* a = (App*)ctx;
+    if (e->a == GR_PREVIEW_SOURCE && a->preview_panel) gr_ws_open(&a->ws, a->preview_panel, true);
+}
 
 /* Buses: made and listed here, edited in the I/O Browser */
 static void show_buses(App* a) {
@@ -552,6 +564,7 @@ static void register_commands(App* a) {
         { "view.statusbar",       L"Status Bar",            NULL,            0,   false, false, false, cmd_statusbar, NULL, chk_statusbar, a },
         { "window.io_browser",    L"I/O Browser",           L"Ctrl+Shift+I", 'I', true,  true,  false, cmd_io, NULL, chk_io, a },
         { "window.media_browser", L"Media Browser",         L"Ctrl+Shift+E", 'E', true,  true,  false, cmd_media, NULL, chk_media, a },
+        { "window.preview",       L"Preview",               L"Ctrl+Shift+P", 'P', true,  true,  false, cmd_preview, NULL, chk_preview, a },
         { "window.perfmon",       L"Performance Monitor",   L"Ctrl+Shift+M", 'M', true,  true,  false, cmd_perf, NULL, chk_perf, a },
         { "asio.bus.add",         L"New ASIO Bus",          NULL,            0,   false, false, false, cmd_bus_add, NULL, NULL, a },
         { "asio.bus.remove",      L"Remove ASIO Bus",       NULL,            0,   false, false, false, cmd_bus_remove, NULL, NULL, a },
@@ -1073,6 +1086,8 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     gr_menubar_init(&a->menubar, a->menus, (int)GR_COUNT(kMenuDefs));
     gr_devices_start();
     gr_buses_start();
+    gr_preview_start();
+    gr_event_subscribe(gr_preview_topic(), on_preview_source, a);
     a->show_bus_msg = RegisterWindowMessageW(GR_BUS_SHOW_MSG);
     ChangeWindowMessageFilterEx(a->hwnd, a->show_bus_msg, MSGFLT_ALLOW, NULL);   /* from programs at another integrity */
     a->perf_panel = gr_perfmon_panel_create(&a->hw.gpus, perf_extra, a);
@@ -1081,6 +1096,8 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     if (a->io_panel) gr_ws_add(&a->ws, a->io_panel, GR_PLACE_LEFT);
     if (a->media_panel) gr_ws_add(&a->ws, a->media_panel, GR_PLACE_LEFT);
     if (a->perf_panel) gr_ws_add(&a->ws, a->perf_panel, GR_PLACE_RIGHT);
+    a->preview_panel = gr_preview_panel_create();
+    if (a->preview_panel) gr_ws_add(&a->ws, a->preview_panel, GR_PLACE_CENTER);
 
     a->dpi = GetDpiForWindow(a->hwnd);
     gr_frame_style(a->hwnd);
@@ -1137,6 +1154,8 @@ done:
     gr_perfmon_panel_destroy(a->perf_panel);
     gr_io_panel_destroy(a->io_panel);
     gr_media_panel_destroy(a->media_panel);
+    gr_preview_panel_destroy(a->preview_panel);
+    gr_preview_stop();
     gr_devices_stop();
     gr_buses_stop();
     gr_jobs_stop();

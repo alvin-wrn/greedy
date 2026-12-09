@@ -199,27 +199,18 @@ static void stack_layout(GrWsZone* Z, GrUi* ui, bool row) {
     }
 }
 
-/* The space between the side zones, at full height */
-static GrRectF middle(const GrWorkspace* ws) {
+/* What the side zones have: above the bottom zone (which runs the whole width, for timelines and the like) */
+static GrRectF above_bottom(const GrWorkspace* ws) {
     const GrRectF A = ws->area;
-    const GrWsZone* L = &ws->zone[GR_PLACE_LEFT];
-    const GrWsZone* R = &ws->zone[GR_PLACE_RIGHT];
-    const float x0 = L->groups.count ? L->rect.x + L->rect.w : A.x;
-    const float x1 = R->groups.count ? R->rect.x : A.x + A.w;
-    return (GrRectF){ x0, A.y, fmaxf(0.0f, x1 - x0), A.h };
+    const GrWsZone* B = &ws->zone[GR_PLACE_BOTTOM];
+    return B->groups.count ? (GrRectF){ A.x, A.y, A.w, fmaxf(0.0f, B->rect.y - A.y) } : A;
 }
+
 
 GrRectF gr_ws_layout(GrWorkspace* ws, GrUi* ui, GrRectF area) {
     ws->area = area;
     GrRectF mid = area;
-    for (int s = GR_PLACE_LEFT; s <= GR_PLACE_RIGHT; ++s) {
-        GrWsZone* Z = &ws->zone[s];
-        if (!Z->groups.count) { Z->rect = (GrRectF){ 0, 0, 0, 0 }; continue; }
-        const float w = fminf(side_width(ui, Z->size_dip, area), mid.w);
-        Z->rect = s == GR_PLACE_LEFT ? (GrRectF){ mid.x, mid.y, w, mid.h } : (GrRectF){ mid.x + mid.w - w, mid.y, w, mid.h };
-        if (s == GR_PLACE_LEFT) mid.x += w;
-        mid.w = fmaxf(0.0f, mid.w - w);
-    }
+    /* The bottom first, the whole width; the sides above it */
     GrWsZone* B = &ws->zone[GR_PLACE_BOTTOM];
     if (B->groups.count) {
         const float h = fminf(bottom_height(ui, B->size_dip, area), mid.h);
@@ -227,6 +218,14 @@ GrRectF gr_ws_layout(GrWorkspace* ws, GrUi* ui, GrRectF area) {
         mid.h -= h;
     } else {
         B->rect = (GrRectF){ 0, 0, 0, 0 };
+    }
+    for (int s = GR_PLACE_LEFT; s <= GR_PLACE_RIGHT; ++s) {
+        GrWsZone* Z = &ws->zone[s];
+        if (!Z->groups.count) { Z->rect = (GrRectF){ 0, 0, 0, 0 }; continue; }
+        const float w = fminf(side_width(ui, Z->size_dip, area), mid.w);
+        Z->rect = s == GR_PLACE_LEFT ? (GrRectF){ mid.x, mid.y, w, mid.h } : (GrRectF){ mid.x + mid.w - w, mid.y, w, mid.h };
+        if (s == GR_PLACE_LEFT) mid.x += w;
+        mid.w = fmaxf(0.0f, mid.w - w);
     }
     GrWsZone* C = &ws->zone[GR_PLACE_CENTER];
     C->rect = C->groups.count ? mid : (GrRectF){ 0, 0, 0, 0 };
@@ -323,12 +322,11 @@ static GrRectF would_take(GrWorkspace* ws, int zone) {
     const GrWsZone* Z = &ws->zone[zone];
     if (Z->groups.count) return Z->rect;
     switch (zone) {
-        case GR_PLACE_LEFT:  { const float w = side_width(&ui, GR_PANEL_MIN_W, A); return (GrRectF){ A.x, A.y, w, A.h }; }
-        case GR_PLACE_RIGHT: { const float w = side_width(&ui, GR_PANEL_MIN_W, A); return (GrRectF){ A.x + A.w - w, A.y, w, A.h }; }
+        case GR_PLACE_LEFT:  { const GrRectF s = above_bottom(ws); const float w = side_width(&ui, GR_PANEL_MIN_W, A); return (GrRectF){ s.x, s.y, w, s.h }; }
+        case GR_PLACE_RIGHT: { const GrRectF s = above_bottom(ws); const float w = side_width(&ui, GR_PANEL_MIN_W, A); return (GrRectF){ s.x + s.w - w, s.y, w, s.h }; }
         case GR_PLACE_BOTTOM: {
-            const GrRectF m = middle(ws);
             const float h = bottom_height(&ui, BOTTOM_DIP, A);
-            return (GrRectF){ m.x, A.y + A.h - h, m.w, h };
+            return (GrRectF){ A.x, A.y + A.h - h, A.w, h };
         }
         default: return ws->work;
     }
@@ -347,13 +345,12 @@ static GrWsDrop drop_at(GrWorkspace* ws, POINT screen) {
     if (!gr_rectf_has(A, x, y)) return d;
     const float edge = gr_px(&ui, EDGE_DIP), band = gr_px(&ui, BAND_DIP);
     /* An empty zone, from its edge of the main window */
-    const GrRectF m = middle(ws);
     int zone = -1;
     const GrWsZone* B = &ws->zone[GR_PLACE_BOTTOM];
     const bool sides = !B->groups.count || y < B->rect.y;             /* beside the bottom zone, its own ends count */
     if (sides && !ws->zone[GR_PLACE_LEFT].groups.count && x < A.x + edge) zone = GR_PLACE_LEFT;
     else if (sides && !ws->zone[GR_PLACE_RIGHT].groups.count && x >= A.x + A.w - edge) zone = GR_PLACE_RIGHT;
-    else if (!ws->zone[GR_PLACE_BOTTOM].groups.count && x >= m.x && x < m.x + m.w && y >= A.y + A.h - edge) zone = GR_PLACE_BOTTOM;
+    else if (!ws->zone[GR_PLACE_BOTTOM].groups.count && y >= A.y + A.h - edge) zone = GR_PLACE_BOTTOM;   /* the whole width */
     if (zone >= 0) { d.kind = GR_WS_DROP_ZONE; d.zone = zone; d.show = would_take(ws, zone); return d; }
     /* A docked group: its header, or near either end of it along its stack */
     for (int z = 0; z < GR_WS_ZONES; ++z)

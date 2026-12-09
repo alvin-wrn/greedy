@@ -14,7 +14,7 @@
 /* An icon centred in r */
 void  gr_draw_icon(GrUi* ui, GrIconId icon, GrRectF r, float dip, GrColor color);
 
-/* A text button; returns its width. primary: filled with the accent. */
+/* A text button; returns its width. primary: tinted with the accent (the main action, quietly). */
 float gr_button_width(GrUi* ui, const wchar_t* label, GrIconId icon);
 void  gr_button(GrUi* ui, GrPanel* p, uint32_t id, GrRectF r, const wchar_t* label, GrIconId icon, bool primary, bool enabled);
 void  gr_icon_button(GrUi* ui, GrPanel* p, uint32_t id, GrRectF r, GrIconId icon, bool on);

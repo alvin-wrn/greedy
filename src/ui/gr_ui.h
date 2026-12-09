@@ -17,6 +17,7 @@ typedef struct GrUi {
     float     dt;               /* seconds since the last frame */
     bool      active;           /* the window has the focus */
     bool      reduced_motion;   /* Windows' animations are off, or battery saver is on */
+    GrDevice* dev;              /* the device it draws with: for pictures made on the card */
 } GrUi;
 
 /* DIPs to whole pixels */

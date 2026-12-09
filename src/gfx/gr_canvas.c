@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { KIND_BOX = 0, KIND_MASK = 1, KIND_LINE = 2 };
+enum { KIND_BOX = 0, KIND_MASK = 1, KIND_LINE = 2, KIND_IMAGE = 3 };
 
 typedef struct Shape {          /* one instance: 56 bytes */
     float    rect[4];           /* x y w h; a line: x0 y0 x1 y1 */
@@ -15,7 +15,8 @@ typedef struct Shape {          /* one instance: 56 bytes */
     float    p[4];              /* radius or half width, border, kind, unused */
 } Shape;
 
-typedef struct Batch { uint32_t first, count; GrRectI clip; } Batch;
+/* Shapes drawn together: one clip, and at most one picture (a texture of someone else's, alive until the frame ends) */
+typedef struct Batch { uint32_t first, count; GrRectI clip; ID3D11ShaderResourceView* img; } Batch;
 
 typedef struct FrameCB { float inv_size[2]; float atlas_inv[2]; } FrameCB;
 
@@ -41,6 +42,7 @@ struct GrCanvas {
     ID3D11BlendState*         blend;
     ID3D11RasterizerState*    raster;
     ID3D11SamplerState*       sampler;
+    ID3D11SamplerState*       smooth;     /* pictures: trilinear, from their mip levels */
     ID3D11Texture2D*          tex;
     ID3D11ShaderResourceView* srv;
     int                       tex_size;
@@ -51,7 +53,9 @@ struct GrCanvas {
 static const char kHlsl[] =
 "cbuffer Frame : register(b0) { float2 inv_size; float2 atlas_inv; };\n"
 "Texture2D<float> atlas : register(t0);\n"
+"Texture2D<float4> img : register(t1);\n"
 "SamplerState pt : register(s0);\n"
+"SamplerState lin : register(s1);\n"
 "struct In { float4 rect : RECT; float4 uv : UV; float4 col : COLOR0; float4 bcol : COLOR1; float4 p : PARAMS; uint vid : SV_VertexID; };\n"
 "struct Out { float4 pos : SV_Position; float2 uv : UV; nointerpolation float4 col : COLOR0;\n"
 "             nointerpolation float4 bcol : COLOR1; nointerpolation float4 rect : RECT; nointerpolation float4 p : PARAMS; };\n"
@@ -59,18 +63,20 @@ static const char kHlsl[] =
 "    Out o;\n"
 "    float2 c = float2(i.vid & 1, i.vid >> 1);\n"
 "    float2 lo, hi;\n"
-"    if (i.p.z > 1.5) { float pad = i.p.x + 1.0; lo = min(i.rect.xy, i.rect.zw) - pad; hi = max(i.rect.xy, i.rect.zw) + pad; }\n"
+"    if (i.p.z > 2.5) { lo = i.rect.xy; hi = i.rect.xy + i.rect.zw; }\n"
+"    else if (i.p.z > 1.5) { float pad = i.p.x + 1.0; lo = min(i.rect.xy, i.rect.zw) - pad; hi = max(i.rect.xy, i.rect.zw) + pad; }\n"
 "    else if (i.p.z > 0.5) { lo = i.rect.xy; hi = i.rect.xy + i.rect.zw; }\n"
 "    else { lo = i.rect.xy - 1.0; hi = i.rect.xy + i.rect.zw + 1.0; }\n"
 "    float2 px = lerp(lo, hi, c);\n"
 "    o.pos = float4(px * inv_size * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
-"    o.uv = (i.uv.xy + (px - i.rect.xy)) * atlas_inv;\n"
+"    o.uv = i.p.z > 2.5 ? i.uv.xy + c * i.uv.zw : (i.uv.xy + (px - i.rect.xy)) * atlas_inv;\n"
 "    o.col = i.col; o.bcol = i.bcol; o.rect = i.rect; o.p = i.p;\n"
 "    return o;\n"
 "}\n"
 "float box(float2 p, float2 h, float r) { float2 q = abs(p) - h + r; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }\n"
 "float4 ps(Out i) : SV_Target {\n"
 "    float4 c = float4(i.col.rgb * i.col.a, i.col.a);\n"
+"    if (i.p.z > 2.5) return img.Sample(lin, i.uv) * i.col.a;\n"
 "    if (i.p.z > 1.5) {\n"
 "        float2 a = i.rect.xy, pa = i.pos.xy - a, ba = i.rect.zw - a;\n"
 "        float h = saturate(dot(pa, ba) / max(dot(ba, ba), 1e-6));\n"
@@ -111,6 +117,7 @@ void gr_canvas_unbind(GrCanvas* c) {
     gr_canvas_target_free(&c->own);
     GR_RELEASE(c->srv);
     GR_RELEASE(c->tex);
+    GR_RELEASE(c->smooth);
     GR_RELEASE(c->sampler);
     GR_RELEASE(c->raster);
     GR_RELEASE(c->blend);
@@ -156,6 +163,8 @@ bool gr_canvas_bind(GrCanvas* c, GrDevice* d) {
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd.MaxLOD = D3D11_FLOAT32_MAX;
+    D3D11_SAMPLER_DESC sm = sd;
+    sm.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
 
     if (FAILED(dv->lpVtbl->CreateVertexShader(dv, c->vs.data, c->vs.size, NULL, &c->vsh)) ||
         FAILED(dv->lpVtbl->CreatePixelShader(dv, c->ps.data, c->ps.size, NULL, &c->psh)) ||
@@ -163,7 +172,8 @@ bool gr_canvas_bind(GrCanvas* c, GrDevice* d) {
         FAILED(dv->lpVtbl->CreateBuffer(dv, &cbd, NULL, &c->cb)) ||
         FAILED(dv->lpVtbl->CreateBlendState(dv, &bd, &c->blend)) ||
         FAILED(dv->lpVtbl->CreateRasterizerState(dv, &rd, &c->raster)) ||
-        FAILED(dv->lpVtbl->CreateSamplerState(dv, &sd, &c->sampler))) {
+        FAILED(dv->lpVtbl->CreateSamplerState(dv, &sd, &c->sampler)) ||
+        FAILED(dv->lpVtbl->CreateSamplerState(dv, &sm, &c->smooth))) {
         gr_log("Canvas   could not make its GPU objects");
         gr_canvas_unbind(c);
         return false;
@@ -232,7 +242,7 @@ bool gr_canvas_visible(const GrCanvas* c, GrRectF r) {
 /* The pixels a shape can touch */
 static GrRectI bounds(const Shape* s) {
     float x0, y0, x1, y1;
-    if (s->p[2] > 1.5f) {
+    if (s->p[2] > 1.5f && s->p[2] < 2.5f) {
         float pad = s->p[0] + 1.0f;
         x0 = GR_MIN(s->rect[0], s->rect[2]) - pad; x1 = GR_MAX(s->rect[0], s->rect[2]) + pad;
         y0 = GR_MIN(s->rect[1], s->rect[3]) - pad; y1 = GR_MAX(s->rect[1], s->rect[3]) + pad;
@@ -245,15 +255,26 @@ static GrRectI bounds(const Shape* s) {
     return r;
 }
 
-static void push(GrCanvas* c, const Shape* s) {
+static void push_img(GrCanvas* c, const Shape* s, ID3D11ShaderResourceView* img) {
     if (gr_recti_empty(intersect(bounds(s), c->cut))) { c->culled++; return; }   /* not seen: not drawn */
     Batch* b = c->batches.count ? &c->batches.items[c->batches.count - 1] : NULL;
-    if (!b || memcmp(&b->clip, &c->cut, sizeof c->cut) != 0) {
-        Batch nb = { (uint32_t)c->shapes.count, 0, c->cut };
+    /* Other shapes don't look at the picture: only another picture starts a batch */
+    if (!b || memcmp(&b->clip, &c->cut, sizeof c->cut) != 0 || (img && b->img && b->img != img)) {
+        Batch nb = { (uint32_t)c->shapes.count, 0, c->cut, NULL };
         if (!gr_vec_push(&c->batches, nb)) return;
         b = &c->batches.items[c->batches.count - 1];
     }
+    if (img) b->img = img;
     if (gr_vec_push(&c->shapes, *s)) b->count++;
+}
+
+static void push(GrCanvas* c, const Shape* s) { push_img(c, s, NULL); }
+
+void gr_canvas_image(GrCanvas* c, GrRectF r, ID3D11ShaderResourceView* srv, GrRectF uv, float alpha) {
+    if (!srv || r.w <= 0.0f || r.h <= 0.0f || alpha <= 0.0f) return;
+    const uint32_t a = (uint32_t)(GR_CLAMP(alpha, 0.0f, 1.0f) * 255.0f + 0.5f);
+    Shape s = { { r.x, r.y, r.w, r.h }, { uv.x, uv.y, uv.w, uv.h }, (a << 24) | 0xFFFFFFu, 0, { 0, 0, KIND_IMAGE, 0 } };
+    push_img(c, &s, srv);
 }
 void gr_canvas_frame(GrCanvas* c, GrRectF r, GrColor fill, float radius, float border, GrColor border_color) {
     if (r.w <= 0.0f || r.h <= 0.0f || (!(fill >> 24) && (border <= 0.0f || !(border_color >> 24)))) return;
@@ -372,7 +393,8 @@ bool gr_canvas_end(GrCanvas* c, GrDevice* d) {
     cx->lpVtbl->VSSetConstantBuffers(cx, 0, 1, &c->cb);
     cx->lpVtbl->PSSetShader(cx, c->psh, NULL, 0);
     cx->lpVtbl->PSSetShaderResources(cx, 0, 1, &c->srv);
-    cx->lpVtbl->PSSetSamplers(cx, 0, 1, &c->sampler);
+    ID3D11SamplerState* samplers[2] = { c->sampler, c->smooth };
+    cx->lpVtbl->PSSetSamplers(cx, 0, 2, samplers);
     const float bf[4] = { 0, 0, 0, 0 };
     cx->lpVtbl->OMSetBlendState(cx, c->blend, bf, 0xFFFFFFFFu);
     cx->lpVtbl->RSSetState(cx, c->raster);
@@ -381,8 +403,11 @@ bool gr_canvas_end(GrCanvas* c, GrDevice* d) {
         if (!b->count) continue;
         D3D11_RECT sr = { b->clip.x0, b->clip.y0, b->clip.x1, b->clip.y1 };
         cx->lpVtbl->RSSetScissorRects(cx, 1, &sr);
+        if (b->img) cx->lpVtbl->PSSetShaderResources(cx, 1, 1, &b->img);
         cx->lpVtbl->DrawInstanced(cx, 4, b->count, 0, b->first);
     }
+    ID3D11ShaderResourceView* none = NULL;
+    cx->lpVtbl->PSSetShaderResources(cx, 1, 1, &none);            /* pictures may go before the next frame */
     return c->atlas.generation == c->atlas_gen_at_begin;
 }
 

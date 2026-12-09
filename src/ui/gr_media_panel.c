@@ -1,3 +1,4 @@
+#include "media/gr_preview.h"
 #include "ui/gr_media_panel.h"
 #include "base/gr_events.h"
 #include "base/gr_settings.h"
@@ -504,7 +505,18 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
             /* A click anywhere on a folder opens or closes it; the second click of a double click doesn't undo the first */
             (void)x;
             if (clicks == 1) toggle(v, node);
-            gr_panel_damage(p, v->list);
+            const GrMtNode* mn = gr_mt_node(v->tree, node);
+            if (clicks == 2 && mn && !(mn->flags & GR_MT_DIR)) {      /* a file: to the Preview */
+                GrPreviewSource s;
+                memset(&s, 0, sizeof s);
+                s.kind = mn->type == GR_MT_IMAGE ? GR_PREVIEW_IMAGE : GR_PREVIEW_OTHER;
+                if (gr_mt_path(v->tree, node, s.path, MAX_PATH) > 0) {
+                    const wchar_t* slash = wcsrchr(s.path, L'\\');
+                    wcsncpy(s.name, slash ? slash + 1 : s.path, 127);
+                    if (slash) wcsncpy(s.detail, s.path, (size_t)GR_MIN(127, (int)(slash - s.path)));
+                    gr_preview_show(&s);
+                }
+            }            gr_panel_damage(p, v->list);
             return;
         }
     }

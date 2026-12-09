@@ -1,3 +1,4 @@
+#include "media/gr_preview.h"
 #include "ui/gr_io_panel.h"
 #include "asio/gr_buses.h"
 #include "base/gr_cmd.h"
@@ -615,8 +616,20 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
             return;
         case KIND_ROW: {
             const uint32_t i = gr_id_index(id);
-            if (i < v->rows.count && v->rows.items[i].item >= 0) v->sel = v->items[v->rows.items[i].section][v->rows.items[i].item].id;
-            (void)clicks;
+            if (i < v->rows.count && v->rows.items[i].item >= 0) {
+                const GrResInfo* it = &v->items[v->rows.items[i].section][v->rows.items[i].item];
+                v->sel = it->id;
+                if (clicks == 2) {                         /* to the Preview */
+                    GrPreviewSource s;
+                    memset(&s, 0, sizeof s);
+                    s.kind = it->kind == GR_RES_DISPLAY ? GR_PREVIEW_SCREEN : it->kind == GR_RES_ASIO_BUS ? GR_PREVIEW_BUS : GR_PREVIEW_OTHER;
+                    s.res = it->id;
+                    s.ext = it->ext;
+                    wcsncpy(s.name, it->name, 127);
+                    wcsncpy(s.detail, it->detail, 127);
+                    gr_preview_show(&s);
+                }
+            }
             gr_panel_damage(p, v->list);
             return;
         }

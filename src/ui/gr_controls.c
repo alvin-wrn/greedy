@@ -32,11 +32,14 @@ void gr_button(GrUi* ui, GrPanel* p, uint32_t id, GrRectF r, const wchar_t* labe
     if (enabled) gr_hit_add(p, id, r, GR_CURSOR_HAND);
     if (!gr_canvas_visible(ui->canvas, r)) return;
     const float rad = gr_px(ui, 4.0f);
-    GrColor fill = primary ? (enabled ? GR_C_ACCENT : GR_RGBA(0x8A69F8, 0x40)) : GR_C_FIELD;
-    gr_canvas_frame(ui->canvas, r, fill, rad, primary ? 0.0f : fmaxf(1.0f, gr_px(ui, 1.0f)), GR_C_FIELD_LINE);
+    /* The main action is told by its tint, not shouted: a faint wash of the accent, an accent edge and
+       accent text, as calm as the rest of the interface */
+    const GrColor fill = primary ? GR_RGBA(0x8A69F8, enabled ? 0x24 : 0x10) : GR_C_FIELD;
+    const GrColor edge = primary ? GR_RGBA(0x8A69F8, enabled ? 0x80 : 0x38) : GR_C_FIELD_LINE;
+    gr_canvas_frame(ui->canvas, r, fill, rad, fmaxf(1.0f, gr_px(ui, 1.0f)), edge);
     const GrColor pl = enabled ? plate(p, id) : 0;
     if (pl) gr_canvas_rect(ui->canvas, r, pl, rad);
-    const GrColor fg = !enabled ? GR_C_TEXT_FAINT : primary ? GR_RGB(0xFFFFFF) : GR_C_TEXT;
+    const GrColor fg = !enabled ? GR_C_TEXT_FAINT : primary ? GR_C_ACCENT_HI : GR_C_TEXT;
     GrFont* f = label_font(ui);
     float x = r.x + gr_px(ui, 10.0f);
     if (icon != GR_ICON_COUNT) {

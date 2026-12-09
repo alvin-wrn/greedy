@@ -34,6 +34,7 @@ typedef struct Bus {
     Cli          cli[GR_BUS_CLIENTS];
     float*       meter_in;                    /* GR_BUS_CH_MAX each, raised by the service, read and cleared by views */
     float*       meter_out;
+    float* volatile wire;                     /* (GR_BUS_CLIENTS + 1) x GR_BUS_CH_MAX: what each program plays into each output, then the send; made when first asked for */
     float*       mix;                         /* out_ch x MAX_TICK_FRAMES, blocked like the rings: returns summed, for the mixer */
     uint32_t     mix_ch;
     uint32_t     set_send, set_ret, set_delay;    /* the coordinator's, or UINT32_MAX */
@@ -140,7 +141,7 @@ static void bus_free(Bus* b) {
     gr_bus_unmap(b->send, b->send_map);
     if (b->sh) { InterlockedExchange(&b->sh->app_pid, 0); b->sh->send_gen = 0; }
     gr_bus_unmap(b->sh, b->map);
-    _mm_free(b->meter_in); _mm_free(b->meter_out); _mm_free(b->mix);
+    _mm_free(b->meter_in); _mm_free(b->meter_out); _mm_free(b->mix); _mm_free(b->wire);
     free(b);
 }
 
@@ -275,6 +276,7 @@ static void pass_bus(Bus* b, int64_t q, double f, bool house) {
         if (end <= start || written - start > (int64_t)GR_BUS_RING) continue;   /* nothing there, or overwritten */
         const uint32_t chs = k->ch < b->cfg.out_ch ? k->ch : b->cfg.out_ch;
         float loudest = cs->peak_out;
+        float* const wire = b->wire ? b->wire + (size_t)c * GR_BUS_CH_MAX : NULL;
         for (int64_t fr = start; fr < end;) {
             uint32_t len = gr_blk_left(fr);
             if (mixing && gr_blk_left(fr + lag) < len) len = gr_blk_left(fr + lag);
@@ -284,6 +286,7 @@ static void pass_bus(Bus* b, int64_t q, double f, bool house) {
                 const float pk = peak_of(r, len, 0.0f);
                 if (pk > b->meter_out[ch]) b->meter_out[ch] = pk;
                 if (pk > loudest) loudest = pk;
+                if (wire && pk > wire[ch]) wire[ch] = pk;
                 if (mixing && ch < b->mix_ch) {
                     float* dst = gr_blk(b->mix, MAX_TICK_FRAMES, b->mix_ch, ch, fr + lag);
                     for (uint32_t i = 0; i < len; ++i) dst[i] += r[i];
@@ -307,6 +310,10 @@ static void pass_bus(Bus* b, int64_t q, double f, bool house) {
                 for (uint32_t c = 0; c < b->mix_ch; ++c) retp[c] = gr_blk(b->mix, MAX_TICK_FRAMES, b->mix_ch, c, fr);
                 B.process(B.process_ctx, b->n, fr, sendp, b->send_ch, retp, b->mix_ch, len);
                 for (uint32_t c = 0; c < b->send_ch; ++c) b->meter_in[c] = peak_of(sendp[c], len, b->meter_in[c]);
+                if (b->wire) {
+                    float* row = b->wire + (size_t)GR_BUS_CLIENTS * GR_BUS_CH_MAX;      /* the send's row */
+                    for (uint32_t c = 0; c < b->send_ch; ++c) row[c] = peak_of(sendp[c], len, row[c]);
+                }
                 done += len;
             }
         }
@@ -570,6 +577,32 @@ int gr_bus_clients(uint32_t bus, GrBusClientInfo* out, int cap) {
                 s->peak_out = 0.0f;
             }
             n++;
+        }
+    }
+    ReleaseSRWLockShared(&B.lock);
+    return n;
+}
+
+int gr_bus_client_levels(uint32_t bus, uint32_t slot, float* out, int cap) {
+    int n = 0;
+    AcquireSRWLockShared(&B.lock);
+    Bus* b = bus < GR_BUS_MAX ? B.bus[bus] : NULL;
+    if (b && slot <= GR_BUS_SEND_LEVELS) {
+        float* w = b->wire;
+        if (!w) {                                    /* first asked for: kept from now on, by the service */
+            const size_t bytes = (size_t)(GR_BUS_CLIENTS + 1) * GR_BUS_CH_MAX * sizeof(float);
+            float* fresh = (float*)_mm_malloc(bytes, 16);
+            if (fresh) {
+                memset(fresh, 0, bytes);
+                w = (float*)InterlockedCompareExchangePointer((PVOID volatile*)&b->wire, fresh, NULL);
+                if (w) _mm_free(fresh); else w = fresh;
+            }
+        }
+        if (w) {
+            float* row = w + (size_t)slot * GR_BUS_CH_MAX;
+            const int chs = slot == GR_BUS_SEND_LEVELS ? (int)b->cfg.in_ch : (int)b->cfg.out_ch;
+            n = chs < cap ? chs : cap;
+            for (int i = 0; i < n; ++i) { out[i] = row[i]; row[i] = 0.0f; }
         }
     }
     ReleaseSRWLockShared(&B.lock);

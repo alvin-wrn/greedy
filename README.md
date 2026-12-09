@@ -48,13 +48,26 @@ It grew out of [RATA](https://github.com/alvin-wrn/rata), my audiovisual playgro
 ## Menus and panels
 
 - **Menus in the title bar**, after the logo: File, View, Window and Help. They open with a click, slide from one to the next as the mouse moves along the bar, and work from the keyboard too: Alt or F10 opens File, Alt plus a letter opens that menu, arrows move, Enter chooses, Esc closes.
-- **Four zones, stacks of tab groups**, as in the big editing suites: left, right, bottom (between the sides) and center. Each zone holds a stack of groups (the bottom one side by side), and each group has its own tabs, with no limit on how many.
+- **Four zones, stacks of tab groups**, as in the big editing suites: left, right, bottom and center. The bottom zone runs the whole width (room for timelines) and the sides end where it begins. Each zone holds a stack of groups (the bottom one side by side), and each group has its own tabs, with no limit on how many.
 - **Panels dock or float.** Drag a tab or a group's header out to pull it into a window of its own, which can go anywhere. Dragged over the main window it turns see-through and shows where it would go: on a group's header it joins its tabs; near a group's top or bottom edge (left or right in the bottom zone) it becomes a new group above or below; near an edge of the main window it opens that zone; on the target in the middle it takes the center. Anywhere else it just floats, and with Ctrl held it never docks. The button beside its ✕ sends it back to the zone it came from, or out again.
 - **Every line between parts is dragged:** a zone's inner edge, and the line between two groups of a stack. **Floating**, a window is resized from every edge, stays above the main window and minimises with it. Closed, a panel reopens where it was, and the whole arrangement comes back with the workspace.
 - A floating panel draws with the main window's device, shaders, atlas and caches into a surface of its own, and redraws only what changed, like the main window.
 
-## The core
+## Preview
 
+**Window › Preview** (Ctrl+Shift+P), in the center by default. A double click on a resource in the browsers sends it there, and the Preview comes to the front:
+
+| Source | What it shows |
+|---|---|
+| Screen | Live, as the screen changes (desktop duplication, on a capture thread and device of its own, on the card that drives that screen). When that card also draws Greedy, frames go from capture to view without leaving the card: a shared texture handed over with a keyed mutex, never through memory. A frame the view hasn't taken yet is skipped, never queued |
+| Image file | Any format Windows reads, decoded on a worker and scaled down past 8 192 pixels a side. The worker also builds the mip levels and makes the texture itself, so the window only swaps it in: a 10 000 × 5 000 PNG costs the window a 0.21 ms frame (103 ms when the window uploaded it) |
+| Greedy bus | Its wiring, live (experimental, see below) |
+
+Pictures are shrunk with trilinear filtering from their mip levels, fitted whole and centered. Nothing is captured or decoded while the Preview isn't on screen. Still to come: video files, cameras, single windows, the cursor in screen captures.
+
+**Bus wiring (experimental).** A bus as two maps side by side: programs playing into the bus's outputs, and Greedy's sends (the inputs) reaching every program. The channels are Greedy's, so the wires end there, facing each other in the middle. A wire is as opaque and as thick as the sound in it right now. Channels are grouped as the height allows (256 outputs read as 15 groups of 18 in a 1600 × 920 window), each group as loud as its loudest channel. It reads levels the bus service keeps per program and per channel only while it is shown, apart from the editor's meters. Not editable; it may change or go.
+
+## The core
 Everything below the interface is a set of services with no interface of their own; panels only show them. A panel can be closed, crash or be rewritten without the service behind it noticing.
 
 | Service | What it does |
@@ -118,7 +131,7 @@ Rings between Greedy and programs are laid out in blocks of 64 samples with ever
 
 **Window › Performance Monitor** (Ctrl+Shift+M). For sessions that push the machine, it shows how hard each part works and how much of that is Greedy, with two minutes of history:
 
-Every section reads the same way: the measure large, its scale small after it, **Greedy's share** at the right, and below it a graph where **Greedy's part is solid** and the rest of the system the same violet seen through. At a glance you see how busy the machine is, how much of that is Greedy, and, on the processor, how evenly the load spreads over every logical processor.
+Sections share the width in columns of a readable size (Processor, Memory and Graphics side by side on a wide panel, one column on a narrow one), since graphs and the processors' columns only get harder to read when stretched. Every section reads the same way: the measure large, its scale small after it, **Greedy's share** at the right, and below it a graph where **Greedy's part is solid** and the rest of the system the same violet seen through. At a glance you see how busy the machine is, how much of that is Greedy, and, on the processor, how evenly the load spreads over every logical processor.
 
 | Section | What it shows |
 |---|---|
@@ -178,9 +191,9 @@ src/
   hw/     hardware detection and live performance sampling
   gfx/    device, swap chain, canvas, atlas, shaders, text, SVG
   io/     live device, loopback, screen, window and camera detection
-  media/  the file tree behind the Media Browser
+  media/  the file tree behind the Media Browser, the Preview's sources (screen capture, images)
   asio/   Greedy's buses: the driver DLL, the bus service, the sample-rate converter
-  ui/     theme, icons, widgets, title bar, menus, docked panels, status bar, the browsers' and monitor's views
+  ui/     theme, icons, widgets, title bar, menus, docked panels, status bar, the browsers', Preview's and monitor's views, the bus wiring
   app/    start-up, the frameless window, floating panel windows, the loop
 res/      manifest and resources
 tools/    gr_mkicon: builds greedy.ico from the logo with the app's own rasteriser

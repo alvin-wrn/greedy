@@ -243,14 +243,42 @@ float gr_perfmon_draw(GrUi* ui, GrRectF body, float scroll, const GrPerfView* v,
         if (f) gr_text(ui->canvas, f, x, y + gr_px(ui, 20.0f), L"Measuring\x2026", GR_C_TEXT_FAINT, w);
         return gr_px(ui, 40.0f);
     }
-    const float gap = gr_px(ui, 14.0f);
-    y = processor(ui, x, y, w, v) + gap;
-    y = memory(ui, x, y, w, v) + gap;
-    for (int g = 0; g < v->gpu_count; ++g) y = graphics(ui, x, y, w, v, gpus, g, e) + gap;
-    y = disks(ui, x, y, w, v) + gap;
-    y = greedy(ui, x, y, w, v, e) + gap;
-    y = deadlines(ui, x, y, w, e) + gap;
-    y = scheduler(ui, x, y, w) + gap;
-    y = incidents(ui, x, y, w) + gap;
+    /* Sections read best between COL_MIN and COL_MAX wide: wider, graphs and the processors' columns only
+       stretch (and get harder to read). So the width is shared in columns of at least COL_MIN, filled in
+       reading order row by row; each row as tall as its tallest section. Narrow, it is one column. */
+    enum { S_PROCESSOR, S_MEMORY, S_GRAPHICS, S_DISK, S_GREEDY, S_DEADLINES, S_SCHEDULER, S_INCIDENTS };
+    int order[16], count = 0;
+    order[count++] = S_PROCESSOR;
+    order[count++] = S_MEMORY;
+    for (int g = 0; g < v->gpu_count && count < 9; ++g) order[count++] = S_GRAPHICS | (g << 8);
+    order[count++] = S_DISK;
+    order[count++] = S_GREEDY;
+    order[count++] = S_DEADLINES;
+    order[count++] = S_SCHEDULER;
+    order[count++] = S_INCIDENTS;
+    const float gap = gr_px(ui, 14.0f), col_gap = gr_px(ui, 28.0f);
+    const float col_min = gr_px(ui, 330.0f), col_max = gr_px(ui, 640.0f);
+    const int cols = GR_CLAMP((int)((w + col_gap) / (col_min + col_gap)), 1, count);
+    const float cw = cols == 1 ? w : fminf(col_max, floorf((w - col_gap * (float)(cols - 1)) / (float)cols));
+    for (int i = 0; i < count; i += cols) {
+        float bottom = y;
+        for (int k = 0; k < cols && i + k < count; ++k) {
+            const float cx = roundf(x + (cw + col_gap) * (float)k);
+            float end = y;
+            const int s = order[i + k];
+            switch (s & 0xFF) {
+                case S_PROCESSOR: end = processor(ui, cx, y, cw, v); break;
+                case S_MEMORY:    end = memory(ui, cx, y, cw, v); break;
+                case S_GRAPHICS:  end = graphics(ui, cx, y, cw, v, gpus, s >> 8, e); break;
+                case S_DISK:      end = disks(ui, cx, y, cw, v); break;
+                case S_GREEDY:    end = greedy(ui, cx, y, cw, v, e); break;
+                case S_DEADLINES: end = deadlines(ui, cx, y, cw, e); break;
+                case S_SCHEDULER: end = scheduler(ui, cx, y, cw); break;
+                default:          end = incidents(ui, cx, y, cw); break;
+            }
+            bottom = fmaxf(bottom, end);
+        }
+        y = bottom + gap;
+    }
     return y - top + gr_px(ui, 8.0f);
 }

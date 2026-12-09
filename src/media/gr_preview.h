@@ -1,0 +1,58 @@
+#ifndef GR_PREVIEW_H
+#define GR_PREVIEW_H
+
+/* What the preview shows, apart from how it is shown: a source (a screen, an image file, a bus...) and,
+   for those that have one, its picture, kept current.
+
+   - Screens are captured on a thread of their own with the system's desktop duplication, on a device of
+     their own on the card that drives that screen. New pictures arrive only when the screen changes.
+     When that card is also the one that draws Greedy, the picture goes from capture to view on the card
+     (a shared texture, handed over with a keyed mutex): nothing crosses through memory. Otherwise it is
+     read back once and uploaded (and the stats say so).
+   - Image files are decoded on a worker (any format Windows reads), at most 8192 pixels a side.
+   - Everything is made only while a view watches; a source that is replaced stops at once.
+   The view gets the latest picture on its own device, with mip levels, ready to be shrunk smoothly. */
+
+#include "base/gr_res.h"
+#include "gfx/gr_device.h"
+
+typedef enum GrPreviewKind {
+    GR_PREVIEW_NONE,
+    GR_PREVIEW_SCREEN,          /* ext: its HMONITOR */
+    GR_PREVIEW_IMAGE,           /* path */
+    GR_PREVIEW_BUS,             /* ext: the bus number */
+    GR_PREVIEW_OTHER,           /* known, not shown yet (windows, cameras, audio, video files...) */
+} GrPreviewKind;
+
+typedef struct GrPreviewSource {
+    GrPreviewKind kind;
+    GrResId       res;          /* a resource, or 0 for a file */
+    uint64_t      ext;
+    wchar_t       name[128];
+    wchar_t       detail[128];
+    wchar_t       path[MAX_PATH];
+} GrPreviewSource;
+
+typedef struct GrPreviewStats {
+    int      w, h;              /* the picture */
+    double   fps;               /* new pictures a second, over the last second */
+    uint64_t frames, skipped;   /* skipped: the view had not taken the last one yet */
+    bool     on_card;           /* from capture to view without going through memory */
+    wchar_t  status[96];        /* what went wrong, if anything */
+} GrPreviewStats;
+
+enum { GR_PREVIEW_SOURCE = 1, GR_PREVIEW_PICTURE = 2 };   /* the topic's a: the source changed, a new picture */
+
+void     gr_preview_start(void);
+void     gr_preview_stop(void);
+uint32_t gr_preview_topic(void);
+void     gr_preview_show(const GrPreviewSource* s);
+void     gr_preview_get(GrPreviewSource* out);
+void     gr_preview_watch(bool on);                       /* a view shows it: pictures are made only then */
+/* On the drawing thread: the latest picture on this device, or NULL */
+ID3D11ShaderResourceView* gr_preview_picture(GrDevice* d, int* w, int* h);
+void     gr_preview_use_device(GrDevice* d);             /* the drawing device: image files become textures on it as they load */
+void     gr_preview_device_lost(void);                    /* lets go of everything on the drawing device */
+void     gr_preview_stats(GrPreviewStats* out);
+
+#endif

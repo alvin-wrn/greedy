@@ -56,6 +56,12 @@ bool gr_bus_remove(uint32_t bus);
 int  gr_bus_clients(uint32_t bus, GrBusClientInfo* out, int cap);
 /* The loudest samples per channel since the last call (send and summed returns) */
 int  gr_bus_meters(uint32_t bus, float* in, int in_cap, float* out, int out_cap);
+/* What the program in one slot plays into each of the bus's outputs: the loudest since the last call. The
+   first call starts keeping these for that bus (a few hundred KB), so only views that show them pay.
+   slot GR_BUS_SEND_LEVELS: what Greedy sends, per input channel. Only these views read them: they are not
+   shared with gr_bus_meters' readers. */
+#define GR_BUS_SEND_LEVELS GR_BUS_CLIENTS
+int  gr_bus_client_levels(uint32_t bus, uint32_t slot, float* out, int cap);
 /* The coordinator's say, in frames: how far behind now programs read the send, how far behind now
    Greedy reads what they play, and a deliberate delay both ways. UINT32_MAX: from the timing setting. */
 void gr_bus_set_margins(uint32_t bus, uint32_t send_margin, uint32_t ret_margin, uint32_t delay);
