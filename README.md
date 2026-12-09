@@ -133,7 +133,20 @@ Each Greedy bus is an ASIO driver of its own ("Greedy Bus 1", "Greedy Bus 2"...)
 - **Visible per program.** The editor lists the programs on the bus with their rate, buffer, latencies and dropouts, a meter each, and a meter for every channel.
 - **Listing a bus as an ASIO driver** needs an administrator once per change: Greedy asks Windows with one prompt and does that one step elevated. 64- and 32-bit drivers are built and listed together.
 
-Rings between Greedy and programs are laid out in blocks of 64 samples with every channel side by side, so a pass over all channels is one sequential sweep of memory. Measured with every channel open (1 024 in, 1 024 out, buffer 128): Greedy's side 20 to 25% of one core, 1 dropout in 8 s. With 2 channels and a 32-sample buffer, the fastest timing makes a 4.3 ms round trip.
+**How the signal travels.** Rings between Greedy and programs are laid out in blocks of 64 samples with every channel side by side, so a pass over all channels is one sequential sweep of memory. Each ring also carries the **peak of every channel's run of every block**, written by whoever writes the ring as it copies (the data is in its cache then). A zero peak is silence, so silence is neither written nor read: meters take one number per 64 samples, and the mix skips silent channels outright. With hundreds of channels, most are silent at any moment, so the cost follows what sounds, not what is open. The send is written straight into the ring for channels that are sounding and through a small cached scratch for the rest, so a channel that starts to sound costs one copy and a silent one costs nothing. Sample conversions (32-bit integer both ways) and the copies, sums and peaks are SSE2. Settings are written to the registry outside the lock the service takes every millisecond, so editing a bus never stalls it.
+
+**Measured** with `build\gr_busbench.exe`. It runs the bus service and the real driver DLL end to end, with fake programs that play their inputs back and no audio device anywhere; CPU is counted in cycles per thread. These runs were on a Ryzen 7 4800H that was in use at the same time, so the figures move by a few points from run to run. Every case below had no dropouts:
+
+| Bus | Before | Now |
+|---|---|---|
+| 1 024 × 1 024, buffer 128, meters only | 28.7% of a core (service pass 66 µs) | 10 to 12% (service pass 5 µs, 1.3% of a core) |
+| 1 024 × 1 024, mixed, 32 channels sounding | — | 13 to 15% |
+| 1 024 × 1 024, mixed, every channel sounding | 38% | 34 to 39% (one copy each way: as low as shared memory goes) |
+| 8 programs × 64 channels | 36% | 9 to 20% |
+
+The fastest timing with 2 channels and a 32-sample buffer gives a 4.33 ms round trip. Programs at 44.1 and 96 kHz on a 48 kHz bus are converted on the fly, and every sample format was checked.
+
+The bench also counts the service's passes that come half a millisecond late or worse. On this laptop that was 1 to 4% of them, with gaps up to 2.7 ms whatever was tried: the system's own interrupts. The fixed margins cover it today. Making margins follow the lateness actually measured belongs to latency compensation, which comes next.
 
 ## Performance Monitor
 
@@ -216,7 +229,7 @@ Needs [w64devkit](https://github.com/skeeto/w64devkit) (GCC and windres) on `PAT
 build.bat
 ```
 
-The result is `bin\greedy.exe` and the bus drivers `bin\GreedyAsio64.dll` and `bin\GreedyAsio32.dll` (the 32-bit one needs w64devkit's `i686-w64-mingw32-gcc`). It targets x86-64-v2 (SSE4.2, POPCNT), which Windows 11 24H2 itself already requires.
+The result is `bin\greedy.exe`, the buses' bench `build\gr_busbench.exe` (`gr_busbench [in] [out] [buffer] [programs] [seconds] [timing] [mix] [rate] [sounding] [programs' rate] [format]`) and the bus drivers `bin\GreedyAsio64.dll` and `bin\GreedyAsio32.dll` (the 32-bit one needs w64devkit's `i686-w64-mingw32-gcc`). It targets x86-64-v2 (SSE4.2, POPCNT), which Windows 11 24H2 itself already requires.
 
 ## License
 

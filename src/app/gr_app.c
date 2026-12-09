@@ -1113,7 +1113,9 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
 
     /* Shown hidden from the compositor until the first frame is drawn: no white or empty flash */
     gr_frame_set_cloaked(a->hwnd, true);
-    ShowWindow(a->hwnd, maximized && show != SW_SHOWMINIMIZED && show != SW_MINIMIZE ? SW_SHOWMAXIMIZED : show);
+    /* started minimized (in any way, e.g. in the background without taking the focus): as asked */
+    const bool minimized = show == SW_SHOWMINIMIZED || show == SW_MINIMIZE || show == SW_SHOWMINNOACTIVE;
+    ShowWindow(a->hwnd, maximized && !minimized ? SW_SHOWMAXIMIZED : show);
     a->shown = true;
     gr_ws_restore(&a->ws);                     /* the panels where this workstation left them */
     relayout(a);

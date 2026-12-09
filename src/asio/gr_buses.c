@@ -19,6 +19,7 @@
 #define MAX_TICK_FRAMES  (GR_BUS_RING / 4)    /* a pass moves at most this much (after a stall: skips) */
 
 static const GUID kBase = GR_BUS_CLSID_INIT(0);
+static float kZeros[GR_BUS_BLOCK] __attribute__((aligned(64)));     /* what a silent return reads as */
 
 typedef struct Cli { LONG gen; HANDLE map; float* ring; uint32_t ch; int64_t rd; } Cli;
 
@@ -31,12 +32,19 @@ typedef struct Bus {
     float*       send;
     LONG         send_gen;
     uint32_t     send_ch;
+    int64_t      send_blk;                    /* the last send block whose peaks were written (the first run of a block sets them) */
+    int64_t      send_dirty;                  /* frames of the send still to silence after the mixer left */
     Cli          cli[GR_BUS_CLIENTS];
     float*       meter_in;                    /* GR_BUS_CH_MAX each, raised by the service, read and cleared by views */
     float*       meter_out;
     float* volatile wire;                     /* (GR_BUS_CLIENTS + 1) x GR_BUS_CH_MAX: what each program plays into each output, then the send; made when first asked for */
     float*       mix;                         /* out_ch x MAX_TICK_FRAMES, blocked like the rings: returns summed, for the mixer */
     uint32_t     mix_ch;
+    uint8_t*     live;                        /* (MAX_TICK_FRAMES / GR_BUS_BLOCK) x out_ch: a channel of a mix block holds sound
+                                                 this pass (else it is silence, and isn't even cleared) */
+    float*       send_scratch;                /* send_ch x GR_BUS_BLOCK: the mixer writes here, cleared and in cache; only
+                                                 channels with sound go on to the ring */
+    uint8_t*     sounding;                    /* send_ch: the channel sounded in the last run (the mixer writes it in place) */
     uint32_t     set_send, set_ret, set_delay;    /* the coordinator's, or UINT32_MAX */
     bool         registered;
     int          clients;
@@ -49,6 +57,7 @@ static struct {
     volatile LONG quit;
     int          comp;
     volatile LONG64 worst_gap;              /* counter ticks */
+    volatile LONG64 pass_sum, pass_max, passes, late;   /* the service's own work per pass, counter ticks (gr_buses_load) */
     volatile LONG watchers;
     volatile LONG republish;                /* programs came or went: the listing is out of date */
     uint32_t     topic;
@@ -71,18 +80,19 @@ static void clsid_text(uint32_t n, wchar_t out[40]) {
 
 /* ---- Settings in the registry --------------------------------------------------------------------- */
 
-static void save_cfg(const Bus* b) {
+/* Registry work never under the lock: the service takes it every pass */
+static void save_cfg(uint32_t n, const GrBusConfig* cfg) {
     wchar_t path[96];
-    swprintf(path, 96, GR_BUS_KEY L"\\%u", b->n);
+    swprintf(path, 96, GR_BUS_KEY L"\\%u", n);
     HKEY k;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL) != ERROR_SUCCESS) return;
-    const uint32_t v[GR_BUS_REG_FIELDS] = { b->cfg.in_ch, b->cfg.out_ch, b->cfg.max_clients, b->cfg.format, b->cfg.buffer,
-                                            b->cfg.rate_policy, b->cfg.names, b->cfg.rate, b->cfg.timing, b->cfg.delay_us, b->cfg.priority, b->cfg.access };
+    const uint32_t v[GR_BUS_REG_FIELDS] = { cfg->in_ch, cfg->out_ch, cfg->max_clients, cfg->format, cfg->buffer,
+                                            cfg->rate_policy, cfg->names, cfg->rate, cfg->timing, cfg->delay_us, cfg->priority, cfg->access };
     for (int i = 0; i < GR_BUS_REG_FIELDS; ++i) RegSetValueExW(k, gr_bus_reg_names[i], 0, REG_DWORD, (const BYTE*)&v[i], sizeof(DWORD));
-    RegSetValueExW(k, L"Name", 0, REG_SZ, (const BYTE*)b->cfg.name, (DWORD)((wcslen(b->cfg.name) + 1) * sizeof(wchar_t)));
+    RegSetValueExW(k, L"Name", 0, REG_SZ, (const BYTE*)cfg->name, (DWORD)((wcslen(cfg->name) + 1) * sizeof(wchar_t)));
     wchar_t list[GR_BUS_APPS * 48 + 2];
     size_t at = 0;
-    for (uint32_t i = 0; i < b->cfg.app_count; ++i) { const size_t l = wcslen(b->cfg.apps[i]); if (!l) continue; memcpy(list + at, b->cfg.apps[i], (l + 1) * sizeof(wchar_t)); at += l + 1; }
+    for (uint32_t i = 0; i < cfg->app_count; ++i) { const size_t l = wcslen(cfg->apps[i]); if (!l) continue; memcpy(list + at, cfg->apps[i], (l + 1) * sizeof(wchar_t)); at += l + 1; }
     list[at++] = 0;
     RegSetValueExW(k, L"Apps", 0, REG_MULTI_SZ, (const BYTE*)list, (DWORD)(at * sizeof(wchar_t)));
     RegCloseKey(k);
@@ -111,12 +121,20 @@ static void make_send(Bus* b) {
     HANDLE m = NULL;
     float* r = gr_bus_ring_map(name, ch, true, &m);
     if (!r) { gr_incident(GR_INC_ERROR, B.comp, "bus.send", "bus %u: its send ring (%u channels) could not be made", b->n + 1, ch); return; }
+    float* scratch = (float*)_mm_malloc((size_t)ch * GR_BUS_BLOCK * sizeof(float), 64);
+    if (!scratch) { gr_bus_unmap(r, m); return; }
+    uint8_t* sounding = (uint8_t*)calloc(ch, 1);
+    if (!sounding) { _mm_free(scratch); gr_bus_unmap(r, m); return; }
+    _mm_free(b->send_scratch);
+    free(b->sounding);
+    b->send_scratch = scratch;
+    b->sounding = sounding;
     float* old = b->send;
     HANDLE old_map = b->send_map;
     b->sh->send_ch = ch;
     MemoryBarrier();
     b->sh->send_gen = gen;                    /* programs switch at their next pass (they also reset) */
-    b->send = r; b->send_map = m; b->send_ch = ch; b->send_gen = gen;
+    b->send = r; b->send_map = m; b->send_ch = ch; b->send_gen = gen; b->send_blk = -1; b->send_dirty = 0;
     gr_bus_unmap(old, old_map);
 }
 
@@ -141,7 +159,7 @@ static void bus_free(Bus* b) {
     gr_bus_unmap(b->send, b->send_map);
     if (b->sh) { InterlockedExchange(&b->sh->app_pid, 0); b->sh->send_gen = 0; }
     gr_bus_unmap(b->sh, b->map);
-    _mm_free(b->meter_in); _mm_free(b->meter_out); _mm_free(b->mix); _mm_free(b->wire);
+    _mm_free(b->meter_in); _mm_free(b->meter_out); _mm_free(b->mix); _mm_free(b->live); _mm_free(b->send_scratch); free(b->sounding); _mm_free(b->wire);
     free(b);
 }
 
@@ -179,17 +197,6 @@ static Bus* bus_open(uint32_t n, const GrBusConfig* cfg) {
 
 /* ---- The service ---------------------------------------------------------------------------------- */
 
-static float peak_of(const float* x, uint32_t n, float peak) {
-    const __m128 abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
-    __m128 m = _mm_set1_ps(peak);
-    uint32_t i = 0;
-    for (; i + 4 <= n; i += 4) m = _mm_max_ps(m, _mm_and_ps(_mm_loadu_ps(x + i), abs_mask));
-    float t[4];
-    _mm_storeu_ps(t, m);
-    float r = fmaxf(fmaxf(t[0], t[1]), fmaxf(t[2], t[3]));
-    for (; i < n; ++i) r = fmaxf(r, fabsf(x[i]));
-    return r;
-}
 
 static bool pid_alive(LONG pid) {
     if (!pid) return false;
@@ -259,11 +266,12 @@ static void pass_bus(Bus* b, int64_t q, double f, bool house) {
        Everything goes block by block, all channels of a block in turn: sequential sweeps. The sum is a
        small blocked ring indexed by send frame, so the mixer sees it beside the send. */
     const bool mixing = B.process && b->mix;
+    /* nothing live yet in this pass's mix blocks: a channel's run is cleared when sound first reaches it */
     if (mixing)
         for (uint32_t done = 0; done < n;) {
             const int64_t fr = from + done;
             const uint32_t len = gr_blk_left(fr) < n - done ? gr_blk_left(fr) : n - done;
-            for (uint32_t ch = 0; ch < b->mix_ch; ++ch) memset(gr_blk(b->mix, MAX_TICK_FRAMES, b->mix_ch, ch, fr), 0, len * sizeof(float));
+            memset(b->live + (size_t)(((uint64_t)fr >> 6) & (MAX_TICK_FRAMES / GR_BUS_BLOCK - 1u)) * b->mix_ch, 0, b->mix_ch);
             done += len;
         }
     for (int c = 0; c < GR_BUS_CLIENTS; ++c) {
@@ -275,22 +283,36 @@ static void pass_bus(Bus* b, int64_t q, double f, bool house) {
         const int64_t end = written < r0 + n ? written : r0 + n;
         if (end <= start || written - start > (int64_t)GR_BUS_RING) continue;   /* nothing there, or overwritten */
         const uint32_t chs = k->ch < b->cfg.out_ch ? k->ch : b->cfg.out_ch;
+        const uint32_t mc = chs < b->mix_ch ? chs : b->mix_ch;
         float loudest = cs->peak_out;
         float* const wire = b->wire ? b->wire + (size_t)c * GR_BUS_CH_MAX : NULL;
+        float* const peaks = gr_bus_peaks(k->ring, k->ch);
+        /* Block by block, from the driver's block peaks: meters take one number per channel and block,
+           the sum skips silent runs; the samples themselves are read only to be mixed */
         for (int64_t fr = start; fr < end;) {
             uint32_t len = gr_blk_left(fr);
             if (mixing && gr_blk_left(fr + lag) < len) len = gr_blk_left(fr + lag);
             if ((int64_t)len > end - fr) len = (uint32_t)(end - fr);
-            for (uint32_t ch = 0; ch < chs; ++ch) {
-                const float* r = gr_blk(k->ring, GR_BUS_RING, k->ch, ch, fr);
-                const float pk = peak_of(r, len, 0.0f);
-                if (pk > b->meter_out[ch]) b->meter_out[ch] = pk;
+            const float* row = gr_bus_peak_row(peaks, k->ch, fr);
+            if (fr == start || !(fr & (GR_BUS_BLOCK - 1))) {            /* once per block */
+                gr_k_max_into(b->meter_out, row, chs);
+                if (wire) gr_k_max_into(wire, row, chs);
+                const float pk = gr_k_peak(row, chs);
                 if (pk > loudest) loudest = pk;
-                if (wire && pk > wire[ch]) wire[ch] = pk;
-                if (mixing && ch < b->mix_ch) {
-                    float* dst = gr_blk(b->mix, MAX_TICK_FRAMES, b->mix_ch, ch, fr + lag);
-                    for (uint32_t i = 0; i < len; ++i) dst[i] += r[i];
-                }
+            }
+            if (mixing) {
+                uint8_t* live = b->live + (size_t)(((uint64_t)(fr + lag) >> 6) & (MAX_TICK_FRAMES / GR_BUS_BLOCK - 1u)) * b->mix_ch;
+                for (uint32_t ch = 0; ch < mc; ++ch)
+                    if (row[ch] > 0.0f) {
+                        float* dst = gr_blk(b->mix, MAX_TICK_FRAMES, b->mix_ch, ch, fr + lag);
+                        if (!live[ch]) {              /* first sound in this block: clear what of it this pass hands on */
+                            const int64_t b0 = (fr + lag) & ~(int64_t)(GR_BUS_BLOCK - 1);
+                            const int64_t z0 = b0 > from ? b0 : from, z1 = b0 + GR_BUS_BLOCK < from + n ? b0 + GR_BUS_BLOCK : from + n;
+                            memset(gr_blk(b->mix, MAX_TICK_FRAMES, b->mix_ch, ch, z0), 0, (size_t)(z1 - z0) * sizeof(float));
+                            live[ch] = 1;
+                        }
+                        gr_k_add(dst, gr_blk(k->ring, GR_BUS_RING, k->ch, ch, fr), len);
+                    }
             }
             fr += len;
         }
@@ -306,16 +328,43 @@ static void pass_bus(Bus* b, int64_t q, double f, bool house) {
             for (uint32_t done = 0; done < n;) {
                 const int64_t fr = from + done;
                 const uint32_t len = gr_blk_left(fr) < n - done ? gr_blk_left(fr) : n - done;
-                for (uint32_t c = 0; c < b->send_ch; ++c) sendp[c] = gr_blk(b->send, GR_BUS_RING, b->send_ch, c, fr);
-                for (uint32_t c = 0; c < b->mix_ch; ++c) retp[c] = gr_blk(b->mix, MAX_TICK_FRAMES, b->mix_ch, c, fr);
+                /* A channel that sounded last time is written straight into the ring (it most likely sounds again);
+                   a silent one goes to the scratch, in cache, and reaches the ring only if it starts to sound */
+                for (uint32_t c = 0; c < b->send_ch; ++c) {
+                    sendp[c] = b->sounding[c] ? gr_blk(b->send, GR_BUS_RING, b->send_ch, c, fr) : b->send_scratch + (size_t)c * GR_BUS_BLOCK;
+                    memset(sendp[c], 0, len * sizeof(float));
+                }
+                const uint8_t* live = b->live + (size_t)(((uint64_t)fr >> 6) & (MAX_TICK_FRAMES / GR_BUS_BLOCK - 1u)) * b->mix_ch;
+                for (uint32_t c = 0; c < b->mix_ch; ++c) retp[c] = live[c] ? gr_blk(b->mix, MAX_TICK_FRAMES, b->mix_ch, c, fr) : kZeros + (fr & (GR_BUS_BLOCK - 1));
                 B.process(B.process_ctx, b->n, fr, sendp, b->send_ch, retp, b->mix_ch, len);
-                for (uint32_t c = 0; c < b->send_ch; ++c) b->meter_in[c] = peak_of(sendp[c], len, b->meter_in[c]);
-                if (b->wire) {
-                    float* row = b->wire + (size_t)GR_BUS_CLIENTS * GR_BUS_CH_MAX;      /* the send's row */
-                    for (uint32_t c = 0; c < b->send_ch; ++c) row[c] = peak_of(sendp[c], len, row[c]);
+                /* onto the ring, with the block peaks: silent channels aren't written (their zero peak says it) */
+                float* prow = gr_bus_peak_row(gr_bus_peaks(b->send, b->send_ch), b->send_ch, fr);
+                const bool first = (fr >> 6) != b->send_blk;
+                b->send_blk = fr >> 6;
+                for (uint32_t c = 0; c < b->send_ch; ++c) {
+                    const float pk = gr_k_peak(sendp[c], len);
+                    if (pk > 0.0f && !b->sounding[c]) memcpy(gr_blk(b->send, GR_BUS_RING, b->send_ch, c, fr), sendp[c], len * sizeof(float));
+                    b->sounding[c] = pk > 0.0f;
+                    prow[c] = first || pk > prow[c] ? pk : prow[c];
+                }
+                if (!((fr + len) & (GR_BUS_BLOCK - 1)) || done + len == n) {      /* a block's end, or the span's */
+                    gr_k_max_into(b->meter_in, prow, b->send_ch);
+                    if (b->wire) gr_k_max_into(b->wire + (size_t)GR_BUS_CLIENTS * GR_BUS_CH_MAX, prow, b->send_ch);   /* the send's row */
                 }
                 done += len;
             }
+            b->send_dirty = GR_BUS_RING;
+        } else if (b->send_dirty > 0) {
+            /* The mixer left: what it sent would come round again with every lap of the ring. A zero peak
+               is silence whatever the samples hold, so one lap of zeroed peaks silences it. */
+            for (uint32_t done = 0; done < n;) {
+                const int64_t fr = from + done;
+                const uint32_t len = gr_blk_left(fr) < n - done ? gr_blk_left(fr) : n - done;
+                memset(gr_bus_peak_row(gr_bus_peaks(b->send, b->send_ch), b->send_ch, fr), 0, b->send_ch * sizeof(float));
+                done += len;
+            }
+            b->send_dirty -= n;
+            b->send_blk = -1;
         }
         MemoryBarrier();
         s->send_write = frame;
@@ -334,6 +383,7 @@ static DWORD WINAPI service(void* arg) {
         if (set) av = set(L"Pro Audio", &task);
     }
     if (!av) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    gr_bus_thread_full_speed();
     const double f = qpc_freq();
     uint32_t tick = 0;
     /* One-shot waits on a fixed schedule (a periodic timer drifts to the system tick's mercy) */
@@ -352,12 +402,17 @@ static DWORD WINAPI service(void* arg) {
         if (q - next > 4 * step) next = q + step;     /* behind by a lot: don't race to catch up */
         static int64_t prev;
         if (prev && q - prev > B.worst_gap) B.worst_gap = q - prev;
+        if (prev && q - prev > step + step / 2) InterlockedIncrement64(&B.late);      /* half a pass late or worse */
         prev = q;
         const bool house = (tick++ % HOUSE_EVERY) == 0;
         if (B.watchers && tick % 33 == 0) gr_event_post(B.topic, 0, 0, NULL);
         AcquireSRWLockShared(&B.lock);
         for (uint32_t i = 0; i < GR_BUS_MAX; ++i) if (B.bus[i]) pass_bus(B.bus[i], q, f, house);
         ReleaseSRWLockShared(&B.lock);
+        const int64_t spent = qpc_now() - q;
+        InterlockedAdd64(&B.pass_sum, spent);
+        InterlockedIncrement64(&B.passes);
+        if (spent > B.pass_max) B.pass_max = spent;
         if (B.republish && InterlockedExchange(&B.republish, 0)) publish();   /* rare: outside the lock */
     }
     if (av && avrt) {
@@ -486,13 +541,17 @@ bool gr_bus_get(uint32_t bus, GrBusInfo* out) {
 static void size_mix(Bus* b) {
     if (b->mix && b->mix_ch == b->cfg.out_ch) return;
     _mm_free(b->mix);
-    b->mix = (float*)_mm_malloc((size_t)b->cfg.out_ch * MAX_TICK_FRAMES * sizeof(float), 16);
+    _mm_free(b->live);
+    b->mix = (float*)_mm_malloc((size_t)b->cfg.out_ch * MAX_TICK_FRAMES * sizeof(float), 64);
+    b->live = (uint8_t*)_mm_malloc((size_t)b->cfg.out_ch * (MAX_TICK_FRAMES / GR_BUS_BLOCK), 64);
+    if (!b->live) { _mm_free(b->mix); b->mix = NULL; }
     b->mix_ch = b->mix ? b->cfg.out_ch : 0;
     if (b->mix) memset(b->mix, 0, (size_t)b->cfg.out_ch * MAX_TICK_FRAMES * sizeof(float));
 }
 
 int gr_bus_add(const GrBusConfig* cfg) {
     int n = -1;
+    GrBusConfig saved;
     AcquireSRWLockExclusive(&B.lock);
     for (int i = 0; i < GR_BUS_MAX; ++i) if (!B.bus[i]) { n = i; break; }
     if (n >= 0) {
@@ -502,16 +561,17 @@ int gr_bus_add(const GrBusConfig* cfg) {
         if (!c.name[0]) swprintf(c.name, 32, L"Greedy Bus %d", n + 1);
         gr_bus_config_sane(&c);
         Bus* b = bus_open((uint32_t)n, &c);
-        if (b) { B.bus[n] = b; save_cfg(b); }
+        if (b) { B.bus[n] = b; saved = b->cfg; }
         else n = -1;
     }
     ReleaseSRWLockExclusive(&B.lock);
-    if (n >= 0) { publish(); gr_log("Bus      %d added", n + 1); }
+    if (n >= 0) { save_cfg((uint32_t)n, &saved); publish(); gr_log("Bus      %d added", n + 1); }
     return n;
 }
 
 bool gr_bus_set(uint32_t bus, const GrBusConfig* cfg) {
     bool ok = false, names = false;
+    GrBusConfig saved;
     AcquireSRWLockExclusive(&B.lock);
     Bus* b = bus < GR_BUS_MAX ? B.bus[bus] : NULL;
     if (b) {
@@ -529,12 +589,19 @@ bool gr_bus_set(uint32_t bus, const GrBusConfig* cfg) {
         if (c.in_ch != o.in_ch) make_send(b);
         size_mix(b);
         if (reset) InterlockedIncrement(&b->sh->config_seq);
-        if (names) b->registered = is_registered(&c, bus);
-        save_cfg(b);
+        saved = c;
         ok = true;
     }
     ReleaseSRWLockExclusive(&B.lock);
-    if (ok) publish();
+    if (!ok) return false;
+    save_cfg(bus, &saved);
+    if (names) {
+        const bool reg = is_registered(&saved, bus);
+        AcquireSRWLockExclusive(&B.lock);
+        if (B.bus[bus]) B.bus[bus]->registered = reg;
+        ReleaseSRWLockExclusive(&B.lock);
+    }
+    publish();
     return ok;
 }
 
@@ -644,6 +711,16 @@ bool gr_buses_registration_needed(void) {
 void gr_buses_watch(bool on) { if (on) InterlockedIncrement(&B.watchers); else InterlockedDecrement(&B.watchers); }
 uint32_t gr_buses_topic(void) { if (!B.topic) B.topic = gr_event_topic("asio.buses.meters"); return B.topic; }
 
+void gr_buses_load(GrBusLoad* out) {
+    const double ms = 1000.0 / qpc_freq();
+    const int64_t n = InterlockedExchange64(&B.passes, 0), sum = InterlockedExchange64(&B.pass_sum, 0), mx = InterlockedExchange64(&B.pass_max, 0);
+    out->passes = (uint64_t)n;
+    out->late = (uint64_t)InterlockedExchange64(&B.late, 0);
+    out->pass_mean_us = n ? (double)sum / (double)n * ms * 1000.0 : 0.0;
+    out->pass_max_us = (double)mx * ms * 1000.0;
+    out->gap_max_ms = (double)InterlockedExchange64(&B.worst_gap, 0) * ms;
+}
+
 double gr_buses_worst_gap_ms(void) { return (double)InterlockedExchange64(&B.worst_gap, 0) / qpc_freq() * 1000.0; }
 
 bool gr_buses_registering(void) { return B.registering != 0; }
@@ -673,8 +750,15 @@ static DWORD WINAPI reg_wait(void* arg) {
     DeleteFileW(j->list);
     free(j->params);
     free(j);
+    /* read under no lock (a registry read per bus: the service mustn't wait on them), applied under it */
+    static GrBusConfig cfgs[GR_BUS_MAX];
+    static bool have[GR_BUS_MAX], reg[GR_BUS_MAX];
+    AcquireSRWLockShared(&B.lock);
+    for (uint32_t i = 0; i < GR_BUS_MAX; ++i) { have[i] = B.bus[i] != NULL; if (have[i]) cfgs[i] = B.bus[i]->cfg; }
+    ReleaseSRWLockShared(&B.lock);
+    for (uint32_t i = 0; i < GR_BUS_MAX; ++i) reg[i] = have[i] && is_registered(&cfgs[i], i);
     AcquireSRWLockExclusive(&B.lock);
-    for (uint32_t i = 0; i < GR_BUS_MAX; ++i) if (B.bus[i]) B.bus[i]->registered = is_registered(&B.bus[i]->cfg, i);
+    for (uint32_t i = 0; i < GR_BUS_MAX; ++i) if (B.bus[i] && have[i]) B.bus[i]->registered = reg[i];
     ReleaseSRWLockExclusive(&B.lock);
     if (!code) gr_log("Buses    listed among the system's ASIO drivers");
     publish();

@@ -40,7 +40,9 @@ typedef struct GrBusClientInfo {
 
 /* The mixer's hook, on the service thread: fill the send for bus frames [frame, frame + frames), and take
    what the bus's programs played, summed, for [frame - lag, frame - lag + frames), lag = ret_margin + delay
-   (gr_bus_get). Without a hook the send is silence. */
+   (gr_bus_get). Without a hook the send is silence. The send arrives cleared: write the channels that sound,
+   the rest stay silent and cost nothing downstream. A channel nothing played into reads as zeros. frames is
+   at most GR_BUS_BLOCK (a pass calls once per block it touches). */
 typedef void (*GrBusProcess)(void* ctx, uint32_t bus, int64_t frame, float* const* send, uint32_t send_ch,
                              const float* const* ret, uint32_t ret_ch, uint32_t frames);
 
@@ -72,6 +74,10 @@ uint32_t gr_buses_topic(void);
 
 /* The service's worst gap between passes since the last call, in ms (what the margins must cover) */
 double gr_buses_worst_gap_ms(void);
+/* The service's load since the last call (both reset it, with gr_buses_worst_gap_ms): its passes, the work
+   in each (mean and worst, µs), the worst gap between two (ms) and how many came half a pass late or worse */
+typedef struct GrBusLoad { uint64_t passes, late; double pass_mean_us, pass_max_us, gap_max_ms; } GrBusLoad;
+void   gr_buses_load(GrBusLoad* out);
 
 bool gr_buses_registration_needed(void);
 bool gr_buses_register(HWND owner);         /* starts the elevated step; false: couldn't */

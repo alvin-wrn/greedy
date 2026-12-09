@@ -30,6 +30,12 @@ set "DRVSRC=src\asio\gr_asio_driver.c src\asio\gr_resample.c"
 set "DRVLIBS=-lole32 -luuid -lshell32 -ladvapi32 -luser32 -static-libgcc -Wl,--kill-at"
 gcc %CFLAGS% -shared -o bin\GreedyAsio64.dll %DRVSRC% %DRVLIBS% || exit /b 1
 echo bin\GreedyAsio64.dll
+
+rem The buses' bench (tools\gr_busbench.c): the service and the driver end to end, no audio device
+set "BASESRC="
+for %%f in (src\base\*.c) do set "BASESRC=!BASESRC! "%%f""
+gcc %CFLAGS% -Wno-missing-field-initializers -o build\gr_busbench.exe tools\gr_busbench.c src\asio\gr_buses.c !BASESRC! -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
+echo build\gr_busbench.exe
 where i686-w64-mingw32-gcc >nul 2>nul || (echo i686-w64-mingw32-gcc not found: no 32-bit driver & exit /b 0)
 i686-w64-mingw32-gcc -std=c99 -O2 -march=pentium4 -msse2 -mfpmath=sse -Wall -Wextra -Isrc %DEFS% -shared -o bin\GreedyAsio32.dll %DRVSRC% %DRVLIBS% || exit /b 1
 echo bin\GreedyAsio32.dll

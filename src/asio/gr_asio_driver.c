@@ -57,6 +57,7 @@ typedef struct Driver {
     HANDLE         ret_map;
     float*         ret;
     uint32_t       ret_ch;
+    int64_t        ret_blk;                 /* the last return block whose peaks were written */
     float*         stage_in;                /* n_in x stage_len: each channel's stretch, contiguous */
     float*         stage_out;
     uint32_t       stage_len;
@@ -140,11 +141,12 @@ static void to_program(const Driver* d, const float* x, uint8_t* out, uint32_t n
     switch (d->cfg.format) {
         case GR_BUS_FMT_FLOAT32: memcpy(out, x, n * sizeof(float)); break;
         case GR_BUS_FMT_INT32: {
+            /* rounded to nearest; the top clamps to the largest float below 2^31 (the bottom saturates by itself) */
             int32_t* o = (int32_t*)out;
-            for (uint32_t i = 0; i < n; ++i) {
-                float v = x[i] * 2147483648.0f;
-                o[i] = v >= 2147483520.0f ? INT32_MAX : v <= -2147483648.0f ? INT32_MIN : (int32_t)v;
-            }
+            const __m128 scale = _mm_set1_ps(2147483648.0f), top = _mm_set1_ps(2147483520.0f);
+            uint32_t i = 0;
+            for (; i + 4 <= n; i += 4) _mm_storeu_si128((__m128i*)(o + i), _mm_cvtps_epi32(_mm_min_ps(_mm_mul_ps(_mm_loadu_ps(x + i), scale), top)));
+            for (; i < n; ++i) o[i] = _mm_cvtss_si32(_mm_min_ss(_mm_mul_ss(_mm_set_ss(x[i]), scale), top));
             break;
         }
         case GR_BUS_FMT_INT24:
@@ -160,7 +162,14 @@ static void to_program(const Driver* d, const float* x, uint8_t* out, uint32_t n
 static void from_program(const Driver* d, const uint8_t* in, float* x, uint32_t n) {
     switch (d->cfg.format) {
         case GR_BUS_FMT_FLOAT32: memcpy(x, in, n * sizeof(float)); break;
-        case GR_BUS_FMT_INT32: { const int32_t* s = (const int32_t*)in; for (uint32_t i = 0; i < n; ++i) x[i] = (float)s[i] * (1.0f / 2147483648.0f); break; }
+        case GR_BUS_FMT_INT32: {
+            const int32_t* s = (const int32_t*)in;
+            const __m128 scale = _mm_set1_ps(1.0f / 2147483648.0f);
+            uint32_t i = 0;
+            for (; i + 4 <= n; i += 4) _mm_storeu_ps(x + i, _mm_mul_ps(_mm_cvtepi32_ps(_mm_loadu_si128((const __m128i*)(s + i))), scale));
+            for (; i < n; ++i) x[i] = (float)s[i] * (1.0f / 2147483648.0f);
+            break;
+        }
         case GR_BUS_FMT_INT24:
             for (uint32_t i = 0; i < n; ++i) {
                 const int32_t s = (int32_t)((uint32_t)in[3 * i] << 8 | (uint32_t)in[3 * i + 1] << 16 | (uint32_t)in[3 * i + 2] << 24) >> 8;
@@ -234,6 +243,7 @@ static DWORD WINAPI engine(void* arg) {
     if (!av) SetThreadPriority(GetCurrentThread(), d->cfg.priority == GR_BUS_PRIO_NORMAL ? THREAD_PRIORITY_ABOVE_NORMAL :
                                                    d->cfg.priority == GR_BUS_PRIO_HIGH ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_TIME_CRITICAL);
 
+    gr_bus_thread_full_speed();
     GrBusClient* me = &d->sh->clients[d->slot];
     const double f = qpc_freq();
     Line own = { false, d->rate, qpc_now(), 0, d->rate / f, 0 };
@@ -298,6 +308,7 @@ static DWORD WINAPI engine(void* arg) {
             const uint32_t ret_margin = cur.app ? d->sh->ret_margin + d->sh->delay : 0;
             in_cur = d0 - send_margin - (int64_t)ceil(p_bus);
             ret_cur = d0 + (int64_t)ceil(p_bus) + (cur.app ? d->sh->delay : 0);
+            d->ret_blk = -1;
             me->ret_start = ret_cur;
             me->ret_write = ret_cur;
             /* When its sound is, in bus frames (the latency coordination works from these) */
@@ -335,13 +346,16 @@ static DWORD WINAPI engine(void* arg) {
         /* Float at the bus's rate: straight into the program's buffers, no stretch, no conversion */
         const bool direct = d->rs_in.bypass && d->cfg.format == GR_BUS_FMT_FLOAT32;
         if (have_send) {
+            float* const peaks = gr_bus_peaks(d->send, d->send_ch);
             for (uint32_t done = 0; done < pin.inputs;) {
                 const int64_t fr = in_cur + done;
                 const uint32_t len = gr_blk_left(fr) < pin.inputs - done ? gr_blk_left(fr) : pin.inputs - done;
+                const float* row = gr_bus_peak_row(peaks, d->send_ch, fr);
                 for (uint32_t i = 0; i < d->n_in; ++i) {
                     const uint32_t ch = d->ins[i].ch;
                     float* dst = direct ? (float*)d->ins[i].buf[idx] + done : d->stage_in + (size_t)i * d->stage_len + done;
-                    if (ch < d->send_ch) memcpy(dst, gr_blk(d->send, GR_BUS_RING, d->send_ch, ch, fr), len * sizeof(float));
+                    /* a silent run (zero peak) is written, not read */
+                    if (ch < d->send_ch && row[ch] > 0.0f) memcpy(dst, gr_blk(d->send, GR_BUS_RING, d->send_ch, ch, fr), len * sizeof(float));
                     else memset(dst, 0, len * sizeof(float));
                 }
                 done += len;
@@ -392,17 +406,26 @@ static DWORD WINAPI engine(void* arg) {
                 gr_rs_run(&d->rs_out, i, &pout, res, dst);
             }
         }
-        if (d->ret)                                   /* spread block by block into its return ring */
+        if (d->ret) {                                 /* spread block by block into its return ring, with its peaks */
+            float* const peaks = gr_bus_peaks(d->ret, d->ret_ch);
             for (uint32_t done = 0; done < pout.outputs;) {
                 const int64_t fr = ret_cur + done;
                 const uint32_t len = gr_blk_left(fr) < pout.outputs - done ? gr_blk_left(fr) : pout.outputs - done;
+                float* row = gr_bus_peak_row(peaks, d->ret_ch, fr);
+                const bool first = (fr >> 6) != d->ret_blk;  /* a block's first run sets its peaks, later ones raise them */
+                d->ret_blk = fr >> 6;
                 for (uint32_t i = 0; i < d->n_out; ++i) {
                     const uint32_t ch = d->outs[i].ch;
+                    if (ch >= d->ret_ch) continue;
                     const float* src = direct_out ? (const float*)d->outs[i].buf[idx] + done : d->stage_out + (size_t)i * d->stage_len + done;
-                    if (ch < d->ret_ch) memcpy(gr_blk(d->ret, GR_BUS_RING, d->ret_ch, ch, fr), src, len * sizeof(float));
+                    /* silence isn't written: its zero peak says it (the program's buffer is in cache, the ring isn't) */
+                    const float pk = gr_k_peak(src, len);
+                    if (pk > 0.0f) memcpy(gr_blk(d->ret, GR_BUS_RING, d->ret_ch, ch, fr), src, len * sizeof(float));
+                    row[ch] = first || pk > row[ch] ? pk : row[ch];
                 }
                 done += len;
-            }        gr_rs_commit(&d->rs_out, &pout);
+            }
+        }        gr_rs_commit(&d->rs_out, &pout);
         if (cur.app && d->n_out) {
             /* Greedy already took those frames: what it played came too late to be heard */
             const int64_t reading = cur.frame0 + (int64_t)((double)(qpc_now() - cur.qpc0) * cur.fpt) -
@@ -583,6 +606,11 @@ static ASIOError ASIO_CALL a_start(IASIO* p) {
     d->quit = 0;
     d->thread = CreateThread(NULL, 256 * 1024, engine, d, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!d->thread) return ASE_HWMalfunction;
+    {   /* named, for profilers and the program's own diagnostics (Windows 10 1607 and later) */
+        typedef HRESULT (WINAPI* DescFn)(HANDLE, PCWSTR);
+        DescFn desc = (DescFn)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription");
+        if (desc) desc(d->thread, L"Greedy bus engine");
+    }
     d->running = 1;
     return ASE_OK;
 }

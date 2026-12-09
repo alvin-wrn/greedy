@@ -32,13 +32,14 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <emmintrin.h>
 
 #define GR_BUS_MAX        1024                  /* the CLSID has room for 65 536 */
 #define GR_BUS_CH_MAX     1024
 #define GR_BUS_CLIENTS    64
 #define GR_BUS_RING       16384u                /* frames per channel, a power of two */
 #define GR_BUS_MAGIC      0x53554247u           /* "GBUS" */
-#define GR_BUS_VERSION    3u
+#define GR_BUS_VERSION    4u                    /* 4: rings carry block peaks */
 #define GR_BUS_APPS       32                    /* programs named in a bus's access list */
 #define GR_BUS_BUF_MIN    16
 #define GR_BUS_BUF_MAX    4096
@@ -182,9 +183,83 @@ static inline float* gr_blk(float* base, uint32_t frames, uint32_t channels, uin
 }
 static inline uint32_t gr_blk_left(int64_t f) { return GR_BUS_BLOCK - ((uint32_t)f & (GR_BUS_BLOCK - 1u)); }
 
-/* A ring section: channels x GR_BUS_RING floats */
+/* A ring section: channels x GR_BUS_RING floats, then its block peaks: [block][channel], the loudest
+   sample of each channel's run of each block, written by the ring's writer as it copies (the data is in
+   its cache then). A reader takes a block's peak after the writer's frame counter (send_write,
+   ret_write) says the block's frames are there: every frame below the counter is covered by the peak.
+   So meters read one number per 64 frames instead of 64, and a mixer skips silent runs outright: with
+   hundreds of channels, most of them are silent at any moment. A zero peak IS silence, whatever the run's
+   samples hold: writers don't write silent runs, readers don't read them. */
+#define GR_BUS_BLOCKS (GR_BUS_RING / GR_BUS_BLOCK)
+static inline float* gr_bus_peaks(float* ring, uint32_t channels) { return ring + (size_t)channels * GR_BUS_RING; }
+static inline float* gr_bus_peak_row(float* peaks, uint32_t channels, int64_t f) {
+    return peaks + (size_t)(((uint64_t)f >> 6) & (GR_BUS_BLOCKS - 1u)) * channels;
+}
+
+/* An audio thread is never slowed to save power: Windows 11 runs background processes' threads "efficiently"
+   (lower clocks, efficiency cores), and both Greedy and the programs on a bus are often in the background.
+   (Windows 10 1709 and later; harmless where it isn't known.) */
+static inline void gr_bus_thread_full_speed(void) {
+    typedef struct { ULONG Version, ControlMask, StateMask; } Throttle;
+    typedef BOOL (WINAPI* SetInfoFn)(HANDLE, int, LPVOID, DWORD);
+    SetInfoFn set = (SetInfoFn)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadInformation");
+    Throttle t = { 1, 1, 0 };                   /* version 1; execution speed: governed by us, not throttled */
+    if (set) set(GetCurrentThread(), 3 /* ThreadPowerThrottling */, &t, sizeof t);
+}
+
+/* The transport's kernels (SSE2: both drivers and Greedy have it). Runs are at most a block long. */
+static inline float gr_k_hmax(__m128 m) {
+    m = _mm_max_ps(m, _mm_shuffle_ps(m, m, _MM_SHUFFLE(1, 0, 3, 2)));
+    m = _mm_max_ps(m, _mm_shuffle_ps(m, m, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtss_f32(m);
+}
+/* The loudest sample of x */
+static inline float gr_k_peak(const float* x, uint32_t n) {
+    const __m128 abs = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+    __m128 m = _mm_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        m = _mm_max_ps(m, _mm_max_ps(_mm_and_ps(_mm_loadu_ps(x + i), abs), _mm_and_ps(_mm_loadu_ps(x + i + 4), abs)));
+    for (; i + 4 <= n; i += 4) m = _mm_max_ps(m, _mm_and_ps(_mm_loadu_ps(x + i), abs));
+    float r = gr_k_hmax(m);
+    for (; i < n; ++i) { const float a = x[i] < 0.0f ? -x[i] : x[i]; if (a > r) r = a; }
+    return r;
+}
+/* dst = src, returning src's loudest sample: one pass */
+static inline float gr_k_copy_peak(float* dst, const float* src, uint32_t n) {
+    const __m128 abs = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+    __m128 m = _mm_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m128 a = _mm_loadu_ps(src + i), b = _mm_loadu_ps(src + i + 4);
+        _mm_storeu_ps(dst + i, a); _mm_storeu_ps(dst + i + 4, b);
+        m = _mm_max_ps(m, _mm_max_ps(_mm_and_ps(a, abs), _mm_and_ps(b, abs)));
+    }
+    for (; i + 4 <= n; i += 4) { const __m128 a = _mm_loadu_ps(src + i); _mm_storeu_ps(dst + i, a); m = _mm_max_ps(m, _mm_and_ps(a, abs)); }
+    float r = gr_k_hmax(m);
+    for (; i < n; ++i) { dst[i] = src[i]; const float a = src[i] < 0.0f ? -src[i] : src[i]; if (a > r) r = a; }
+    return r;
+}
+/* dst += src */
+static inline void gr_k_add(float* dst, const float* src, uint32_t n) {
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        _mm_storeu_ps(dst + i, _mm_add_ps(_mm_loadu_ps(dst + i), _mm_loadu_ps(src + i)));
+        _mm_storeu_ps(dst + i + 4, _mm_add_ps(_mm_loadu_ps(dst + i + 4), _mm_loadu_ps(src + i + 4)));
+    }
+    for (; i + 4 <= n; i += 4) _mm_storeu_ps(dst + i, _mm_add_ps(_mm_loadu_ps(dst + i), _mm_loadu_ps(src + i)));
+    for (; i < n; ++i) dst[i] += src[i];
+}
+/* m[i] = max(m[i], x[i]): a block's peaks into meters */
+static inline void gr_k_max_into(float* m, const float* x, uint32_t n) {
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4) _mm_storeu_ps(m + i, _mm_max_ps(_mm_loadu_ps(m + i), _mm_loadu_ps(x + i)));
+    for (; i < n; ++i) if (x[i] > m[i]) m[i] = x[i];
+}
+
+/* A ring section: channels x GR_BUS_RING floats, and its block peaks */
 static inline float* gr_bus_ring_map(const wchar_t* name, uint32_t channels, bool create, HANDLE* mapping) {
-    const uint64_t size = (uint64_t)(channels ? channels : 1) * GR_BUS_RING_BYTES;
+    const uint64_t size = (uint64_t)(channels ? channels : 1) * (GR_BUS_RING_BYTES + GR_BUS_BLOCKS * sizeof(float));
     bool made = false;
     HANDLE h = gr_bus_section(name, size, create, &made);
     if (!h) return NULL;
