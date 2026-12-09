@@ -13,5 +13,7 @@ bool gr_jobs_start(int workers);
 void gr_jobs_stop(void);                    /* waits for the jobs already running; drops the rest */
 bool gr_jobs_run(GrJobFn fn, void* arg);    /* false: not started or out of memory */
 int  gr_jobs_workers(void);
+int  gr_jobs_busy(void);                    /* workers running a job right now */
+size_t gr_jobs_pending(void);               /* jobs waiting for a worker */
 
 #endif

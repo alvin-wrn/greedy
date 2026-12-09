@@ -12,6 +12,7 @@ typedef enum GrIconId {
     GR_ICON_MAXIMIZE,
     GR_ICON_RESTORE,
     GR_ICON_CLOSE,
+    GR_ICON_CHECK,
     GR_ICON_COUNT
 } GrIconId;
 

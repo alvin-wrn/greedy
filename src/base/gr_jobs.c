@@ -11,6 +11,7 @@ static size_t             g_cap, g_head, g_count;
 static HANDLE*            g_threads;
 static int                g_workers;
 static bool               g_stop;
+static volatile LONG      g_busy;          /* jobs running now */
 
 static DWORD WINAPI worker(LPVOID p) {
     (void)p;
@@ -22,7 +23,9 @@ static DWORD WINAPI worker(LPVOID p) {
         g_head = (g_head + 1u) & (g_cap - 1u);
         g_count--;
         ReleaseSRWLockExclusive(&g_lock);
+        InterlockedIncrement(&g_busy);
         j.fn(j.arg);
+        InterlockedDecrement(&g_busy);
     }
 }
 
@@ -74,3 +77,11 @@ bool gr_jobs_run(GrJobFn fn, void* arg) {
 }
 
 int gr_jobs_workers(void) { return g_workers; }
+int gr_jobs_busy(void)    { return (int)g_busy; }
+
+size_t gr_jobs_pending(void) {
+    AcquireSRWLockShared(&g_lock);
+    size_t n = g_count;
+    ReleaseSRWLockShared(&g_lock);
+    return n;
+}

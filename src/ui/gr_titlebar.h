@@ -24,6 +24,7 @@ typedef struct GrTitlebar {
     float          height;      /* pixels, from the last layout */
     float          width;
     float          button_w, logo_x, logo_size, menu_w;
+    float          text_x0;     /* where the title may start: after the menu bar, set by the owner */
 } GrTitlebar;
 
 void       gr_titlebar_layout(GrTitlebar* t, const GrUi* ui, float width);

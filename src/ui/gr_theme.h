@@ -11,6 +11,13 @@
 #define GR_C_BG            GR_RGB(0x131317)    /* work area */
 #define GR_C_CHROME        GR_RGB(0x0E0E11)    /* title bar and status bar */
 #define GR_C_LINE          GR_RGB(0x24242B)    /* separators */
+#define GR_C_PANEL         GR_RGB(0x17171C)    /* docked panels */
+#define GR_C_POPUP         GR_RGB(0x1D1D24)    /* menus */
+#define GR_C_POPUP_LINE    GR_RGB(0x2E2E38)
+#define GR_C_TRACK         GR_RGB(0x22222A)    /* empty part of meters and graphs */
+#define GR_C_ACCENT_SOFT   GR_RGBA(0x8A69F8, 0x3A)  /* highlighted menu item */
+#define GR_C_ACCENT_FILL   GR_RGBA(0x8A69F8, 0x55)  /* graph areas */
+#define GR_C_SELF          GR_RGB(0xE9E9EF)    /* Greedy's own share in graphs */
 #define GR_C_TEXT          GR_RGB(0xE9E9EF)
 #define GR_C_TEXT_DIM      GR_RGB(0x9A9AA6)
 #define GR_C_TEXT_FAINT    GR_RGB(0x62626E)
@@ -31,6 +38,15 @@
 #define GR_TITLE_PX        12.0f
 #define GR_STATUSBAR_DIP     24.0f
 #define GR_STATUS_PX       11.5f
+#define GR_MENU_PX         12.0f               /* menu bar and menus */
+#define GR_MENU_ITEM_H     26.0f
+#define GR_MENU_MIN_W      220.0f
+#define GR_PANEL_W         320.0f              /* docked panel, default width */
+#define GR_PANEL_MIN_W     260.0f
+#define GR_PANEL_HEADER_H  30.0f
+#define GR_SECTION_PX      10.5f               /* section titles in panels */
+#define GR_LABEL_PX        11.5f
+#define GR_VALUE_PX        17.0f               /* big numbers */
 #define GR_HOVER_IN_S      0.08f               /* hover fades in quickly and out a little slower */
 #define GR_HOVER_OUT_S     0.16f
 
