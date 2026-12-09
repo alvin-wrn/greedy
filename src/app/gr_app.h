@@ -7,6 +7,7 @@
 
 #include <windows.h>
 
-int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace);
+/* show_bus: a bus to show at once (its driver's control panel started Greedy), or -1 */
+int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus);
 
 #endif

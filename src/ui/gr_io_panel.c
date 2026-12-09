@@ -1,4 +1,5 @@
 #include "ui/gr_io_panel.h"
+#include "asio/gr_buses.h"
 #include "base/gr_cmd.h"
 #include "base/gr_events.h"
 #include "base/gr_res.h"
@@ -9,10 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <math.h>
 #include <wctype.h>
 
-enum { HIT_SEARCH = 1, HIT_SCROLL, HIT_NEW_BUS };
-enum { KIND_TAB = 1, KIND_SECTION, KIND_ROW };
+enum { HIT_SEARCH = 1, HIT_SCROLL, HIT_NEW_BUS, HIT_ED_SCROLL, HIT_ED_NAME, HIT_REMOVE, HIT_REGISTER, HIT_CONVERT, HIT_ED_APP,
+       HIT_IN = 100, HIT_OUT = 110, HIT_MAXP = 120, HIT_BUF = 130, HIT_RATE = 140, HIT_DELAY = 150 };   /* steppers: id, id+1 (-), id+2 (+) */
+enum { KIND_TAB = 1, KIND_SECTION, KIND_ROW, KIND_PROGS, KIND_FMT, KIND_BUFMODE, KIND_NAMES, KIND_TIMING, KIND_PRIO, KIND_ACCESS, KIND_APP };
 enum { TAB_ASIO, TAB_AUDIO, TAB_VIDEO, TABS };
 
 typedef struct Section { GrResKind kind; const wchar_t* title; GrIconId icon; int tab; } Section;
@@ -21,8 +24,8 @@ static const Section kSections[] = {
     { GR_RES_ASIO,           L"ASIO DRIVERS",       GR_ICON_BUS,      TAB_ASIO },
     { GR_RES_AUDIO_IN,       L"INPUTS",             GR_ICON_MIC,      TAB_AUDIO },
     { GR_RES_AUDIO_OUT,      L"OUTPUTS",            GR_ICON_SPEAKER,  TAB_AUDIO },
-    { GR_RES_AUDIO_LOOPBACK, L"WHAT OUTPUTS PLAY",  GR_ICON_LOOPBACK, TAB_AUDIO },
-    { GR_RES_APP_LOOPBACK,   L"WHAT APPS PLAY",     GR_ICON_LOOPBACK, TAB_AUDIO },
+    { GR_RES_AUDIO_LOOPBACK, L"SYSTEM LOOPBACKS",  GR_ICON_LOOPBACK, TAB_AUDIO },
+    { GR_RES_APP_LOOPBACK,   L"APP LOOPBACKS",      GR_ICON_LOOPBACK, TAB_AUDIO },
     { GR_RES_DISPLAY,        L"SCREENS",            GR_ICON_MONITOR,  TAB_VIDEO },
     { GR_RES_WINDOW,         L"WINDOWS",            GR_ICON_WINDOW,   TAB_VIDEO },
     { GR_RES_CAMERA,         L"CAMERAS",            GR_ICON_CAMERA,   TAB_VIDEO },
@@ -46,7 +49,25 @@ typedef struct View {
     GrScroll   scroll;
     GrRectF    r_search, list;
     float      row_h, head_h;
-    int        sub_res, sub_cmd;
+    int        sub_res, sub_cmd, sub_meter;
+    /* The bus editor (ASIO tab, a Greedy bus selected) */
+    int        bus;                                    /* -1: none */
+    GrBusInfo  info;
+    GrTextBox  name, app;
+    bool       naming, adding;
+    GrRectF    r_app;
+    GrScroll   ed_scroll;
+    GrRectF    editor, r_name;
+    uint32_t   dragging;                               /* a stepper's value being scrubbed */
+    float      drag_x;
+    uint32_t   drag_from, drag_val;
+    float      m_in[GR_BUS_CH_MAX], m_out[GR_BUS_CH_MAX];   /* shown levels, falling back slowly */
+    float      m_prog[GR_BUS_CLIENTS];
+    GrBusClientInfo progs[GR_BUS_CLIENTS];
+    int        nprogs;
+    bool       watching;
+    bool       select_new;                         /* New bus pressed: select it when it shows */
+    uint8_t    had_bus[GR_BUS_MAX];
 } View;
 
 static View* view_of(GrPanel* p) { return (View*)p->ctx; }
@@ -66,6 +87,9 @@ static void snapshot(View* v) {
         }
         v->count[s] = GR_MIN(n, v->cap[s]);
     }
+    if (v->select_new)
+        for (int i = 0; i < v->count[0]; ++i)
+            if (v->items[0][i].ext < GR_BUS_MAX && !v->had_bus[v->items[0][i].ext]) { v->sel = v->items[0][i].id; v->select_new = false; break; }
     v->rows_dirty = true;
 }
 
@@ -202,6 +226,262 @@ static void draw_rows(View* v, GrUi* ui) {
     gr_scroll_draw(ui, p, HIT_SCROLL, &v->scroll, L);
 }
 
+/* ---- The bus editor ----------------------------------------------------------------------------- */
+
+static const uint32_t kRates[] = { 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000 };
+#define RATES ((int)GR_COUNT(kRates))
+
+/* The selected row's bus, if it is one of Greedy's */
+static int selected_bus(View* v) {
+    if (v->tab != TAB_ASIO) return -1;
+    for (int i = 0; i < v->count[0]; ++i) if (v->items[0][i].id == v->sel) return (int)v->items[0][i].ext;
+    return -1;
+}
+
+/* A stepper's value: what it shows and the steps it takes */
+static uint32_t step_value(const GrBusConfig* c, uint32_t id) {
+    switch (id) {
+        case HIT_IN: return c->in_ch;
+        case HIT_OUT: return c->out_ch;
+        case HIT_MAXP: return c->max_clients;
+        case HIT_BUF: return c->buffer ? c->buffer : 256;
+        case HIT_RATE: return c->rate;
+        case HIT_DELAY: return c->delay_us / 1000u;
+    }
+    return 0;
+}
+static void step_set(GrBusConfig* c, uint32_t id, uint32_t v) {
+    switch (id) {
+        case HIT_IN: c->in_ch = GR_CLAMP(v, 1u, (uint32_t)GR_BUS_CH_MAX); break;
+        case HIT_OUT: c->out_ch = GR_CLAMP(v, 1u, (uint32_t)GR_BUS_CH_MAX); break;
+        case HIT_MAXP: c->max_clients = GR_CLAMP(v, 2u, (uint32_t)GR_BUS_CLIENTS); break;
+        case HIT_BUF: c->buffer = GR_CLAMP(v, (uint32_t)GR_BUS_BUF_MIN, (uint32_t)GR_BUS_BUF_MAX); break;
+        case HIT_RATE: c->rate = v; break;
+        case HIT_DELAY: c->delay_us = GR_MIN(v, 2000u) * 1000u; break;
+    }
+}
+/* One step: channels and programs by one, buffers by powers of two, rates through the standard ones */
+static uint32_t step_next(uint32_t id, uint32_t v, int dir) {
+    if (id == HIT_BUF) { uint32_t p = 16; while (p < v) p <<= 1; if (dir > 0) return p == v ? p << 1 : p; return p == v ? p >> 1 : p >> 1; }
+    if (id == HIT_RATE) {
+        int at = 0;
+        for (int i = 0; i < RATES; ++i) if (kRates[i] <= v) at = i;
+        at = GR_CLAMP(at + dir, 0, RATES - 1);
+        return kRates[at];
+    }
+    return dir > 0 ? v + 1 : (v ? v - 1 : 0);
+}
+static void step_text(uint32_t id, uint32_t v, wchar_t* out, int cap) {
+    if (id == HIT_RATE) swprintf(out, cap, v % 1000 ? L"%.1f kHz" : L"%.0f kHz", v / 1000.0);
+    else if (id == HIT_DELAY) swprintf(out, cap, L"%u ms", v);
+    else swprintf(out, cap, L"%u", v);
+}
+
+static void apply(View* v, const GrBusConfig* c) {
+    if (v->bus < 0) return;
+    gr_bus_set((uint32_t)v->bus, c);
+    gr_bus_get((uint32_t)v->bus, &v->info);
+    gr_panel_damage(&v->panel, v->editor);
+}
+
+static void commit_name(View* v) {
+    if (!v->naming) return;
+    v->naming = false;
+    if (v->bus < 0 || !v->name.len) return;
+    GrBusConfig c = v->info.cfg;
+    lstrcpynW(c.name, v->name.text, 32);
+    apply(v, &c);
+}
+
+/* Levels on a dB scale (-60..0), as a fraction of a bar */
+static float level(float peak) { return peak <= 0.001f ? 0.0f : GR_CLAMP(1.0f + 20.0f * log10f(peak) / 60.0f, 0.0f, 1.0f); }
+static GrColor level_color(float l) { return l > 0.97f ? GR_C_WARN : l > 0.8f ? GR_RGB(0xE8C547) : GR_C_OK; }
+
+/* Every channel at a glance: a grid of small bars, as many to a row as fit */
+static float draw_meters(GrUi* ui, float x, float y, float w, const float* m, uint32_t n) {
+    GrCanvas* c = ui->canvas;
+    const float cell = gr_px(ui, n > 256 ? 5.0f : n > 64 ? 7.0f : 10.0f), gap = gr_px(ui, 1.0f), hgt = gr_px(ui, n > 256 ? 10.0f : 14.0f);
+    const int per = GR_MAX(1, (int)((w + gap) / (cell + gap)));
+    const int rows = ((int)n + per - 1) / per;
+    for (uint32_t i = 0; i < n; ++i) {
+        const float cx = x + (float)(i % (uint32_t)per) * (cell + gap), cy = y + (float)(i / (uint32_t)per) * (hgt + gap * 2.0f);
+        const GrRectF bg = { cx, cy, cell, hgt };
+        if (!gr_canvas_visible(c, bg)) continue;
+        gr_canvas_rect(c, bg, GR_C_TRACK, 0.0f);
+        const float l = level(m[i]);
+        if (l > 0.0f) gr_canvas_rect(c, (GrRectF){ cx, cy + hgt * (1.0f - l), cell, hgt * l }, level_color(l), 0.0f);
+    }
+    return (float)rows * (hgt + gap * 2.0f);
+}
+
+static float draw_editor(View* v, GrUi* ui, GrRectF E) {
+    GrPanel* p = &v->panel;
+    GrCanvas* c = ui->canvas;
+    const GrBusConfig* cfg = &v->info.cfg;
+    const float pad = gr_px(ui, GR_PAD), x = E.x + pad, w = E.w - pad * 2.0f - gr_px(ui, 6.0f);
+    const float rh = gr_px(ui, GR_CONTROL_H), gap = gr_px(ui, 6.0f), cw = fminf(w * 0.6f, gr_px(ui, 220.0f));
+    GrFont* hf = font(ui, 600, GR_SECTION_PX);
+    GrFont* small = font(ui, 400, 10.5f);
+    GrFont* f = font(ui, 400, GR_LABEL_PX);
+    if (!hf || !small || !f) return 0.0f;
+    float y = E.y - v->ed_scroll.pos + gap;
+    wchar_t t[96];
+    #define HEAD(s) do { gr_text(c, hf, x, roundf(y + gr_px(ui, 14.0f)), s, GR_C_TEXT_FAINT, 0.0f); y += gr_px(ui, 22.0f); } while (0)
+    #define ROW(label) gr_field_row(ui, x, y, w, rh, label, cw)
+    #define NEXT() (y += rh + gap)
+
+    /* Name, and whether programs can find it */
+    v->r_name = (GrRectF){ x, y, w, rh };
+    gr_textbox(ui, p, HIT_ED_NAME, v->r_name, &v->name, L"Bus name", GR_ICON_BUS, v->naming && p->focused);
+    NEXT();
+    if (v->info.registered) {
+        gr_draw_icon(ui, GR_ICON_CHECK, (GrRectF){ x, y, gr_px(ui, 14.0f), rh }, 12.0f, GR_C_OK);
+        gr_text(c, small, x + gr_px(ui, 18.0f), roundf(y + rh * 0.5f + gr_font_cap(small) * 0.5f), L"Listed as an ASIO driver under this name", GR_C_TEXT_DIM, w);
+    } else {
+        const wchar_t* lb = gr_buses_registering() ? L"Waiting for Windows\x2026" : L"List as ASIO driver";
+        const float bw = gr_button_width(ui, lb, GR_ICON_SHIELD);
+        gr_button(ui, p, HIT_REGISTER, (GrRectF){ x, y, bw, rh }, lb, GR_ICON_SHIELD, true, !gr_buses_registering());
+        gr_text(c, small, x + bw + gap, roundf(y + rh * 0.5f + gr_font_cap(small) * 0.5f), L"Not visible yet", GR_C_WARN, w - bw - gap);
+    }
+    NEXT();
+
+    HEAD(L"CHANNELS");
+    uint32_t val;
+    val = v->dragging == HIT_IN ? v->drag_val : cfg->in_ch;
+    step_text(HIT_IN, val, t, 96);
+    gr_stepper(ui, p, HIT_IN, ROW(L"Inputs"), t, true); NEXT();
+    val = v->dragging == HIT_OUT ? v->drag_val : cfg->out_ch;
+    step_text(HIT_OUT, val, t, 96);
+    gr_stepper(ui, p, HIT_OUT, ROW(L"Outputs"), t, true); NEXT();
+    static const wchar_t* const names[] = { L"Numbers", L"Routing" };
+    gr_segmented(ui, p, KIND_NAMES, ROW(L"Names"), names, 2, (int)cfg->names, true); NEXT();
+
+    HEAD(L"PROGRAMS");
+    static const wchar_t* const progs[] = { L"Shared", L"Exclusive" };
+    const bool shared = cfg->max_clients > 1;
+    gr_segmented(ui, p, KIND_PROGS, ROW(L"Programs"), progs, 2, shared ? 0 : 1, true); NEXT();
+    if (shared) {
+        val = v->dragging == HIT_MAXP ? v->drag_val : cfg->max_clients;
+        step_text(HIT_MAXP, val, t, 96);
+        gr_stepper(ui, p, HIT_MAXP, ROW(L"At most"), t, true); NEXT();
+    }
+
+    static const wchar_t* const access[] = { L"All", L"All but", L"Only" };
+    gr_segmented(ui, p, KIND_ACCESS, ROW(L"Who"), access, 3, (int)cfg->access, true); NEXT();
+    if (cfg->access != GR_BUS_ACCESS_ALL) {
+        /* The programs named, as chips (a click takes one off), and a field to name another */
+        float cx = x;
+        for (uint32_t i = 0; i < cfg->app_count; ++i) {
+            swprintf(t, 96, L"%ls  \x00D7", cfg->apps[i]);
+            const float cw2 = fminf(gr_chip_width(ui, t, NULL), w);
+            if (cx > x && cx + cw2 > x + w) { cx = x; y += rh + gap; }
+            gr_chip(ui, p, gr_id(KIND_APP, i), (GrRectF){ cx, y, cw2, rh }, t, NULL, cfg->access == GR_BUS_ACCESS_ONLY);
+            cx += cw2 + gap;
+        }
+        if (cfg->app_count) NEXT();
+        if (cfg->app_count < GR_BUS_APPS) {
+            v->r_app = (GrRectF){ x, y, w, rh };
+            gr_textbox(ui, p, HIT_ED_APP, v->r_app, &v->app, L"Add a program: name.exe, Enter", GR_ICON_PLUS, v->adding && p->focused);
+            NEXT();
+        }
+        gr_text(c, small, x, roundf(y + gr_px(ui, 8.0f)), cfg->access == GR_BUS_ACCESS_ONLY ? L"Only these may open it" : L"These may not open it", GR_C_TEXT_FAINT, w);
+        y += gr_px(ui, 16.0f);
+    }
+
+    HEAD(L"FORMAT");
+    static const wchar_t* const fmts[] = { L"Int32", L"Float", L"Int24" };
+    gr_segmented(ui, p, KIND_FMT, ROW(L"Samples"), fmts, 3, (int)cfg->format, true); NEXT();
+    static const wchar_t* const bufs[] = { L"Any", L"Fixed" };
+    gr_segmented(ui, p, KIND_BUFMODE, ROW(L"Buffer"), bufs, 2, cfg->buffer ? 1 : 0, true); NEXT();
+    if (cfg->buffer) {
+        val = v->dragging == HIT_BUF ? v->drag_val : cfg->buffer;
+        swprintf(t, 96, L"%u \x00B7 %.2f ms", val, val * 1000.0 / cfg->rate);
+        gr_stepper(ui, p, HIT_BUF, ROW(L"Samples"), t, true); NEXT();
+    }
+    val = v->dragging == HIT_RATE ? v->drag_val : cfg->rate;
+    step_text(HIT_RATE, val, t, 96);
+    gr_stepper(ui, p, HIT_RATE, ROW(L"Bus rate"), t, true); NEXT();
+    gr_switch_row(ui, p, HIT_CONVERT, (GrRectF){ x, y, w, rh }, L"Convert other rates", cfg->rate_policy == GR_BUS_RATE_ANY, true); NEXT();
+
+    HEAD(L"TIMING");
+    static const wchar_t* const timings[] = { L"Coordinated", L"Fastest", L"Delayed" };
+    gr_segmented(ui, p, KIND_TIMING, (GrRectF){ x, y, w, rh }, timings, 3, (int)cfg->timing, true); NEXT();
+    if (cfg->timing == GR_BUS_TIMING_DELAYED) {
+        val = v->dragging == HIT_DELAY ? v->drag_val : cfg->delay_us / 1000u;
+        step_text(HIT_DELAY, val, t, 96);
+        gr_stepper(ui, p, HIT_DELAY, ROW(L"Held back"), t, true); NEXT();
+    }
+    static const wchar_t* const prios[] = { L"Max", L"High", L"Normal" };
+    gr_segmented(ui, p, KIND_PRIO, ROW(L"Priority"), prios, 3, (int)cfg->priority, true); NEXT();
+    const double ms = 1000.0 / cfg->rate;
+    swprintf(t, 96, L"Margins %.2f ms in \x00B7 %.2f ms out%ls", v->info.send_margin * ms, v->info.ret_margin * ms, L"");
+    if (v->info.delay) swprintf(t + wcslen(t), 96 - wcslen(t), L" \x00B7 %.1f ms held back", v->info.delay * ms);
+    gr_text(c, small, x, roundf(y + gr_px(ui, 10.0f)), t, GR_C_TEXT_FAINT, w);
+    y += gr_px(ui, 18.0f);
+
+    HEAD(L"OPEN NOW");
+    if (!v->nprogs) { gr_text(c, small, x, roundf(y + gr_px(ui, 10.0f)), L"No program has it open", GR_C_TEXT_FAINT, w); y += gr_px(ui, 20.0f); }
+    for (int i = 0; i < v->nprogs; ++i) {
+        const GrBusClientInfo* ci = &v->progs[i];
+        const float mw = gr_px(ui, 40.0f);
+        gr_text(c, f, x, roundf(y + gr_px(ui, 13.0f)), ci->exe, ci->running ? GR_C_TEXT : GR_C_TEXT_DIM, w - mw - gap);
+        const GrRectF bar = { x + w - mw, y + gr_px(ui, 6.0f), mw, gr_px(ui, 5.0f) };
+        gr_canvas_rect(c, bar, GR_C_TRACK, 0.0f);
+        const float l = level(v->m_prog[i]);
+        if (l > 0.0f) gr_canvas_rect(c, (GrRectF){ bar.x, bar.y, bar.w * l, bar.h }, level_color(l), 0.0f);
+        if (ci->running)
+            swprintf(t, 96, L"%.1f kHz \x00B7 %u \x00B7 %.2f ms in \x00B7 %.2f ms out \x00B7 %u dropout%ls", ci->rate / 1000.0, ci->buffer,
+                     ci->lat_in_ms, ci->lat_out_ms, ci->dropouts, ci->dropouts == 1 ? L"" : L"s");
+        else swprintf(t, 96, L"Open, not running");
+        gr_text(c, small, x, roundf(y + gr_px(ui, 28.0f)), t, ci->dropouts ? GR_C_WARN : GR_C_TEXT_FAINT, w);
+        y += gr_px(ui, 36.0f);
+    }
+
+    HEAD(L"LEVELS");
+    gr_text(c, small, x, roundf(y + gr_px(ui, 9.0f)), L"Inputs", GR_C_TEXT_FAINT, w); y += gr_px(ui, 14.0f);
+    y += draw_meters(ui, x, y, w, v->m_in, cfg->in_ch) + gap;
+    gr_text(c, small, x, roundf(y + gr_px(ui, 9.0f)), L"Outputs", GR_C_TEXT_FAINT, w); y += gr_px(ui, 14.0f);
+    y += draw_meters(ui, x, y, w, v->m_out, cfg->out_ch) + gap * 2.0f;
+
+    const float bw = gr_button_width(ui, L"Remove bus", GR_ICON_CLOSE);
+    gr_button(ui, p, HIT_REMOVE, (GrRectF){ x, y, bw, rh }, L"Remove bus", GR_ICON_CLOSE, false, true);
+    y += rh + gap * 2.0f;
+    #undef HEAD
+    #undef ROW
+    #undef NEXT
+    return y - (E.y - v->ed_scroll.pos);
+}
+
+/* Meters and programs, read about 30 times a second while the editor shows */
+static void on_meter(void* ctx, const GrEvent* e) {
+    (void)e;
+    View* v = (View*)ctx;
+    if (v->bus < 0 || !v->panel.shown) return;
+    static float in[GR_BUS_CH_MAX], out[GR_BUS_CH_MAX];
+    const int n = gr_bus_meters((uint32_t)v->bus, in, GR_BUS_CH_MAX, out, GR_BUS_CH_MAX);
+    for (int i = 0; i < n; ++i) {
+        v->m_in[i] = fmaxf(in[i], v->m_in[i] * 0.8f);
+        v->m_out[i] = fmaxf(out[i], v->m_out[i] * 0.8f);
+    }
+    GrBusClientInfo now[GR_BUS_CLIENTS];
+    const int got = gr_bus_clients((uint32_t)v->bus, now, GR_BUS_CLIENTS);   /* once: it reads and lowers the meters */
+    const int np = GR_MIN(got, GR_BUS_CLIENTS);
+    for (int i = 0; i < np; ++i) {
+        const float prev = i < v->nprogs && v->progs[i].slot == now[i].slot ? v->m_prog[i] : 0.0f;
+        v->m_prog[i] = fmaxf(now[i].peak, prev * 0.8f);
+    }
+    memcpy(v->progs, now, (size_t)np * sizeof now[0]);
+    v->nprogs = np;
+    gr_bus_get((uint32_t)v->bus, &v->info);
+    gr_panel_damage(&v->panel, v->editor);
+}
+
+static void watch(View* v, bool on) {
+    if (on == v->watching) return;
+    v->watching = on;
+    gr_buses_watch(on);
+}
+
 static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     View* v = view_of(p);
     const float pad = gr_px(ui, GR_PAD), x = body.x + pad, w = body.w - pad * 2.0f;
@@ -223,8 +503,42 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     }
     gr_textbox(ui, p, HIT_SEARCH, v->r_search, &v->search, v->tab == TAB_VIDEO ? L"Search screens, windows, cameras" : L"Search devices", GR_ICON_SEARCH, v->typing && p->focused);
     y += bh + gr_px(ui, 6.0f);
-    v->list = (GrRectF){ body.x, y, body.w, fmaxf(0.0f, body.y + body.h - y) };
-    draw_rows(v, ui);
+    const float rest = fmaxf(0.0f, body.y + body.h - y);
+    /* A Greedy bus selected: the list keeps what it needs (at most two fifths), the editor the rest */
+    build_rows(v);
+    const int bus = selected_bus(v);
+    if (bus != v->bus) {
+        commit_name(v);
+        v->bus = bus;
+        v->ed_scroll.pos = 0.0f;
+        v->dragging = 0;
+        memset(v->m_in, 0, sizeof v->m_in);
+        memset(v->m_out, 0, sizeof v->m_out);
+        v->nprogs = 0;
+        if (bus >= 0 && gr_bus_get((uint32_t)bus, &v->info)) gr_textbox_set(&v->name, v->info.cfg.name);
+        else v->bus = -1;
+    }
+    watch(v, v->bus >= 0 && p->shown);
+    if (v->bus >= 0) {
+        float content = 0.0f;
+        for (size_t i = 0; i < v->rows.count; ++i) content += v->rows.items[i].item < 0 ? v->head_h : v->row_h;
+        const float lh = fminf(content, roundf(rest * 0.4f));
+        v->list = (GrRectF){ body.x, y, body.w, lh };
+        draw_rows(v, ui);
+        const float line = fmaxf(1.0f, gr_px(ui, 1.0f));
+        gr_canvas_rect(ui->canvas, (GrRectF){ body.x, y + lh, body.w, line }, GR_C_FIELD_LINE, 0.0f);
+        v->editor = (GrRectF){ body.x, y + lh + line, body.w, fmaxf(0.0f, rest - lh - line) };
+        const GrRectI outer = gr_canvas_clip_push(ui->canvas, gr_recti_of(v->editor));
+        v->ed_scroll.view = v->editor.h;
+        v->ed_scroll.content = draw_editor(v, ui, v->editor);
+        gr_scroll_clamp(&v->ed_scroll);
+        gr_canvas_clip(ui->canvas, outer);
+        gr_scroll_draw(ui, p, HIT_ED_SCROLL, &v->ed_scroll, v->editor);
+    } else {
+        v->editor = (GrRectF){ 0 };
+        v->list = (GrRectF){ body.x, y, body.w, rest };
+        draw_rows(v, ui);
+    }
 }
 
 /* ---- Input -------------------------------------------------------------------------------------- */
@@ -242,6 +556,38 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
     const bool was = v->typing;
     v->typing = id == HIT_SEARCH;
     if (was != v->typing) gr_panel_damage(p, v->r_search);
+    if (id != HIT_ED_NAME && v->naming) commit_name(v);
+    if (id != HIT_ED_APP && v->adding) { v->adding = false; gr_panel_damage(p, v->r_app); }
+    GrBusConfig cfg = v->info.cfg;
+    switch (gr_id_kind(id)) {
+        case KIND_PROGS:   cfg.max_clients = gr_id_index(id) == 1 ? 1 : GR_BUS_CLIENTS; apply(v, &cfg); gr_panel_damage_all(p); return;
+        case KIND_FMT:     cfg.format = gr_id_index(id); apply(v, &cfg); return;
+        case KIND_BUFMODE: cfg.buffer = gr_id_index(id) == 1 ? 256 : 0; apply(v, &cfg); gr_panel_damage_all(p); return;
+        case KIND_NAMES:   cfg.names = gr_id_index(id); apply(v, &cfg); return;
+        case KIND_TIMING:  cfg.timing = gr_id_index(id); if (cfg.timing == GR_BUS_TIMING_DELAYED && !cfg.delay_us) cfg.delay_us = 20000; apply(v, &cfg); gr_panel_damage_all(p); return;
+        case KIND_PRIO:    cfg.priority = gr_id_index(id); apply(v, &cfg); return;
+        case KIND_ACCESS:  cfg.access = gr_id_index(id); apply(v, &cfg); gr_panel_damage_all(p); return;
+        case KIND_APP: {
+            const uint32_t i = gr_id_index(id);
+            if (i < cfg.app_count) {
+                memmove(cfg.apps[i], cfg.apps[i + 1], (cfg.app_count - i - 1) * sizeof cfg.apps[0]);
+                cfg.app_count--;
+                memset(cfg.apps[cfg.app_count], 0, sizeof cfg.apps[0]);
+                apply(v, &cfg);
+                gr_panel_damage_all(p);
+            }
+            return;
+        }
+    }
+    if (id >= HIT_IN && id <= HIT_DELAY + 2) {
+        const uint32_t base = id - (id - HIT_IN) % 10, part = (id - HIT_IN) % 10;
+        if (part == 0) { v->dragging = base; v->drag_x = x; v->drag_from = v->drag_val = step_value(&cfg, base); return; }
+        if (part <= 2) {
+            step_set(&cfg, base, step_next(base, step_value(&cfg, base), part == 2 ? 1 : -1));
+            apply(v, &cfg);
+            return;
+        }
+    }
     switch (gr_id_kind(id)) {
         case KIND_TAB:
             v->tab = (int)gr_id_index(id);
@@ -267,22 +613,75 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
     switch (id) {
         case HIT_SEARCH:  gr_textbox_click(&v->search, &p->ui, v->r_search, x, shift, clicks); gr_panel_damage(p, v->r_search); break;
         case HIT_SCROLL:  gr_scroll_press(&v->scroll, &p->ui, v->list, y); gr_panel_damage(p, v->list); break;
+        case HIT_ED_SCROLL: gr_scroll_press(&v->ed_scroll, &p->ui, v->editor, y); gr_panel_damage(p, v->editor); break;
+        case HIT_ED_NAME:
+            v->naming = true;
+            gr_textbox_click(&v->name, &p->ui, v->r_name, x, shift, clicks);
+            gr_panel_damage(p, v->r_name);
+            break;
+        case HIT_ED_APP:
+            v->adding = true;
+            gr_textbox_click(&v->app, &p->ui, v->r_app, x, shift, clicks);
+            gr_panel_damage(p, v->r_app);
+            break;
+        case HIT_CONVERT: cfg.rate_policy = cfg.rate_policy == GR_BUS_RATE_ANY ? GR_BUS_RATE_BUS : GR_BUS_RATE_ANY; apply(v, &cfg); break;
     }
 }
 
 static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
-    (void)p; (void)x; (void)y;
-    if (id == HIT_NEW_BUS && inside) gr_cmd_run_name("asio.bus.add", 0);
+    (void)x; (void)y;
+    View* v = view_of(p);
+    if (id == HIT_NEW_BUS && inside) {
+        memset(v->had_bus, 0, sizeof v->had_bus);
+        for (int i = 0; i < v->count[0]; ++i) if (v->items[0][i].ext < GR_BUS_MAX) v->had_bus[v->items[0][i].ext] = 1;
+        v->select_new = true;
+        gr_cmd_run_name("asio.bus.add", 0);
+    }
+    if (id == HIT_REGISTER && inside) { gr_cmd_run_name("asio.bus.register", 0); gr_panel_damage(p, v->editor); }
+    if (id == HIT_REMOVE && inside && v->bus >= 0) { gr_cmd_run_name("asio.bus.remove", v->bus); v->bus = -1; v->sel = 0; gr_panel_damage_all(p); }
+    if (v->dragging && id == v->dragging) {       /* scrubbed: applied once, on letting go (each change may reset programs) */
+        GrBusConfig cfg = v->info.cfg;
+        if (v->drag_val != v->drag_from) { step_set(&cfg, v->dragging, v->drag_val); apply(v, &cfg); }
+        v->dragging = 0;
+        gr_panel_damage(p, v->editor);
+    }
 }
 
 static void drag(GrPanel* p, uint32_t id, float x, float y) {
     View* v = view_of(p);
     if (id == HIT_SEARCH) { gr_textbox_drag(&v->search, &p->ui, v->r_search, x); gr_panel_damage(p, v->r_search); }
+    else if (id == HIT_ED_NAME) { gr_textbox_drag(&v->name, &p->ui, v->r_name, x); gr_panel_damage(p, v->r_name); }
+    else if (id == HIT_ED_APP) { gr_textbox_drag(&v->app, &p->ui, v->r_app, x); gr_panel_damage(p, v->r_app); }
     else if (id == HIT_SCROLL && gr_scroll_drag(&v->scroll, &p->ui, v->list, y)) gr_panel_damage(p, v->list);
+    else if (id == HIT_ED_SCROLL && gr_scroll_drag(&v->ed_scroll, &p->ui, v->editor, y)) gr_panel_damage(p, v->editor);
+    else if (v->dragging && id == v->dragging) {
+        /* Scrubbing: doubles every 60 pixels for counts, one step per 24 pixels through lists */
+        const float d = (x - v->drag_x) / gr_px(&p->ui, 1.0f);
+        uint32_t nv = v->drag_from;
+        if (id == HIT_BUF || id == HIT_RATE) { const int steps = (int)(d / 24.0f); for (int i = 0; i < abs(steps); ++i) nv = step_next(id, nv, steps > 0 ? 1 : -1); }
+        else nv = (uint32_t)fmax(0.0, round((double)GR_MAX(v->drag_from, 1u) * pow(2.0, d / 60.0)) - (v->drag_from ? 0.0 : 1.0));
+        GrBusConfig tmp = v->info.cfg;
+        step_set(&tmp, id, nv);
+        nv = step_value(&tmp, id);
+        if (nv != v->drag_val) { v->drag_val = nv; gr_panel_damage(p, v->editor); }
+    }
 }
 
 static bool wheel(GrPanel* p, float x, float y, float dy) {
     View* v = view_of(p);
+    if (v->bus >= 0 && gr_rectf_has(v->editor, x, y)) {
+        /* On a stepper the wheel steps it; elsewhere it scrolls */
+        const uint32_t hit = gr_hit_at(p, x, y, NULL);
+        if (hit >= HIT_IN && hit <= HIT_DELAY + 2) {
+            const uint32_t base = hit - (hit - HIT_IN) % 10;
+            GrBusConfig cfg = v->info.cfg;
+            step_set(&cfg, base, step_next(base, step_value(&cfg, base), dy < 0 ? 1 : -1));
+            apply(v, &cfg);
+            return true;
+        }
+        if (gr_scroll_by(&v->ed_scroll, dy)) gr_panel_damage(p, v->editor);
+        return true;
+    }
     if (!gr_rectf_has(v->list, x, y)) return false;
     if (gr_scroll_by(&v->scroll, dy)) gr_panel_damage(p, v->list);
     return true;
@@ -294,6 +693,31 @@ static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
     View* v = view_of(p);
     if (ctrl && vk == 'F') { v->typing = true; gr_panel_damage(p, v->r_search); return true; }
     if (ctrl && vk == VK_TAB) { v->tab = (v->tab + (shift ? TABS - 1 : 1)) % TABS; v->rows_dirty = true; save(v); gr_panel_damage_all(p); return true; }
+    if (v->adding) {
+        if (vk == VK_RETURN && v->app.len) {
+            GrBusConfig cfg = v->info.cfg;
+            wchar_t n[48];
+            lstrcpynW(n, v->app.text, 44);
+            if (!wcschr(n, L'.')) wcscat(n, L".exe");          /* "reaper" means reaper.exe */
+            bool have = false;
+            for (uint32_t i = 0; i < cfg.app_count; ++i) have |= lstrcmpiW(cfg.apps[i], n) == 0;
+            if (!have && cfg.app_count < GR_BUS_APPS) { lstrcpynW(cfg.apps[cfg.app_count++], n, 48); apply(v, &cfg); }
+            gr_textbox_set(&v->app, L"");
+            gr_panel_damage_all(p);
+            return true;
+        }
+        if (vk == VK_ESCAPE) { v->adding = false; gr_textbox_set(&v->app, L""); gr_panel_damage(p, v->editor); return true; }
+        bool moved = false;
+        if (gr_textbox_key(&v->app, vk, ctrl, shift, &moved) || moved) { gr_panel_damage(p, v->r_app); return true; }
+        return vk != VK_TAB;
+    }
+    if (v->naming) {
+        if (vk == VK_RETURN) { commit_name(v); gr_panel_damage(p, v->editor); return true; }
+        if (vk == VK_ESCAPE) { v->naming = false; gr_textbox_set(&v->name, v->info.cfg.name); gr_panel_damage(p, v->editor); return true; }
+        bool moved = false;
+        if (gr_textbox_key(&v->name, vk, ctrl, shift, &moved) || moved) { gr_panel_damage(p, v->r_name); return true; }
+        return vk != VK_TAB;
+    }
     if (v->typing) {
         if (vk == VK_ESCAPE) { if (v->search.len) { gr_textbox_set(&v->search, L""); searched(v); } else { v->typing = false; gr_panel_damage_all(p); } return true; }
         bool moved = false;
@@ -315,10 +739,14 @@ static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
 
 static bool chr(GrPanel* p, wchar_t c) {
     View* v = view_of(p);
+    if (v->naming) { if (gr_textbox_char(&v->name, c)) gr_panel_damage(p, v->r_name); return c >= 32; }
+    if (v->adding) { if (c != L'\\' && c != L'/' && gr_textbox_char(&v->app, c)) gr_panel_damage(p, v->r_app); return c >= 32; }
     if (!v->typing) { if (c < 32) return false; v->typing = true; }
     if (gr_textbox_char(&v->search, c)) { searched(v); return true; }
     return c >= 32;
 }
+
+static void visible(GrPanel* p, bool on) { View* v = view_of(p); watch(v, on && v->bus >= 0); }
 
 GrPanel* gr_io_panel_create(void) {
     View* v = (View*)calloc(1, sizeof *v);
@@ -330,6 +758,8 @@ GrPanel* gr_io_panel_create(void) {
     v->rows_dirty = true;
     v->sub_res = gr_event_subscribe(GR_EV_RESOURCE, on_change, v);
     v->sub_cmd = gr_event_subscribe(GR_EV_DEVICES, on_change, v);
+    v->sub_meter = gr_event_subscribe(gr_buses_topic(), on_meter, v);
+    v->bus = -1;
     GrPanel* p = &v->panel;
     p->id = "io";
     p->title = L"I/O Browser";
@@ -341,6 +771,7 @@ GrPanel* gr_io_panel_create(void) {
     p->wheel = wheel;
     p->key = key;
     p->chr = chr;
+    p->visible = visible;
     return p;
 }
 
@@ -349,6 +780,8 @@ void gr_io_panel_destroy(GrPanel* p) {
     View* v = view_of(p);
     gr_event_unsubscribe(v->sub_res);
     gr_event_unsubscribe(v->sub_cmd);
+    gr_event_unsubscribe(v->sub_meter);
+    watch(v, false);
     for (int s = 0; s < SECTIONS; ++s) free(v->items[s]);
     gr_vec_free(&v->rows);
     gr_panel_free(p);

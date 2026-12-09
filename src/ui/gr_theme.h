@@ -45,7 +45,7 @@
 #define GR_MENU_PX         12.0f               /* menu bar and menus */
 #define GR_MENU_ITEM_H     26.0f
 #define GR_MENU_MIN_W      220.0f
-#define GR_PANEL_W         320.0f              /* docked panel, default width */
+#define GR_PANEL_W         260.0f              /* a panel opens at its narrowest: GR_PANEL_MIN_W */
 #define GR_PANEL_MIN_W     260.0f
 #define GR_PANEL_HEADER_H  30.0f
 #define GR_SECTION_PX      10.5f               /* section titles in panels */

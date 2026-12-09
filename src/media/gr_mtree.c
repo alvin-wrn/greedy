@@ -1710,10 +1710,12 @@ static void rebuild(GrMtree* t) {
     Frame stack[512];
     for (size_t r = 0; r < t->roots.count; ++r) {
         const uint32_t root = t->roots.items[r].node;
+        const GrMtNode* rn = &t->nodes.items[root];
+        /* Filtering, a place with nothing of the kind is hidden too; it appears when a match turns up */
+        if (filt && (rn->dir == GR_MT_NONE || !t->dirs.items[rn->dir].match)) continue;
         GrMtRow row = { root, 0 };
         gr_vec_push(&t->rows, row);
         int sp = 0;
-        const GrMtNode* rn = &t->nodes.items[root];
         if ((rn->flags & GR_MT_EXPANDED) && rn->dir != GR_MT_NONE) stack[sp++] = (Frame){ rn->dir, 0, 1 };
         while (sp > 0) {
             Frame* fr = &stack[sp - 1];

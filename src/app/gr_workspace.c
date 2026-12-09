@@ -418,6 +418,12 @@ static void open_one(GrWorkspace* ws, GrWsPanel* rp, bool show) {
         N->key = rp->key ? rp->key : ++ws->next_key;
         if (N->key > ws->next_key) ws->next_key = N->key;
         RECT r = rp->float_rect.right > rp->float_rect.left ? on_screen(rp->float_rect) : default_float(ws);
+        {   /* opens at its narrowest, where it was */
+            const GrUi ui = ui_of(ws);
+            int ow, oh, inset;
+            gr_panelwin_outer_for((UINT)lroundf(ui.scale * 96.0f), (int)(GR_PANEL_MIN_W * ui.scale), r.bottom - r.top, &ow, &oh, &inset);
+            r.right = r.left + ow;
+        }
         if (!float_group(ws, N, r)) return;
         return;
     }
@@ -425,7 +431,7 @@ static void open_one(GrWorkspace* ws, GrWsPanel* rp, bool show) {
     if (!ws->side[s]) {
         ws->side[s] = new_group(s ? GR_PLACE_RIGHT : GR_PLACE_LEFT);
         if (!ws->side[s]) return;
-        ws->side[s]->g.dock.width_dip = ws->side_w[s];
+        ws->side[s]->g.dock.width_dip = GR_PANEL_MIN_W;                /* opens at its narrowest */
     }
     GrWsGroup* G = ws->side[s];
     if (G->g.count >= GR_DOCK_TABS) return;

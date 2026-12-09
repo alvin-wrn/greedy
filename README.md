@@ -28,7 +28,7 @@ It grew out of [RATA](https://github.com/alvin-wrn/rata), my audiovisual playgro
 </p>
 
 > [!NOTE]
-> **Early days.** What exists today is the foundation: the main window, the renderer, the hardware detection, the menus and the Performance Monitor. The engine (nodes, routing, its own ASIO layer with latency compensation across many devices) is next.
+> **Early days.** What exists today is the foundation (the main window, the renderer, the hardware detection, the real-time core, the menus and panels), the I/O Browser, the Media Browser and Greedy's own ASIO buses. The engine (nodes, routing, latency compensation across every device) is next.
 
 ## The rules
 
@@ -51,6 +51,67 @@ It grew out of [RATA](https://github.com/alvin-wrn/rata), my audiovisual playgro
 - **Panels dock or float**, as in the big editing suites. Drag a docked panel by its header to pull it out into a window of its own; drag that window near the left or right edge of the main window to dock it there again (the spot lights up before you let go). A double click on its header, or the button beside its ✕, does the same in one step.
 - **Docked**, a panel's inner edge is dragged to make it wider (up to 60% of the window). **Floating**, it is resized from every edge, stays above the main window and minimises with it. Closed, it reopens where it was.
 - A floating panel draws with the main window's device, shaders, atlas and caches into a surface of its own, and redraws only what changed, like the main window.
+
+## The core
+
+Everything below the interface is a set of services with no interface of their own; panels only show them. A panel can be closed, crash or be rewritten without the service behind it noticing.
+
+| Service | What it does |
+|---|---|
+| Resources | One registry of everything Greedy can open: devices, loopbacks, screens, windows, cameras, ASIO drivers, Greedy's buses. Who holds what, shared or exclusive |
+| Master clock | One timeline in nanoseconds for every medium; it can be steered by a device's clock. Sample and frame conversions, SMPTE timecode |
+| Scheduler | A worker pool with priorities, sized to the performance cores |
+| Events | Topics any thread can post to; views subscribe and are woken on the window's thread |
+| Incidents | A structured log (`bin\incidents.jsonl`) written by its own thread, never blocking the caller |
+| Fault isolation | Each part is a component: a crash in one leaves a dump and an incident, and stops only that part |
+| Budgets | Deadlines per task (a frame, a pass), with misses counted and reported |
+| Settings | Per workspace (`-workspace <name>`): each position (playout, ingest...) keeps its own panels and choices |
+
+## I/O Browser
+
+**Window › I/O Browser** (Ctrl+Shift+I). Everything the machine can take in or give out, found in real time (a device plugged in, a window opened or renamed, an app that starts playing shows up in tens of milliseconds):
+
+| Tab | Sections |
+|---|---|
+| ASIO | Greedy's buses (made and edited here) and every ASIO driver installed, 64- and 32-bit |
+| Audio | Inputs, outputs, system loopbacks (what each output plays) and app loopbacks (what each application plays) |
+| Video | Screens, windows, cameras |
+
+Sections fold, a search field filters every list, and the system's defaults are marked.
+
+## Media Browser
+
+**Window › Media Browser** (Ctrl+Shift+E). Files, as in a code editor's explorer, with filters by type (video, audio, image, subtitles, projects), by extension and by size.
+
+- **Built for big folders.** 40 000 files in one folder scroll at 0.17 ms of CPU per frame. Rows are virtual: only what is on screen is laid out.
+- **Results stream in.** A folder shows its first entries in about a millisecond and the rest arrive in sorted pieces while it is read; nothing waits for the whole folder.
+- **Filters search whole trees.** With a filter on, the folders below are read in the background and every folder shows how many matching files it holds; folders (and places) with none are hidden. 80 000 files in 1 111 folders are read in about 110 ms.
+- **Live.** One watch per tree follows every change below it: a matching file created three levels down is counted in under a millisecond.
+
+## ASIO buses
+
+Each Greedy bus is an ASIO driver of its own ("Greedy Bus 1", "Greedy Bus 2"...): any ASIO program can open it, and what it plays reaches Greedy, and what Greedy sends reaches it.
+
+| | Greedy | RATA |
+|---|---|---|
+| Buses | 1 024 | 256 |
+| Channels each way | 1 to 1 024 | — |
+| Programs on one bus | 64 at once, or exclusive to one | 16 |
+| Which programs | All, all but a list, or only a list | All |
+| Samples | 32-bit integer, 32-bit float, 24-bit | same |
+| Buffer | The program's choice (16 to 4 096) or fixed | same |
+| Rate | Programs at any rate, converted, or the bus's only | same |
+| Timing | Coordinated, fastest, or deliberately delayed | — |
+
+- **One clock.** A bus's sample clock is derived from Greedy's master clock, so buses never drift from each other or from video. A program at another rate is converted exactly (rational polyphase, 109 to 154 dB signal to error, aliasing below -96 dB).
+- **Every latency is known.** Each driver publishes, in bus samples, when its program hears what Greedy sent and when Greedy hears what it played. The round trip measured on a bus is exactly the sum of the two (800 samples measured against 400 + 400 announced), which is what lets Greedy line up every medium.
+- **Coordinated, fastest or delayed.** Lining things up is a choice per bus: coordinated (its margins follow the coordinator), fastest (smallest margins, left out of the compensation), or held back on purpose by a set time. The program's audio thread priority is set per bus too.
+- **Live changes.** Settings apply at once; a program is asked to reset only when it has to reopen (channels, format, buffer, rate, access).
+- **Before Greedy starts.** Settings are kept in the registry, so a program can open a bus while Greedy isn't running (it gets silence and its own clock until Greedy comes up). The control panel button in any program opens Greedy on that bus.
+- **Visible per program.** The editor lists the programs on the bus with their rate, buffer, latencies and dropouts, a meter each, and a meter for every channel.
+- **Listing a bus as an ASIO driver** needs an administrator once per change: Greedy asks Windows with one prompt and does that one step elevated. 64- and 32-bit drivers are built and listed together.
+
+Rings between Greedy and programs are laid out in blocks of 64 samples with every channel side by side, so a pass over all channels is one sequential sweep of memory. Measured with every channel open (1 024 in, 1 024 out, buffer 128): Greedy's side 20 to 25% of one core, 1 dropout in 8 s. With 2 channels and a 32-sample buffer, the fastest timing makes a 4.3 ms round trip.
 
 ## Performance Monitor
 
@@ -112,10 +173,13 @@ On a Ryzen 7 4800H with a Radeon iGPU and an RTX 3050, Windows 11 25H2:
 
 ```
 src/
-  base/   containers, clock, log, worker pool, per-processor accounting: what every part uses
+  base/   containers, clocks, log, incidents, faults, events, resources, budgets, settings, worker pool
   hw/     hardware detection and live performance sampling
   gfx/    device, swap chain, canvas, atlas, shaders, text, SVG
-  ui/     theme, icons, widgets, title bar, menus, docked panels, status bar, Performance Monitor
+  io/     live device, loopback, screen, window and camera detection
+  media/  the file tree behind the Media Browser
+  asio/   Greedy's buses: the driver DLL, the bus service, the sample-rate converter
+  ui/     theme, icons, widgets, title bar, menus, docked panels, status bar, the browsers' and monitor's views
   app/    start-up, the frameless window, floating panel windows, the loop
 res/      manifest and resources
 tools/    gr_mkicon: builds greedy.ico from the logo with the app's own rasteriser
@@ -130,7 +194,7 @@ Needs [w64devkit](https://github.com/skeeto/w64devkit) (GCC and windres) on `PAT
 build.bat
 ```
 
-The result is `bin\greedy.exe`. It targets x86-64-v2 (SSE4.2, POPCNT), which Windows 11 24H2 itself already requires.
+The result is `bin\greedy.exe` and the bus drivers `bin\GreedyAsio64.dll` and `bin\GreedyAsio32.dll` (the 32-bit one needs w64devkit's `i686-w64-mingw32-gcc`). It targets x86-64-v2 (SSE4.2, POPCNT), which Windows 11 24H2 itself already requires.
 
 ## License
 

@@ -20,6 +20,16 @@ build\gr_mkicon.exe build\greedy.ico || exit /b 1
 windres --include-dir build --include-dir res -O coff -o build\greedy.res res\greedy.rc || exit /b 1
 
 set "SRCS="
-for /r src %%f in (*.c) do set "SRCS=!SRCS! "%%f""
+rem Everything but the ASIO driver, which is its own DLL
+for /r src %%f in (*.c) do if /i not "%%~nf"=="gr_asio_driver" set "SRCS=!SRCS! "%%f""
 gcc %CFLAGS% -municode -mwindows -o bin\greedy.exe %SRCS% build\greedy.res %LIBS% || exit /b 1
 echo bin\greedy.exe
+
+rem The ASIO driver every bus is: one DLL per architecture, so 64- and 32-bit programs both see the buses
+set "DRVSRC=src\asio\gr_asio_driver.c src\asio\gr_resample.c"
+set "DRVLIBS=-lole32 -luuid -lshell32 -ladvapi32 -luser32 -static-libgcc -Wl,--kill-at"
+gcc %CFLAGS% -shared -o bin\GreedyAsio64.dll %DRVSRC% %DRVLIBS% || exit /b 1
+echo bin\GreedyAsio64.dll
+where i686-w64-mingw32-gcc >nul 2>nul || (echo i686-w64-mingw32-gcc not found: no 32-bit driver & exit /b 0)
+i686-w64-mingw32-gcc -std=c99 -O2 -march=pentium4 -msse2 -mfpmath=sse -Wall -Wextra -Isrc %DEFS% -shared -o bin\GreedyAsio32.dll %DRVSRC% %DRVLIBS% || exit /b 1
+echo bin\GreedyAsio32.dll

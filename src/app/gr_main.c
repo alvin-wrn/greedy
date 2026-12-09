@@ -1,4 +1,5 @@
 #include "app/gr_app.h"
+#include "asio/gr_buses.h"
 #include "base/gr_clock.h"
 #include "base/gr_fault.h"
 #include "base/gr_incident.h"
@@ -13,6 +14,14 @@
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     (void)prev;
     (void)cmd;
+    int argc = 0;
+    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    /* Elevated, to list the buses among the system's ASIO drivers: that, and nothing else */
+    if (argv && argc >= 4 && !_wcsicmp(argv[1], L"--asio-register")) {
+        const int r = gr_buses_register_main(argc - 2, argv + 2);
+        LocalFree(argv);
+        return r;
+    }
     gr_clock_init();
     gr_mclock_init();
     wchar_t path[MAX_PATH * 2];
@@ -26,12 +35,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
 
     /* -workspace <name>: the settings of another position (playout, ingest...) */
     const wchar_t* workspace = L"default";
-    int argc = 0;
-    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    for (int i = 1; argv && i + 1 < argc; ++i)
+    int show_bus = -1;                          /* --show-bus <n>: a bus driver's control panel started us */
+    for (int i = 1; argv && i + 1 < argc; ++i) {
         if (!_wcsicmp(argv[i], L"-workspace") || !_wcsicmp(argv[i], L"--workspace")) workspace = argv[i + 1];
+        if (!_wcsicmp(argv[i], L"--show-bus")) show_bus = _wtoi(argv[i + 1]);
+    }
 
-    int r = gr_app_run(inst, show, workspace);
+    int r = gr_app_run(inst, show, workspace, show_bus);
     if (argv) LocalFree(argv);
     gr_log("Greedy   closed");
     gr_incident_close();

@@ -335,7 +335,10 @@ static void draw_rows(View* v, GrUi* ui) {
         const GrColor col = (n->flags & GR_MT_HIDDEN) ? GR_C_TEXT_DIM : GR_C_TEXT;
         gr_text(c, f, x, base, gr_mt_name(v->tree, rows[i].node), col, fmaxf(gr_px(ui, 20.0f), right - tw - gr_px(ui, 10.0f) - x));
     }
-    if (!count || (count == 0 && filtering(v))) gr_text(c, f, L.x + gr_px(ui, GR_PAD), L.y + gr_px(ui, 20.0f), L"Nothing to show", GR_C_TEXT_FAINT, 0.0f);
+    if (!count) {
+        const wchar_t* msg = !filtering(v) ? L"Nothing to show" : gr_mt_searching(v->tree) ? L"Searching\x2026" : L"Nothing matches the filters";
+        gr_text(c, f, L.x + gr_px(ui, GR_PAD), L.y + gr_px(ui, 20.0f), msg, GR_C_TEXT_FAINT, 0.0f);
+    }
     gr_canvas_clip(c, outer);
     gr_scroll_draw(ui, p, HIT_SCROLL, &v->scroll, L);
 }
