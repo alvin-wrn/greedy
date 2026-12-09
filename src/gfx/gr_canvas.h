@@ -45,6 +45,8 @@ void gr_canvas_mask(GrCanvas* c, int x, int y, GrAtlasSlot s, GrColor color);   
 /* A picture (premultiplied, on the canvas' device; with mip levels it shrinks smoothly) into r; uv: the part
    of it, 0..1. The view must stay alive until gr_canvas_end. */
 void gr_canvas_image(GrCanvas* c, GrRectF r, ID3D11ShaderResourceView* srv, GrRectF uv, float alpha);
+/* The same, each picture pixel a sharp square: for looking closer than 1:1 */
+void gr_canvas_image_sharp(GrCanvas* c, GrRectF r, ID3D11ShaderResourceView* srv, GrRectF uv, float alpha);
 /* Draws the frame into the canvas' surface. False: the atlas was emptied meanwhile: draw the frame again. */
 bool gr_canvas_end(GrCanvas* c, GrDevice* d);
 /* Copies an area of the surface into a texture of the same size (the window's back buffer) */

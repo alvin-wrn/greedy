@@ -40,6 +40,7 @@ struct GrPanel {
     bool  (*chr)(GrPanel* p, wchar_t c);
     void  (*visible)(GrPanel* p, bool on);                          /* it can be seen, or not any more */
     void  (*hover)(GrPanel* p, uint32_t before, uint32_t now);      /* NULL: both controls are redrawn */
+    void  (*move)(GrPanel* p, float x, float y, bool inside);       /* the mouse over the body, or gone (inside false); may be NULL */
     /* Set by the workspace */
     int            comp;                /* its component: a crash in it stops only it (see gr_fault) */
     void*          host;

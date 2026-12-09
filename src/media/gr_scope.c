@@ -7,6 +7,7 @@
 #define L1 64                       /* samples per block, first summary */
 #define L2 4096                     /* second summary */
 #define BUDGET (32u << 20)          /* bytes for one source, all channels */
+#define FILE_RAW (192u << 20)       /* a file's samples, at most (17 minutes of stereo at 48 kHz) */
 
 typedef struct Acc { float lo, hi; double sq; } Acc;
 
@@ -22,14 +23,30 @@ struct GrScope {
     Acc              a1[GR_SCOPE_CH], a2[GR_SCOPE_CH];
 };
 
-GrScope* gr_scope_make(int ch, double rate) {
-    if (ch < 1) ch = 1;
-    if (ch > GR_SCOPE_CH) ch = GR_SCOPE_CH;
-    if (rate < 1000.0) rate = 48000.0;
+static GrScope* make(int ch, double rate, double raw_secs, double sum_secs) {
     GrScope* s = (GrScope*)calloc(1, sizeof *s);
     if (!s) return NULL;
     s->ch = ch;
     s->rate = rate;
+    s->raw_len = (int64_t)(raw_secs * rate) + 64;
+    s->l1_len = (int64_t)(sum_secs * rate / L1) + 2;
+    s->l2_len = (int64_t)(sum_secs * rate / L2) + 2;
+    s->raw = (float*)calloc((size_t)(s->raw_len * ch), sizeof(float));
+    s->l1 = (float*)calloc((size_t)(s->l1_len * ch * 3), sizeof(float));
+    s->l2 = (float*)calloc((size_t)(s->l2_len * ch * 3), sizeof(float));
+    if (!s->raw || !s->l1 || !s->l2) { gr_scope_free(s); return NULL; }
+    for (int c = 0; c < ch; ++c) { s->a1[c] = (Acc){ 1e9f, -1e9f, 0.0 }; s->a2[c] = s->a1[c]; }
+    return s;
+}
+
+static void norm(int* ch, double* rate) {
+    if (*ch < 1) *ch = 1;
+    if (*ch > GR_SCOPE_CH) *ch = GR_SCOPE_CH;
+    if (*rate < 1000.0) *rate = 48000.0;
+}
+
+GrScope* gr_scope_make(int ch, double rate) {
+    norm(&ch, &rate);
     /* Half the budget for samples (at most 30 s), the rest for the summaries (at most an hour) */
     const double per_sec_raw = rate * 4.0 * ch;
     double raw_secs = (BUDGET * 0.5) / per_sec_raw;
@@ -39,15 +56,18 @@ GrScope* gr_scope_make(int ch, double rate) {
     double sum_secs = (BUDGET * 0.5) / per_sec_sum;
     if (sum_secs > 3600.0) sum_secs = 3600.0;
     if (sum_secs < raw_secs) sum_secs = raw_secs;
-    s->raw_len = (int64_t)(raw_secs * rate);
-    s->l1_len = (int64_t)(sum_secs * rate / L1) + 2;
-    s->l2_len = (int64_t)(sum_secs * rate / L2) + 2;
-    s->raw = (float*)calloc((size_t)(s->raw_len * ch), sizeof(float));
-    s->l1 = (float*)calloc((size_t)(s->l1_len * ch * 3), sizeof(float));
-    s->l2 = (float*)calloc((size_t)(s->l2_len * ch * 3), sizeof(float));
-    if (!s->raw || !s->l1 || !s->l2) { gr_scope_free(s); return NULL; }
-    for (int c = 0; c < ch; ++c) { s->a1[c] = (Acc){ 1e9f, -1e9f, 0.0 }; s->a2[c] = s->a1[c]; }
-    return s;
+    return make(ch, rate, raw_secs, sum_secs);
+}
+
+GrScope* gr_scope_make_for(int ch, double rate, double secs) {
+    norm(&ch, &rate);
+    if (secs < 1.0) secs = 1.0;
+    /* Every sample when it fits (a reader trusts nine tenths of a ring: a ninth more), summaries of it all */
+    const double whole = secs * 10.0 / 9.0 + 1.0;
+    double raw_secs = (double)FILE_RAW / (rate * 4.0 * ch);
+    if (raw_secs > whole) raw_secs = whole;
+    if (raw_secs < 2.0) raw_secs = 2.0;
+    return make(ch, rate, raw_secs, whole);
 }
 
 void gr_scope_free(GrScope* s) {

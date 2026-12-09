@@ -3,7 +3,7 @@
 
 /* Every call into a panel runs inside its component's guard: a panel that crashes is stopped and
    shows that it stopped; the window and the other panels go on */
-typedef enum { C_DRAW, C_PRESS, C_DRAG, C_RELEASE, C_WHEEL, C_KEY, C_CHAR, C_VISIBLE, C_HOVER } CallKind;
+typedef enum { C_DRAW, C_PRESS, C_DRAG, C_RELEASE, C_WHEEL, C_KEY, C_CHAR, C_VISIBLE, C_HOVER, C_MOVE } CallKind;
 typedef struct Call {
     GrPanel* p; CallKind kind; uint32_t id, id2; float x, y; int clicks; bool shift, ctrl, flag; UINT vk; wchar_t c;
     GrUi* ui; GrRectF body; bool result;
@@ -22,6 +22,7 @@ static void run_call(void* arg) {
         case C_CHAR:    c->result = p->chr(p, c->c); break;
         case C_VISIBLE: p->visible(p, c->flag); break;
         case C_HOVER:   p->hover(p, c->id, c->id2); break;
+        case C_MOVE:    p->move(p, c->x, c->y, c->flag); break;
     }
 }
 
@@ -96,6 +97,7 @@ static void set_hot(GrPanel* p, uint32_t id) {
 }
 
 void gr_panel_mouse_move(GrPanel* p, float x, float y) {
+    if (p->move) { Call c = { .p = p, .kind = C_MOVE, .x = x, .y = y, .flag = true }; call(&c); }
     if (p->active != GR_HIT_NONE) {
         if (p->drag) { Call c = { .p = p, .kind = C_DRAG, .id = p->active, .x = x, .y = y }; call(&c); }
         set_hot(p, gr_hit_at(p, x, y, NULL) == p->active ? p->active : GR_HIT_NONE);
@@ -124,7 +126,10 @@ void gr_panel_mouse_up(GrPanel* p, float x, float y) {
     set_hot(p, gr_hit_at(p, x, y, NULL));
 }
 
-void gr_panel_mouse_leave(GrPanel* p) { if (p->active == GR_HIT_NONE) set_hot(p, GR_HIT_NONE); }
+void gr_panel_mouse_leave(GrPanel* p) {
+    if (p->move) { Call c = { .p = p, .kind = C_MOVE, .flag = false }; call(&c); }
+    if (p->active == GR_HIT_NONE) set_hot(p, GR_HIT_NONE);
+}
 
 bool gr_panel_wheel(GrPanel* p, float x, float y, float dy) {
     Call c = { .p = p, .kind = C_WHEEL, .x = x, .y = y, .body = { 0, 0, 0, dy } };

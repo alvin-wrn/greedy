@@ -76,7 +76,7 @@ static const char kHlsl[] =
 "float box(float2 p, float2 h, float r) { float2 q = abs(p) - h + r; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }\n"
 "float4 ps(Out i) : SV_Target {\n"
 "    float4 c = float4(i.col.rgb * i.col.a, i.col.a);\n"
-"    if (i.p.z > 2.5) return img.Sample(lin, i.uv) * i.col.a;\n"
+"    if (i.p.z > 2.5) return (i.p.w > 0.5 ? img.Sample(pt, i.uv) : img.Sample(lin, i.uv)) * i.col.a;\n"
 "    if (i.p.z > 1.5) {\n"
 "        float2 a = i.rect.xy, pa = i.pos.xy - a, ba = i.rect.zw - a;\n"
 "        float h = saturate(dot(pa, ba) / max(dot(ba, ba), 1e-6));\n"
@@ -270,12 +270,15 @@ static void push_img(GrCanvas* c, const Shape* s, ID3D11ShaderResourceView* img)
 
 static void push(GrCanvas* c, const Shape* s) { push_img(c, s, NULL); }
 
-void gr_canvas_image(GrCanvas* c, GrRectF r, ID3D11ShaderResourceView* srv, GrRectF uv, float alpha) {
+static void image(GrCanvas* c, GrRectF r, ID3D11ShaderResourceView* srv, GrRectF uv, float alpha, bool sharp) {
     if (!srv || r.w <= 0.0f || r.h <= 0.0f || alpha <= 0.0f) return;
     const uint32_t a = (uint32_t)(GR_CLAMP(alpha, 0.0f, 1.0f) * 255.0f + 0.5f);
-    Shape s = { { r.x, r.y, r.w, r.h }, { uv.x, uv.y, uv.w, uv.h }, (a << 24) | 0xFFFFFFu, 0, { 0, 0, KIND_IMAGE, 0 } };
+    Shape s = { { r.x, r.y, r.w, r.h }, { uv.x, uv.y, uv.w, uv.h }, (a << 24) | 0xFFFFFFu, 0, { 0, 0, KIND_IMAGE, sharp ? 1.0f : 0.0f } };
     push_img(c, &s, srv);
 }
+
+void gr_canvas_image(GrCanvas* c, GrRectF r, ID3D11ShaderResourceView* srv, GrRectF uv, float alpha) { image(c, r, srv, uv, alpha, false); }
+void gr_canvas_image_sharp(GrCanvas* c, GrRectF r, ID3D11ShaderResourceView* srv, GrRectF uv, float alpha) { image(c, r, srv, uv, alpha, true); }
 void gr_canvas_frame(GrCanvas* c, GrRectF r, GrColor fill, float radius, float border, GrColor border_color) {
     if (r.w <= 0.0f || r.h <= 0.0f || (!(fill >> 24) && (border <= 0.0f || !(border_color >> 24)))) return;
     Shape s = { { r.x, r.y, r.w, r.h }, { 0, 0, 0, 0 }, fill, border_color, { radius, border, KIND_BOX, 0 } };

@@ -4,6 +4,7 @@
 #include "base/gr_jobs.h"
 #include "base/gr_log.h"
 #include "media/gr_audiopeek.h"
+#include "media/gr_audiofile.h"
 #include "media/gr_video.h"
 #include "media/gr_wgc.h"
 #include <dxgi1_5.h>
@@ -35,7 +36,8 @@ static struct {
     HANDLE          thread, wake;
     volatile LONG   stop;
     /* The picture handed over */
-    volatile LONG   fresh;                /* one waits for the view */
+    volatile LONG   fresh;                /* an event is on its way to the view (one at a time) */
+    volatile LONG   pending;              /* a new picture waits for the view to take it */
     int             mode;
     HANDLE          shared;               /* MODE_CARD: the capture's texture */
     LONG            shared_gen;
@@ -57,6 +59,14 @@ static struct {
     ID3D11ShaderResourceView* srv;
     int             pw, ph;
     LONG            shown_gen;
+    /* One pixel read back for the view's readout: two 1x1 copies in flight, never waited for */
+    ID3D11Texture2D* probe[2];
+    DXGI_FORMAT     probe_fmt;
+    int             probe_x[2], probe_y[2];
+    bool            probe_busy[2];
+    int             got_x, got_y;
+    uint32_t        got;
+    bool            got_ok;
     /* Stats */
     uint64_t        frames, skipped, fps_frames;
     int64_t         fps_t0;
@@ -65,6 +75,16 @@ static struct {
     wchar_t         status[96];
     wchar_t         info[96];             /* how the source delivers (a camera's mode) */
     GrScope*        scope;                /* an audio source's history (the capture's; read under the lock) */
+    /* A video file's transport: asked by the view, done by the capture thread */
+    volatile LONG   paused;
+    volatile LONG64 seek_to;              /* a time to show next (100 ns), or -1 */
+    volatile LONG64 vpos;                 /* the time of the frame shown */
+    int64_t         vdur;
+    double          vfps;
+    /* An audio file's history: made by a worker, which lets go of it if the source changes meanwhile */
+    GrScope*        fs;
+    bool            fs_running;
+    int64_t         alen;                 /* its length in frames (as the file says, then as decoded) */
 } P = { .lock = SRWLOCK_INIT };
 
 static void set_status(const wchar_t* s) {
@@ -83,6 +103,7 @@ static void delivered(bool skipped) {
     const double secs = gr_clock_ticks_ms(now - P.fps_t0) / 1000.0;
     if (secs >= 1.0) { P.fps = (double)P.fps_frames / secs; P.fps_frames = 0; P.fps_t0 = now; }
     ReleaseSRWLockExclusive(&P.lock);
+    if (!skipped) InterlockedExchange(&P.pending, 1);
     if (!skipped && !InterlockedExchange(&P.fresh, 1)) gr_event_post(P.topic, GR_PREVIEW_PICTURE, (uint64_t)P.gen, NULL);
 }
 
@@ -105,6 +126,8 @@ typedef struct Cap {
     GrScope*                scope;        /* its history, shared with the view */
     double                  posted;       /* when the view was last told (ms) */
     double                  base;         /* a file: when its time 0 was shown (ms, gr_clock_ms) */
+    int64_t                 drop_until;   /* a file after a seek: frames before this time are decoded, not shown (-1: none) */
+    int                     since_seek;   /* frames read since */
     HANDLE                  frame_ev;     /* the window's frames are announced on it */
     ID3D11Texture2D*        shared;       /* on the card: handed to the view */
     IDXGIKeyedMutex*        keyed;
@@ -123,7 +146,7 @@ static void cap_close(Cap* c) {
     if (c->peek) { gr_peek_close(c->peek); c->peek = NULL; }
     if (c->scope) {
         AcquireSRWLockExclusive(&P.lock);
-        P.scope = NULL;
+        if (P.scope == c->scope) P.scope = NULL;           /* an audio file's may be there already */
         ReleaseSRWLockExclusive(&P.lock);
         gr_scope_free(c->scope);
         c->scope = NULL;
@@ -181,6 +204,7 @@ static bool open_on_ui(Cap* c, bool video) {
     c->luid = want;
     c->on_card = found != NULL;
     c->first = true;
+    c->drop_until = -1;
     return true;
 }
 
@@ -444,28 +468,51 @@ static void window_step(Cap* c, HWND hwnd) {
 }
 
 static void video_step(Cap* c) {
+    const bool file = c->kind == GR_PREVIEW_VIDEO;
+    if (file) {
+        /* The view asked for a time: from the key frame before it, decoding up to it */
+        const LONG64 to = InterlockedExchange64(&P.seek_to, -1);
+        if (to >= 0) {
+            if (gr_video_seek(c->cam, to)) { c->drop_until = to; c->since_seek = 0; }
+        } else if (P.paused && c->drop_until < 0 && !c->first) {
+            WaitForSingleObject(P.wake, INFINITE);      /* paused: nothing until asked */
+            return;
+        }
+    }
     GrVideoFrame f;
     bool gone = false;
     if (gr_video_read(c->cam, &f, &gone)) {
-        /* A file is shown at its own pace: each frame waits for its time */
-        if (c->kind == GR_PREVIEW_VIDEO) {
+        if (file) {
             const double due = (double)f.time / 10000.0;
-            double wait = due - (gr_clock_ms() - c->base);
-            /* A new run, a jump ahead, or far behind (the machine was busy): its clock starts again here */
-            if (f.restart || wait > 1000.0 || wait < -250.0) { c->base = gr_clock_ms() - due; wait = 0.0; }
-            if (wait > 1.0 && WaitForSingleObject(P.wake, (DWORD)wait) == WAIT_OBJECT_0) {
-                gr_video_done(c->cam);
-                SetEvent(P.wake);                       /* the loop sees what changed */
-                return;
+            if (c->drop_until >= 0) {
+                /* Up to the frame asked for (the one that covers its time); a file that came round
+                   again (asked past its end) stops there */
+                const int64_t half = P.vfps > 0.0 ? (int64_t)(5.0e6 / P.vfps) : 0;
+                const bool looped = f.restart && c->since_seek++ > 0;
+                if (f.time + half < c->drop_until && !looped) { gr_video_done(c->cam); return; }
+                c->drop_until = -1;
+                c->base = gr_clock_ms() - due;          /* shown now; playing goes on from here */
+            } else if (!P.paused) {
+                /* A file is shown at its own pace: each frame waits for its time */
+                double wait = due - (gr_clock_ms() - c->base);
+                /* A new run, a jump ahead, or far behind (the machine was busy, a pause): its clock starts again here */
+                if (f.restart || wait > 1000.0 || wait < -250.0) { c->base = gr_clock_ms() - due; wait = 0.0; }
+                if (wait > 1.0 && WaitForSingleObject(P.wake, (DWORD)wait) == WAIT_OBJECT_0) {
+                    gr_video_done(c->cam);
+                    SetEvent(P.wake);                   /* the loop sees what changed */
+                    return;
+                }
             }
         }
         if (f.tex) cap_texture(c, f.tex, f.sub, f.w, f.h);
         else cap_pixels(c, f.pixels, f.pitch, f.w, f.h);
+        if (file) InterlockedExchange64(&P.vpos, f.time);
         if (c->first) {
             c->first = false;
             AcquireSRWLockExclusive(&P.lock);
             wcsncpy(P.info, gr_video_mode(c->cam), 95);
             P.info[95] = 0;
+            if (file) { P.vdur = gr_video_duration(c->cam); P.vfps = gr_video_fps(c->cam); }
             ReleaseSRWLockExclusive(&P.lock);
         }
     }
@@ -549,6 +596,66 @@ static DWORD WINAPI capture_main(void* arg) {
     if (SUCCEEDED(com)) CoUninitialize();
     return 0;
 }
+/* ---- Audio files --------------------------------------------------------------------------------- */
+
+typedef struct SoundJob { LONG gen; wchar_t path[MAX_PATH]; } SoundJob;
+
+/* Decoded on a worker into a history sized for the file; the view shows it filling in */
+static void load_sound(void* arg) {
+    SoundJob* j = (SoundJob*)arg;
+    const HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    const wchar_t* why = NULL;
+    GrAudioFile* f = gr_audiofile_open(j->path, &why);
+    GrScope* s = NULL;
+    if (f) {
+        const double secs = gr_audiofile_seconds(f);
+        s = gr_scope_make_for(gr_audiofile_channels(f), gr_audiofile_rate(f), secs > 0.0 ? secs : 3600.0);
+        if (!s) why = L"Not enough memory for this file";
+    }
+    bool mine = false;
+    AcquireSRWLockExclusive(&P.lock);
+    if (j->gen == P.gen) {
+        if (s) {
+            P.scope = P.fs = s;
+            P.fs_running = mine = true;
+            P.alen = (int64_t)(gr_audiofile_seconds(f) * gr_audiofile_rate(f) + 0.5);
+            wcsncpy(P.info, gr_audiofile_format(f), 95);
+            P.info[95] = 0;
+        } else {
+            wcsncpy(P.status, why ? why : L"This file can't be read here", 95);
+            P.status[95] = 0;
+        }
+    }
+    ReleaseSRWLockExclusive(&P.lock);
+    gr_event_post(P.topic, GR_PREVIEW_PICTURE, (uint64_t)j->gen, NULL);
+    int64_t n = 0;
+    if (mine) {
+        double told = gr_clock_ms();
+        while ((n = gr_audiofile_read(f, s)) > 0 && j->gen == P.gen) {
+            const double now = gr_clock_ms();
+            if (now - told >= 33.0 && !InterlockedExchange(&P.fresh, 1)) {     /* the view follows, ~30 times a second */
+                told = now;
+                gr_event_post(P.topic, GR_PREVIEW_PICTURE, (uint64_t)j->gen, NULL);
+            }
+        }
+        AcquireSRWLockExclusive(&P.lock);
+        const bool kept = P.fs == s;
+        if (kept) {
+            P.fs_running = false;
+            P.alen = gr_scope_written(s);                   /* now known exactly */
+            if (n < 0) { wcsncpy(P.status, L"Decoding stopped partway: the file may be damaged", 95); P.status[95] = 0; }
+        }
+        ReleaseSRWLockExclusive(&P.lock);
+        if (!kept) gr_scope_free(s);                        /* the source changed meanwhile */
+        else gr_event_post(P.topic, GR_PREVIEW_PICTURE, (uint64_t)j->gen, NULL);
+    } else {
+        gr_scope_free(s);
+    }
+    gr_audiofile_close(f);
+    if (SUCCEEDED(com)) CoUninitialize();
+    free(j);
+}
+
 /* ---- Image files --------------------------------------------------------------------------------- */
 
 typedef struct ImageJob { LONG gen; wchar_t path[MAX_PATH]; } ImageJob;
@@ -731,8 +838,28 @@ void gr_preview_show(const GrPreviewSource* s) {
     P.frames = P.skipped = P.fps_frames = 0;
     P.fps = 0.0;
     P.fps_t0 = gr_clock_ticks();
+    P.vdur = 0;
+    P.vfps = 0.0;
+    P.alen = 0;
+    if (P.fs) {                                         /* the last audio file's: freed now, or by its worker */
+        if (P.scope == P.fs) P.scope = NULL;
+        if (!P.fs_running) gr_scope_free(P.fs);
+        P.fs = NULL;
+    }
     ReleaseSRWLockExclusive(&P.lock);
+    InterlockedExchange(&P.paused, 0);
+    InterlockedExchange64(&P.seek_to, -1);
+    InterlockedExchange64(&P.vpos, 0);
     InterlockedExchange(&P.fresh, 0);
+    InterlockedExchange(&P.pending, 0);
+    if (s->kind == GR_PREVIEW_SOUND) {
+        SoundJob* j = (SoundJob*)calloc(1, sizeof *j);
+        if (j) {
+            j->gen = gen;
+            wcsncpy(j->path, s->path, MAX_PATH - 1);
+            if (!gr_jobs_run(load_sound, j)) free(j);
+        }
+    }
     if (s->kind == GR_PREVIEW_IMAGE) {
         ImageJob* j = (ImageJob*)calloc(1, sizeof *j);
         if (j) {
@@ -756,6 +883,92 @@ void gr_preview_watch(bool on) {
     if (P.wake) SetEvent(P.wake);
 }
 
+void gr_preview_transport(GrPreviewTransport* out) {
+    AcquireSRWLockShared(&P.lock);
+    out->has = P.src.kind == GR_PREVIEW_VIDEO && P.vfps > 0.0;
+    out->dur = P.vdur;
+    out->fps = P.vfps;
+    ReleaseSRWLockShared(&P.lock);
+    out->paused = P.paused != 0;
+    out->pos = (int64_t)P.vpos;
+    const LONG64 to = P.seek_to;
+    if (to >= 0) out->pos = (int64_t)to;                /* asked for: shown as there already */
+}
+
+void gr_preview_play(bool on) {
+    InterlockedExchange(&P.paused, on ? 0 : 1);
+    if (P.wake) SetEvent(P.wake);
+}
+
+void gr_preview_seek(int64_t t) {
+    AcquireSRWLockShared(&P.lock);
+    const int64_t dur = P.vdur;
+    const double fps = P.vfps;
+    ReleaseSRWLockShared(&P.lock);
+    const int64_t frame = fps > 0.0 ? (int64_t)(1.0e7 / fps) : 0;
+    if (dur > frame && t > dur - frame) t = dur - frame;      /* the last frame, not past the end */
+    if (t < 0) t = 0;
+    InterlockedExchange64(&P.seek_to, t);
+    if (P.wake) SetEvent(P.wake);
+}
+
+void gr_preview_step(int frames) {
+    GrPreviewTransport tr;
+    gr_preview_transport(&tr);
+    if (!tr.has) return;
+    InterlockedExchange(&P.paused, 1);
+    gr_preview_seek(tr.pos + (int64_t)((double)frames * 1.0e7 / tr.fps + (frames > 0 ? 0.5 : -0.5)));
+}
+
+bool gr_preview_pixel(GrDevice* d, int x, int y, uint32_t* bgra) {
+    if (!d || !d->dev || !P.pic || x < 0 || y < 0 || x >= P.pw || y >= P.ph) return false;
+    ID3D11DeviceContext* cx = d->ctx;
+    D3D11_TEXTURE2D_DESC pd;
+    P.pic->lpVtbl->GetDesc(P.pic, &pd);
+    if (pd.Format != P.probe_fmt) {
+        for (int i = 0; i < 2; ++i) { GR_RELEASE(P.probe[i]); P.probe_busy[i] = false; }
+        P.probe_fmt = pd.Format;
+    }
+    /* What came back since */
+    for (int i = 0; i < 2; ++i) {
+        if (!P.probe_busy[i]) continue;
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (cx->lpVtbl->Map(cx, (ID3D11Resource*)P.probe[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) == S_OK) {
+            P.got = *(const uint32_t*)m.pData;
+            P.got_x = P.probe_x[i];
+            P.got_y = P.probe_y[i];
+            P.got_ok = true;
+            cx->lpVtbl->Unmap(cx, (ID3D11Resource*)P.probe[i], 0);
+            P.probe_busy[i] = false;
+        }
+    }
+    /* Asked again each frame: a live picture changes under a still pointer */
+    for (int i = 0; i < 2; ++i) {
+        if (P.probe_busy[i]) continue;
+        if (!P.probe[i]) {
+            D3D11_TEXTURE2D_DESC td;
+            memset(&td, 0, sizeof td);
+            td.Width = td.Height = td.MipLevels = td.ArraySize = 1;
+            td.Format = pd.Format;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_STAGING;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(d->dev->lpVtbl->CreateTexture2D(d->dev, &td, NULL, &P.probe[i]))) break;
+        }
+        const D3D11_BOX box = { (UINT)x, (UINT)y, 0, (UINT)x + 1, (UINT)y + 1, 1 };
+        cx->lpVtbl->CopySubresourceRegion(cx, (ID3D11Resource*)P.probe[i], 0, 0, 0, 0, (ID3D11Resource*)P.pic, 0, &box);
+        P.probe_x[i] = x;
+        P.probe_y[i] = y;
+        P.probe_busy[i] = true;
+        break;
+    }
+    const bool ok = P.got_ok && P.got_x == x && P.got_y == y;
+    /* Not back yet: one more frame (a damage made while drawing would be lost; an event comes after it) */
+    if (!ok) gr_event_post(P.topic, GR_PREVIEW_PICTURE, (uint64_t)P.gen, NULL);
+    if (ok && bgra) *bgra = P.got;
+    return ok;
+}
+
 void gr_preview_stats(GrPreviewStats* out) {
     AcquireSRWLockShared(&P.lock);
     out->w = P.pw;
@@ -767,6 +980,8 @@ void gr_preview_stats(GrPreviewStats* out) {
     out->on_card = P.on_card;
     wcscpy(out->status, P.status);
     wcscpy(out->info, P.info);
+    out->length = P.alen;
+    out->loading = P.fs != NULL && P.fs_running;
     ReleaseSRWLockShared(&P.lock);
 }
 
@@ -789,6 +1004,8 @@ void gr_preview_device_lost(void) {
     GR_RELEASE(P.pic);
     P.pw = P.ph = 0;
     P.dev = NULL;
+    for (int i = 0; i < 2; ++i) { GR_RELEASE(P.probe[i]); P.probe_busy[i] = false; }
+    P.got_ok = false;
 }
 
 /* The view's own picture, with every mip level, made again when the size changes */
@@ -843,7 +1060,7 @@ ID3D11ShaderResourceView* gr_preview_picture(GrDevice* d, int* w, int* h) {
         GR_RELEASE(P.pic);
         P.pw = P.ph = 0;
     }
-    if (InterlockedExchange(&P.fresh, 0)) {
+    if (InterlockedExchange(&P.pending, 0)) {
         ID3D11DeviceContext* cx = d->ctx;
         AcquireSRWLockShared(&P.lock);
         const int mode = P.mode;

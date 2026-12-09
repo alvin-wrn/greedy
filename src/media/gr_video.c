@@ -28,7 +28,9 @@ static const GUID kIidDxgiBuffer  = { 0xe7174cfa, 0x1c9e, 0x48b1, { 0x88, 0x66, 
 static const GUID kIidMultithread = { 0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } };
 static const GUID kIidTex2D       = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
 
-static const GUID kTimeFormat     = { 0 };   /* GUID_NULL: 100 ns units */
+static const GUID kTimeFormat     = { 0 };
+static const GUID kPdDuration     = { 0x6c990d33, 0xbb8e, 0x477a, { 0x85, 0x98, 0x0d, 0x5d, 0x96, 0xfc, 0xd8, 0x8a } };   /* MF_PD_DURATION */
+#define MEDIASOURCE 0xFFFFFFFFu   /* GUID_NULL: 100 ns units */
 
 #define FIRST_VIDEO 0xFFFFFFFCu
 #define ALL_STREAMS 0xFFFFFFFEu
@@ -62,6 +64,8 @@ struct GrVideo {
     IMF2DBuffer*          buf2d;
     ID3D11Texture2D*      tex;
     bool                  locked;
+    int64_t               duration;
+    double                fps;
     wchar_t               mode[96];
 };
 
@@ -177,7 +181,16 @@ static bool open_reader(GrVideo* c, ID3D11Device* dev, const wchar_t* url) {
         c->reader->lpVtbl->SetStreamSelection(c->reader, ALL_STREAMS, FALSE);
         ok = SUCCEEDED(c->reader->lpVtbl->SetStreamSelection(c->reader, FIRST_VIDEO, TRUE));
         IMFMediaType* t = NULL;
-        if (ok && SUCCEEDED(c->reader->lpVtbl->GetNativeMediaType(c->reader, FIRST_VIDEO, 0, &t))) { describe(c, t); t->lpVtbl->Release(t); }
+        if (ok && SUCCEEDED(c->reader->lpVtbl->GetNativeMediaType(c->reader, FIRST_VIDEO, 0, &t))) {
+            describe(c, t);
+            UINT64 fr = 0;
+            if (SUCCEEDED(t->lpVtbl->GetUINT64(t, &kMtFrameRate, &fr)) && (fr & 0xFFFFFFFFu)) c->fps = (double)(fr >> 32) / (double)(fr & 0xFFFFFFFFu);
+            t->lpVtbl->Release(t);
+        }
+        PROPVARIANT d;
+        PropVariantInit(&d);
+        if (SUCCEEDED(c->reader->lpVtbl->GetPresentationAttribute(c->reader, MEDIASOURCE, &kPdDuration, &d)) && d.vt == VT_UI8) c->duration = (int64_t)d.uhVal.QuadPart;
+        PropVariantClear(&d);
     } else {
         ok = choose_mode(c);
     }
@@ -314,3 +327,16 @@ void gr_video_done(GrVideo* c) {
 }
 
 const wchar_t* gr_video_mode(const GrVideo* c) { return c->mode; }
+int64_t gr_video_duration(const GrVideo* c) { return c->duration; }
+double  gr_video_fps(const GrVideo* c) { return c->fps; }
+
+bool gr_video_seek(GrVideo* c, int64_t t) {
+    if (!c->file) return false;
+    gr_video_done(c);
+    PROPVARIANT pos;
+    memset(&pos, 0, sizeof pos);
+    pos.vt = VT_I8;
+    pos.hVal.QuadPart = t < 0 ? 0 : t;
+    c->restart = true;
+    return SUCCEEDED(c->reader->lpVtbl->SetCurrentPosition(c->reader, &kTimeFormat, &pos));
+}

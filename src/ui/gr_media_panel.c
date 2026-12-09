@@ -509,7 +509,8 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
             if (clicks == 2 && mn && !(mn->flags & GR_MT_DIR)) {      /* a file: to the Preview */
                 GrPreviewSource s;
                 memset(&s, 0, sizeof s);
-                s.kind = mn->type == GR_MT_IMAGE ? GR_PREVIEW_IMAGE : mn->type == GR_MT_VIDEO ? GR_PREVIEW_VIDEO : GR_PREVIEW_OTHER;
+                s.kind = mn->type == GR_MT_IMAGE ? GR_PREVIEW_IMAGE : mn->type == GR_MT_VIDEO ? GR_PREVIEW_VIDEO :
+                         mn->type == GR_MT_AUDIO ? GR_PREVIEW_SOUND : GR_PREVIEW_OTHER;
                 if (gr_mt_path(v->tree, node, s.path, MAX_PATH) > 0) {
                     const wchar_t* slash = wcsrchr(s.path, L'\\');
                     wcsncpy(s.name, slash ? slash + 1 : s.path, 127);

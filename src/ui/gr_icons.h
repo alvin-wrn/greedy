@@ -36,7 +36,12 @@ typedef enum GrIconId {
     GR_ICON_WINDOW,
     GR_ICON_BUS,
     GR_ICON_FILTER,
-    GR_ICON_SHIELD,    GR_ICON_COUNT
+    GR_ICON_SHIELD,
+    GR_ICON_PLAY,
+    GR_ICON_PAUSE,
+    GR_ICON_STEP_BACK,          /* a frame back */
+    GR_ICON_STEP_FWD,
+    GR_ICON_COUNT
 } GrIconId;
 
 const GrSvg* gr_icon_svg(GrIconId id);

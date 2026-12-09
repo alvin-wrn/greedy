@@ -19,6 +19,8 @@ typedef struct GrScopeSpan {
 
 /* Memory is sized for ch channels at this rate (a budget, so many channels keep less history) */
 GrScope* gr_scope_make(int ch, double rate);
+/* For a file this long: all its samples when they fit in 192 MB (otherwise its last part), summaries of all of it */
+GrScope* gr_scope_make_for(int ch, double rate, double secs);
 void     gr_scope_free(GrScope* s);
 /* Writer: interleaved frames (NULL: that much silence) */
 void     gr_scope_push(GrScope* s, const float* frames, int64_t count);
