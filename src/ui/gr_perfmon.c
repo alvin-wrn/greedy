@@ -129,7 +129,7 @@ static float greedy(GrUi* ui, float x, float y, float w, const GrPerfView* v, co
     y = gr_row(ui, x, y, w, L"Workers", a);
     swprintf(a, GR_COUNT(a), L"%u", v->self_handles);
     y = gr_row(ui, x, y, w, L"Handles", a);
-    swprintf(a, GR_COUNT(a), L"%.2f ms CPU \x00B7 %.0f%% redrawn", e->frame_ms, e->redrawn * 100.0);
+    swprintf(a, GR_COUNT(a), e->redrawn < 0.095 ? L"%.2f ms CPU \x00B7 %.1f%% redrawn" : L"%.2f ms CPU \x00B7 %.0f%% redrawn", e->frame_ms, e->redrawn * 100.0);
     y = gr_row(ui, x, y, w, L"Last frame", a);
     swprintf(a, GR_COUNT(a), L"%llu drawn \x00B7 %llu culled", (unsigned long long)e->shapes, (unsigned long long)e->culled);
     y = gr_row(ui, x, y, w, L"Shapes", a);

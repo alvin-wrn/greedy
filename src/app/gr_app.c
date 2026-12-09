@@ -91,6 +91,11 @@ typedef struct App {
     uint64_t      frames;
     double        cpu_ms_last, cpu_ms_sum, cpu_ms_max;
     double        redrawn_last, redrawn_sum;  /* share of the window drawn again */
+    /* What the status bar and the monitor show: the last frame that drew more than the status bar.
+       A frame that only refreshes these numbers doesn't replace them, so showing them never loops. */
+    double        shown_ms, shown_redrawn;
+    size_t        shown_shapes, shown_culled;
+    int64_t       shown_at;
 } App;
 
 static App g_app;
@@ -230,7 +235,8 @@ static void update_status(App* a) {
     set_item(a, ITEM_RAM, GR_STATUS_LEFT, 8, 0, t);
 
     /* Right side, from the edge inwards */
-    if (a->frames) swprintf(t, GR_COUNT(t), L"Frame %.2f ms \x00B7 %.0f%% redrawn", a->cpu_ms_last, a->redrawn_last * 100.0);
+    if (a->frames) swprintf(t, GR_COUNT(t), a->shown_redrawn < 0.095 ? L"Frame %.2f ms \x00B7 %.1f%% redrawn" : L"Frame %.2f ms \x00B7 %.0f%% redrawn",
+                            a->shown_ms, a->shown_redrawn * 100.0);
     else           swprintf(t, GR_COUNT(t), L"Frame \x2013");
     set_item(a, ITEM_FRAME, GR_STATUS_RIGHT, 1, 0, t);
 
@@ -344,7 +350,7 @@ static void render(App* a) {
     a->title.maximized = gr_frame_maximized(a->hwnd);
     bool moving = false;
     const GrRectI damage = a->damage;
-    GrPerfmonExtra extra = { a->cpu_ms_last, a->redrawn_last, gr_canvas_shapes(a->canvas), gr_canvas_culled(a->canvas),
+    GrPerfmonExtra extra = { a->shown_ms, a->shown_redrawn, a->shown_shapes, a->shown_culled,
                              gr_jobs_workers(), gr_jobs_busy(), gr_jobs_pending(), a->ui_gpu, gr_hw_gpu_for_compute(&a->hw) };
     for (int pass = 0; pass < 2; ++pass) {     /* a second pass only if the atlas had to be emptied */
         /* The damaged area starts as the work area's background, so the work area needs no fill of its own */
@@ -402,7 +408,22 @@ static void render(App* a) {
     if (a->frames == 1)
         gr_log("Frame    first one %.2f ms of CPU, %llu shapes; %.1f ms after the process started",
                cpu_ms, (unsigned long long)gr_canvas_shapes(a->canvas), gr_clock_process_ms());
-    update_status(a);                          /* shown on the next frame: no extra frame just for it */
+    /* Show this frame's numbers, unless all it did was show the last ones. While something animates
+       they are refreshed four times a second at most; when it stops, once more with the final frame. */
+    const GrRectI bar = statusbar_rect(a);
+    const bool numbers_only = a->status_visible && !gr_recti_empty(damage) && drawn.x0 >= bar.x0 && drawn.y0 >= bar.y0 &&
+                              drawn.x1 <= bar.x1 && drawn.y1 <= bar.y1;
+    if (!numbers_only) {
+        a->shown_ms = cpu_ms;
+        a->shown_redrawn = a->redrawn_last;
+        a->shown_shapes = gr_canvas_shapes(a->canvas);
+        a->shown_culled = gr_canvas_culled(a->canvas);
+        update_status(a);
+        if (a->status_visible && (!moving || gr_clock_ticks_ms(t0 - a->shown_at) >= 250.0)) {
+            a->shown_at = t0;
+            invalidate(a, bar);
+        }
+    }
 
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || gr_device_lost(&a->dev)) {
         gr_log("Device   lost (0x%08lX): making it again", (unsigned long)hr);
