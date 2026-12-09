@@ -318,9 +318,18 @@ static void draw_rows(View* v, GrUi* ui) {
         gr_draw_icon(ui, icon_of(n), (GrRectF){ x, r.y, box, r.h }, 12.0f, icon_color(n));
         x += box + gr_px(ui, 6.0f);
         wchar_t tail[48] = L"";
-        if (n->flags & GR_MT_LOADING) wcscpy(tail, L"reading\x2026");
+        if ((n->flags & GR_MT_LOADING) && !filtering(v)) wcscpy(tail, L"reading\x2026");
         else if (n->flags & GR_MT_ERROR) wcscpy(tail, n->error == ERROR_ACCESS_DENIED ? L"no access" : n->error == ERROR_NOT_READY ? L"not ready" : L"can't read");
         else if (!(n->flags & GR_MT_DIR)) size_text(n->size, tail, 48);
+        else if (filtering(v)) {             /* how many below match; "…" while some of it is still being read */
+            uint32_t unread = 0;
+            const int64_t m = gr_mt_matches(v->tree, rows[i].node, &unread);
+            if (m >= 0) {
+                wchar_t c[24];
+                count_text((uint64_t)m, c, 24);
+                swprintf(tail, 48, L"%ls%ls", c, unread ? L"\x2026" : L"");
+            }
+        }
         float tw = tail[0] ? gr_font_width(f, tail, -1) : 0.0f;
         if (tail[0]) gr_text(c, f, right - tw, base, tail, GR_C_TEXT_FAINT, 0.0f);
         const GrColor col = (n->flags & GR_MT_HIDDEN) ? GR_C_TEXT_DIM : GR_C_TEXT;
@@ -333,6 +342,7 @@ static void draw_rows(View* v, GrUi* ui) {
 
 static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     View* v = view_of(p);
+    { uint32_t n; gr_mt_rows(v->tree, &n); }       /* first: the counts the summary shows come with the rows */
     const float pad = gr_px(ui, GR_PAD), x = body.x + pad, w = body.w - pad * 2.0f;
     const float bh = gr_px(ui, GR_CONTROL_H), gap = gr_px(ui, 4.0f);
     v->row_h = gr_px(ui, GR_ROW_H);
@@ -352,9 +362,13 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
         wchar_t a[24], b[24], line[128];
         count_text(gr_mt_files(v->tree), a, 24);
         count_text(gr_mt_shown_files(v->tree), b, 24);
-        const int reading = gr_mt_loading(v->tree);
-        if (filtering(v)) swprintf(line, 128, L"%ls of %ls files%ls", b, a, reading ? L" \x00B7 reading\x2026" : L"");
-        else swprintf(line, 128, L"%ls files%ls", a, reading ? L" \x00B7 reading\x2026" : L"");
+        const int reading = gr_mt_loading(v->tree), searching = gr_mt_searching(v->tree);
+        wchar_t state[64] = L"";
+        if (gr_mt_limited(v->tree)) wcscpy(state, L" \x00B7 item limit reached");
+        else if (searching) swprintf(state, 64, L" \x00B7 %d folders to read", searching);
+        else if (reading) wcscpy(state, L" \x00B7 reading\x2026");
+        if (filtering(v)) swprintf(line, 128, L"%ls of %ls files%ls", b, a, state);
+        else swprintf(line, 128, L"%ls files%ls", a, state);
         gr_text(ui->canvas, f, x, y, line, GR_C_TEXT_FAINT, w - gr_px(ui, 60.0f));
         if (filtering(v)) {
             const wchar_t* clear = L"Clear filters";
@@ -484,8 +498,9 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
             if (i >= n) return;
             const uint32_t node = rows[i].node;
             v->sel = node;
-            const float chevron = v->list.x + gr_px(&p->ui, 8.0f) + gr_px(&p->ui, 14.0f) * (float)(rows[i].depth + 1);
-            if (clicks == 2 || x < chevron) toggle(v, node);
+            /* A click anywhere on a folder opens or closes it; the second click of a double click doesn't undo the first */
+            (void)x;
+            if (clicks == 1) toggle(v, node);
             gr_panel_damage(p, v->list);
             return;
         }

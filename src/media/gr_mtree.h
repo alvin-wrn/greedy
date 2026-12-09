@@ -18,8 +18,16 @@
      when the system's buffer overflows is the folder read again.
    - Node ids never change while the node exists: a selection survives every change and every reading.
      Nodes are 40-byte records in one array; names live in one pool, with a case-folded copy for search.
+   - Regions read whole: the media folders, the folders the user adds, and (while a filter is on) any
+     folder opened, are read with every subfolder, in the background, several folders at a time. A region
+     has one watch over its whole subtree (a change names its path; it is applied in the folder it names),
+     so thousands of folders cost one watch, not one each. Junctions and links are not followed; folders
+     whose names start with a dot and node_modules are left for the user to open.
+   - Nothing waits for the end: a big folder arrives in pieces (every few tens of milliseconds), each put
+     in its sorted place as it comes, and every folder shows as soon as it is read.
    - A filter (types, extensions, a size range, a text) gives the flat list of rows a view shows, rebuilt
-     in one pass (well under a millisecond per 10 000 nodes) only when something changed.
+     only when something changed. Filtering, a folder shows only if something below it matches: each
+     folder keeps how many files below it match, recomputed only along the path of what changed.
    - Changes are announced with the event returned by gr_mt_topic(). */
 
 #include "base/gr_base.h"
@@ -40,6 +48,8 @@ enum {                                       /* GrMtNode.flags */
     GR_MT_ROOT     = 1 << 6,
     GR_MT_DEAD     = 1 << 7,                 /* removed: the id may be given to a new node later */
     GR_MT_WATCHED  = 1 << 8,                 /* changes in it arrive as they happen */
+    GR_MT_DEEP     = 1 << 9,                 /* in a region read whole (subfolders too) and watched as one */
+    GR_MT_LINK     = 1 << 10,                /* a junction or symbolic link: never read on its own accord */
 };
 
 #define GR_MT_NONE UINT32_MAX
@@ -91,6 +101,10 @@ void            gr_mt_set_filter(GrMtree* t, const GrMtFilter* f);    /* copied 
 const GrMtRow*  gr_mt_rows(GrMtree* t, uint32_t* count);              /* rebuilt here if needed */
 uint32_t        gr_mt_version(const GrMtree* t);                      /* changes with the rows */
 bool            gr_mt_filtering(const GrMtree* t);                    /* anything but folders is filtered */
+/* Filtering: the files below a folder that match (-1: not known yet); *unread: its subfolders still to read */
+int64_t         gr_mt_matches(const GrMtree* t, uint32_t node, uint32_t* unread);
+int             gr_mt_searching(const GrMtree* t);                    /* folders waiting to be read whole */
+bool            gr_mt_limited(const GrMtree* t);                      /* stopped reading whole at the item limit */
 
 /* What is loaded, for filter controls */
 int             gr_mt_ext_count(const GrMtree* t);                    /* ids 1 .. count-1 */

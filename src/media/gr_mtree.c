@@ -21,7 +21,11 @@
 #define SORT_FLAGS   (NORM_IGNORECASE | SORT_DIGITSASNUMBERS)
 
 enum { KEY_WATCH = 1, KEY_ADD, KEY_REMOVE, KEY_QUIT };
-enum { MSG_SCAN, MSG_CHANGES, MSG_RESCAN, MSG_GONE, MSG_FLUSH };
+enum { MSG_SCAN, MSG_CHANGES, MSG_RESCAN, MSG_GONE, MSG_FLUSH, MSG_LOCAL };   /* LOCAL: a region's changes for one folder */
+
+#define CRAWL_JOBS   4                       /* folders read at once for regions (disks like a few, not dozens) */
+#define CRAWL_LIMIT  3000000u                /* items held before reading whole stops */
+#define AGAIN_BIT    0x80000000u             /* in the crawl queue: read it again even if read */
 
 /* FILE_NOTIFY_EXTENDED_INFORMATION, as documented; declared here so no SDK version is needed */
 typedef struct NotifyEx {
@@ -59,6 +63,8 @@ typedef struct Dir {
     uint64_t  watch;                         /* the watcher's handle on it, 0 = not watched */
     bool      again;                         /* read again when the reading in flight is done */
     bool      queued;                        /* has changes waiting for the next flush */
+    bool      subtree;                       /* its watch covers its whole region */
+    uint32_t  match, unread, epoch;          /* filtering: files below that match; epoch != tree's: stale */
     GR_VEC(struct Msg*) pending;             /* changes that came while it was being read */
 } Dir;
 
@@ -94,6 +100,11 @@ struct GrMtree {
     bool             rows_dirty;
     uint32_t         version;
     uint32_t         shown_files;
+    uint32_t         epoch;                  /* of the match counts */
+    GR_VEC(uint32_t) crawl;                  /* folders to read whole, from crawl_head on */
+    size_t           crawl_head;
+    int              crawl_inflight;
+    bool             limited;
     double           last_ms;
     uint32_t         last_entries;
     int              sub;
@@ -187,7 +198,7 @@ typedef struct Watch {
     Core*      core;
     GrMtree*   t;
     uint32_t   node, gen;
-    bool       closing, dead, lost;
+    bool       closing, dead, lost, subtree;
     DWORD      buf[WATCH_BUF / sizeof(DWORD)];
 } Watch;
 
@@ -195,8 +206,8 @@ typedef struct ChangeMsg { Msg m; uint32_t bytes; uint8_t data[]; } ChangeMsg;
 
 static bool watch_arm(Watch* w) {
     memset(&w->ov, 0, sizeof w->ov);
-    if (g_read_ex) return g_read_ex(w->h, w->buf, sizeof w->buf, FALSE, WATCH_FILTER, NULL, &w->ov, NULL, 2) != 0;
-    return ReadDirectoryChangesW(w->h, w->buf, sizeof w->buf, FALSE, WATCH_FILTER, NULL, &w->ov, NULL) != 0;
+    if (g_read_ex) return g_read_ex(w->h, w->buf, sizeof w->buf, w->subtree, WATCH_FILTER, NULL, &w->ov, NULL, 2) != 0;
+    return ReadDirectoryChangesW(w->h, w->buf, sizeof w->buf, w->subtree, WATCH_FILTER, NULL, &w->ov, NULL) != 0;
 }
 
 static void watch_post(Watch* w, int kind, const void* data, DWORD bytes) {
@@ -287,13 +298,17 @@ static void watch_remove(GrMtree* t, uint64_t watch) {
 
 /* ---- Reading a folder (a background job) --------------------------------------------------------- */
 
-typedef struct Entry { uint32_t name, len, key, key_len, attrs, ext_at, ext_len; uint64_t ext_hash, size; int64_t mtime; } Entry;
+typedef struct Entry { uint32_t name, len, key, key_len, attrs, tag, ext_at, ext_len; uint64_t ext_hash, size; int64_t mtime; } Entry;
 
 typedef struct Scan {
     Msg       m;                             /* m.gen: the folder's generation */
     Core*     core;
     uint32_t  scan;
     bool      arm;
+    bool      subtree;                       /* the watch it arms covers the whole region */
+    bool      stream;                        /* a first reading: handed over in pieces as it goes */
+    bool      part;                          /* one of those pieces, not the end */
+    bool      crawl;                         /* read for a region (counted in crawl_inflight) */
     DWORD     error;
     double    ms;
     uint32_t  n;
@@ -341,6 +356,7 @@ static void scan_arm(Scan* s) {
     w->t = s->m.t;
     w->node = s->m.node;
     w->gen = s->m.gen;
+    w->subtree = s->subtree;
     w->h = CreateFileW(s->path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
     if (w->h == INVALID_HANDLE_VALUE) { free(w); return; }
@@ -355,10 +371,47 @@ static void scan_dropped(void* arg) {
     scan_free(s);
 }
 
+/* The folded copy for searching, the extensions, and sort keys (numbers by value, any case), then the order */
+static void scan_prepare(Scan* s) {
+    const size_t nl = s->names_len;
+    wchar_t* both = (wchar_t*)realloc(s->names, (nl * 2 + 1) * sizeof(wchar_t));
+    if (!both) { s->error = ERROR_NOT_ENOUGH_MEMORY; return; }
+    s->names = both;
+    if (nl) LCMapStringEx(LOCALE_NAME_USER_DEFAULT, LCMAP_LOWERCASE | LCMAP_LINGUISTIC_CASING, both, (int)nl, both + nl, (int)nl, NULL, NULL, 0);
+    for (uint32_t i = 0; i < s->n; ++i) {
+        Entry* e = &s->e[i];
+        if (e->attrs & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const wchar_t* f = both + nl + e->name;
+        for (uint32_t k = e->len; k-- > 0;) if (f[k] == L'.') { e->ext_at = k + 1; e->ext_len = e->len - k - 1; break; }
+        if (e->ext_len && e->ext_len < EXT_MAX) e->ext_hash = hash_w(f + e->ext_at, (int)e->ext_len);
+        else e->ext_len = 0;
+    }
+    size_t kcap = (size_t)s->n * 48 + 64, kl = 0;
+    s->keys = (uint8_t*)malloc(kcap);
+    for (uint32_t i = 0; s->keys && i < s->n; ++i) {
+        Entry* e = &s->e[i];
+        for (;;) {
+            const int r = LCMapStringEx(LOCALE_NAME_USER_DEFAULT, LCMAP_SORTKEY | SORT_FLAGS, s->names + e->name, (int)e->len,
+                                        (LPWSTR)(s->keys + kl), (int)(kcap - kl), NULL, NULL, 0);
+            if (r > 0) { e->key = (uint32_t)kl; e->key_len = (uint32_t)r; kl += (size_t)r; break; }
+            uint8_t* nk = (uint8_t*)realloc(s->keys, kcap * 2);
+            if (!nk) { e->key = 0; e->key_len = 0; break; }
+            s->keys = nk; kcap *= 2;
+        }
+    }
+    s->order = (uint32_t*)malloc((size_t)(s->n ? s->n : 1) * 2 * sizeof(uint32_t));
+    if (s->order) {
+        for (uint32_t i = 0; i < s->n; ++i) s->order[i] = i;
+        if (s->keys) sort_idx(s->order, s->order + s->n, s->n, s->e, s->keys);
+    }
+}
+
 static void scan_job(void* arg) {
     Scan* s = (Scan*)arg;
     Core* core = s->core;
     const int64_t t0 = gr_clock_ticks();
+    int64_t last_post = t0;
+    bool posted = false;
     scan_arm(s);
     size_t cap_e = 256, cap_n = 8192, nl = 0;
     s->e = (Entry*)malloc(cap_e * sizeof(Entry));
@@ -377,6 +430,26 @@ static void scan_job(void* arg) {
     do {
         const wchar_t* nm = fd.cFileName;
         if (nm[0] == L'.' && (!nm[1] || (nm[1] == L'.' && !nm[2]))) continue;
+        /* A first reading that takes a while is handed over in pieces: what was read shows at once */
+        if (s->stream && s->n && (s->n & 511) == 0 && !core->closing &&
+            gr_clock_ticks_ms(gr_clock_ticks() - last_post) > (posted ? 50.0 : 30.0)) {
+            Scan* p = (Scan*)calloc(1, sizeof(Scan));
+            Entry* ne = (Entry*)malloc(cap_e * sizeof(Entry));
+            wchar_t* nn = (wchar_t*)malloc(cap_n * sizeof(wchar_t));
+            if (p && ne && nn) {
+                p->m = s->m;
+                p->m.watch = 0;
+                p->scan = s->scan;
+                p->stream = p->part = true;
+                p->e = s->e; p->n = s->n;
+                p->names = s->names; p->names_len = nl;
+                s->e = ne; s->names = nn; s->n = 0; nl = 0;
+                scan_prepare(p);
+                if (!gr_event_post(GR_EV_SCAN, 0, 0, p)) scan_free(p);
+                posted = true;
+                last_post = gr_clock_ticks();
+            } else { free(p); free(ne); free(nn); }
+        }
         const size_t len = wcslen(nm);
         if (s->n == cap_e) {
             Entry* ne = (Entry*)realloc(s->e, cap_e * 2 * sizeof(Entry));
@@ -394,6 +467,7 @@ static void scan_job(void* arg) {
         e->name = (uint32_t)nl;
         e->len = (uint32_t)len;
         e->attrs = fd.dwFileAttributes;
+        e->tag = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ? fd.dwReserved0 : 0;
         e->size = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
         e->mtime = (int64_t)(((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime);
         memcpy(s->names + nl, nm, (len + 1) * sizeof(wchar_t));
@@ -401,39 +475,7 @@ static void scan_job(void* arg) {
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     s->names_len = nl;
-    {
-        /* The folded copy for searching, the extensions, and sort keys (numbers by value, any case) */
-        wchar_t* both = (wchar_t*)realloc(s->names, (nl * 2 + 1) * sizeof(wchar_t));
-        if (!both) { s->error = ERROR_NOT_ENOUGH_MEMORY; goto done; }
-        s->names = both;
-        if (nl) LCMapStringEx(LOCALE_NAME_USER_DEFAULT, LCMAP_LOWERCASE | LCMAP_LINGUISTIC_CASING, both, (int)nl, both + nl, (int)nl, NULL, NULL, 0);
-        for (uint32_t i = 0; i < s->n; ++i) {
-            Entry* e = &s->e[i];
-            if (e->attrs & FILE_ATTRIBUTE_DIRECTORY) continue;
-            const wchar_t* f = both + nl + e->name;
-            for (uint32_t k = e->len; k-- > 0;) if (f[k] == L'.') { e->ext_at = k + 1; e->ext_len = e->len - k - 1; break; }
-            if (e->ext_len && e->ext_len < EXT_MAX) e->ext_hash = hash_w(f + e->ext_at, (int)e->ext_len);
-            else e->ext_len = 0;
-        }
-        size_t kcap = (size_t)s->n * 48 + 64, kl = 0;
-        s->keys = (uint8_t*)malloc(kcap);
-        for (uint32_t i = 0; s->keys && i < s->n; ++i) {
-            Entry* e = &s->e[i];
-            for (;;) {
-                const int r = LCMapStringEx(LOCALE_NAME_USER_DEFAULT, LCMAP_SORTKEY | SORT_FLAGS, s->names + e->name, (int)e->len,
-                                            (LPWSTR)(s->keys + kl), (int)(kcap - kl), NULL, NULL, 0);
-                if (r > 0) { e->key = (uint32_t)kl; e->key_len = (uint32_t)r; kl += (size_t)r; break; }
-                uint8_t* nk = (uint8_t*)realloc(s->keys, kcap * 2);
-                if (!nk) { e->key = 0; e->key_len = 0; break; }
-                s->keys = nk; kcap *= 2;
-            }
-        }
-        s->order = (uint32_t*)malloc((size_t)(s->n ? s->n : 1) * 2 * sizeof(uint32_t));
-        if (s->order) {
-            for (uint32_t i = 0; i < s->n; ++i) s->order[i] = i;
-            if (s->keys) sort_idx(s->order, s->order + s->n, s->n, s->e, s->keys);
-        }
-    }
+    scan_prepare(s);
 done:
     s->ms = gr_clock_ticks_ms(gr_clock_ticks() - t0);
     s->core = NULL;
@@ -610,11 +652,51 @@ static Dir* dir_of_msg(GrMtree* t, const Msg* m) {
     return d->gen == m->gen ? d : NULL;
 }
 
-static void start_read(GrMtree* t, uint32_t node);
+static bool start_read_ex(GrMtree* t, uint32_t node, bool crawl);
+static void start_read(GrMtree* t, uint32_t node) { start_read_ex(t, node, false); }
+static void crawl_pump(GrMtree* t);
+static void make_region(GrMtree* t, uint32_t node);
 
-static void set_attrs(GrMtNode* n, DWORD attrs) {
+static void set_attrs(GrMtNode* n, DWORD attrs, DWORD tag) {
     if (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) n->flags |= GR_MT_HIDDEN;
     else n->flags &= (uint16_t)~GR_MT_HIDDEN;
+    /* Junctions and symbolic links: following them could loop, and a region's watch doesn't cross them.
+       Other reparse points (cloud placeholders: OneDrive, Google Drive) are ordinary folders here. */
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        (tag == IO_REPARSE_TAG_MOUNT_POINT || tag == IO_REPARSE_TAG_SYMLINK)) n->flags |= GR_MT_LINK;
+}
+
+/* What changed in a folder changes the match counts on the way up */
+static void touch(GrMtree* t, uint32_t node) {
+    for (int guard = 0; node < t->nodes.count && guard < 8192; ++guard) {
+        const GrMtNode* n = &t->nodes.items[node];
+        if (n->dir != GR_MT_NONE) t->dirs.items[n->dir].epoch = 0;
+        if (n->flags & GR_MT_ROOT) break;
+        node = n->parent;
+    }
+}
+
+/* A folder a region reads by itself */
+static bool crawlable(const GrMtree* t, const GrMtNode* c) {
+    if ((c->flags & (GR_MT_DIR | GR_MT_DEEP)) != (GR_MT_DIR | GR_MT_DEEP) || (c->flags & (GR_MT_LINK | GR_MT_DEAD | GR_MT_ERROR))) return false;
+    if ((c->flags & GR_MT_HIDDEN) && !t->filter.hidden) return false;
+    const wchar_t* f = t->folded.items + c->name;
+    return f[0] != L'.' && wcscmp(f, L"node_modules") && wcscmp(f, L"$recycle.bin") && wcscmp(f, L"system volume information");
+}
+
+static void crawl_add(GrMtree* t, uint32_t node, bool again) { gr_vec_push(&t->crawl, node | (again ? AGAIN_BIT : 0u)); }
+
+/* After a region's folder is read: its subfolders belong to the region, and are read in turn */
+static void deep_children(GrMtree* t, uint32_t node) {
+    const GrMtNode* n = &t->nodes.items[node];
+    if (!(n->flags & GR_MT_DEEP) || n->dir == GR_MT_NONE) return;
+    const Dir* d = &t->dirs.items[n->dir];
+    for (uint32_t i = 0; i < d->count; ++i) {
+        GrMtNode* c = &t->nodes.items[d->kids[i]];
+        if (!(c->flags & GR_MT_DIR) || (c->flags & GR_MT_LINK)) continue;
+        c->flags |= GR_MT_DEEP;
+        if (!(c->flags & (GR_MT_LOADED | GR_MT_LOADING)) && crawlable(t, c)) crawl_add(t, d->kids[i], false);
+    }
 }
 
 /* Changes come in batches (one per completion: up to 64 KB of records). Additions and removals are
@@ -666,7 +748,7 @@ static void rename_node(GrMtree* t, uint32_t id, const wchar_t* name, int len) {
 }
 
 static void update_node(GrMtNode* n, const NotifyEx* r) {
-    if (r->attrs) set_attrs(n, r->attrs);
+    if (r->attrs) set_attrs(n, r->attrs, r->reparse);
     if (!(n->flags & GR_MT_DIR)) n->size = (uint64_t)r->size.QuadPart;
     n->mtime = r->modified.QuadPart;
 }
@@ -724,6 +806,10 @@ static void apply_changes(GrMtree* t, uint32_t dir_id, ChangeMsg* const* msgs, s
                 if (found != GR_MT_NONE && at != UINT32_MAX) remove_child_at(d, at);
                 break;
             case FILE_ACTION_RENAMED_NEW_NAME:
+                if (renamed == GR_MT_NONE && found != GR_MT_NONE) {    /* already here (told twice): brought up to date */
+                    update_node(&t->nodes.items[found], r);
+                    break;
+                }
                 if (found != GR_MT_NONE && found != renamed) {          /* it replaced a file of that name */
                     t->nodes.items[found].flags |= FLAG_GOING;
                     gr_vec_push(&t->batch_gone, found);
@@ -760,7 +846,16 @@ static void apply_changes(GrMtree* t, uint32_t dir_id, ChangeMsg* const* msgs, s
         if (!renamed_added) { t->nodes.items[renamed].flags &= (uint16_t)~FLAG_GOING; free_subtree(t, renamed); }
         else gr_vec_push(&t->batch_gone, renamed);
     }
-    if (!t->batch_adds.count && !t->batch_gone.count) return;
+    touch(t, t->dirs.items[dir_id].node);
+    /* Folders made in a region are part of it, and are read */
+    if (t->nodes.items[t->dirs.items[dir_id].node].flags & GR_MT_DEEP)
+        for (size_t i = 0; i < t->batch_adds.count; ++i) {
+            GrMtNode* c = &t->nodes.items[t->batch_adds.items[i]];
+            if (!(c->flags & GR_MT_DIR) || (c->flags & (GR_MT_LINK | FLAG_GOING))) continue;
+            c->flags |= GR_MT_DEEP;
+            if (crawlable(t, c)) crawl_add(t, t->batch_adds.items[i], false);
+        }
+    if (!t->batch_adds.count && !t->batch_gone.count) { gr_map_clear(&t->batch_map); return; }
 
     Dir* d = &t->dirs.items[dir_id];
     uint32_t adds = 0;
@@ -803,13 +898,139 @@ static void apply_changes(GrMtree* t, uint32_t dir_id, ChangeMsg* const* msgs, s
         t->nodes.items[id].flags &= (uint16_t)~FLAG_GOING;
         free_subtree(t, id);
     }
+    gr_map_clear(&t->batch_map);             /* lookups outside a batch never see its names */
 }
+static void handle(GrMtree* t, uint32_t dir_id, Msg* m);
+
+/* The folder a region's change names ("a\b" below the region), if it is read; GR_MT_NONE if not */
+static uint32_t resolve(GrMtree* t, uint32_t node, const wchar_t* p, int len) {
+    int s = 0;
+    for (;;) {
+        const GrMtNode* n = &t->nodes.items[node];
+        if (n->dir == GR_MT_NONE) return GR_MT_NONE;
+        if (s >= len) return n->dir;
+        int e = s;
+        while (e < len && p[e] != L'\\') e++;
+        uint32_t at;
+        const uint32_t k = lookup(t, &t->dirs.items[n->dir], p + s, e - s, &at);
+        if (k == GR_MT_NONE || !(t->nodes.items[k].flags & GR_MT_DIR)) return GR_MT_NONE;
+        node = k;
+        s = e + 1;
+    }
+}
+
+static void deliver(GrMtree* t, uint32_t dir_id, const uint8_t* data, size_t bytes) {
+    ChangeMsg* cm = (ChangeMsg*)malloc(sizeof(ChangeMsg) + bytes);
+    if (!cm) return;
+    const Dir* d = &t->dirs.items[dir_id];
+    cm->m = (Msg){ t, MSG_LOCAL, d->node, d->gen, d->watch };
+    cm->bytes = (uint32_t)bytes;
+    memcpy(cm->data, data, bytes);
+    if (d->scan) { if (!gr_vec_push(&t->dirs.items[dir_id].pending, (Msg*)cm)) free(cm); return; }
+    handle(t, dir_id, (Msg*)cm);
+}
+
+/* A region's changes, split by the folder they happened in: each folder gets its own batch, in order,
+   with names cut down to the last part. Changes in folders not read yet are dropped: reading them will
+   find what they did. */
+static void dispatch(GrMtree* t, uint32_t root_dir, const ChangeMsg* m) {
+    const uint32_t root = t->dirs.items[root_dir].node;
+    uint8_t* buf = NULL;
+    size_t used = 0, cap = 0, last = 0;
+    uint32_t cur = GR_MT_NONE;
+    bool any = false;
+    uint32_t off = 0;
+    for (;;) {
+        if (off + offsetof(NotifyEx, name) > m->bytes) break;
+        const NotifyEx* r = (const NotifyEx*)(m->data + off);
+        if (off + offsetof(NotifyEx, name) + r->name_bytes > m->bytes) break;
+        const wchar_t* nm = r->name;
+        const int len = (int)(r->name_bytes / sizeof(WCHAR));
+        int cut = len;
+        while (cut > 0 && nm[cut - 1] != L'\\') cut--;
+        uint32_t dir = resolve(t, root, nm, cut > 0 ? cut - 1 : 0);
+        if (dir != GR_MT_NONE && dir != root_dir && t->dirs.items[dir].watch) dir = GR_MT_NONE;   /* watched by itself */
+        if (dir != cur && any) { deliver(t, cur, buf, used); used = 0; any = false; }
+        cur = dir;
+        if (dir != GR_MT_NONE && len > cut) {
+            const size_t leaf = (size_t)(len - cut) * sizeof(WCHAR);
+            const size_t rec = (offsetof(NotifyEx, name) + leaf + 7u) & ~(size_t)7u;
+            if (used + rec > cap) {
+                const size_t nc = GR_MAX(cap * 2, used + rec + 4096);
+                uint8_t* nb = (uint8_t*)realloc(buf, nc);
+                if (!nb) break;
+                buf = nb; cap = nc;
+            }
+            NotifyEx* o = (NotifyEx*)(buf + used);
+            memcpy(o, r, offsetof(NotifyEx, name));
+            o->next = 0;
+            o->name_bytes = (DWORD)leaf;
+            memcpy(o->name, nm + cut, leaf);
+            if (any) ((NotifyEx*)(buf + last))->next = (DWORD)(used - last);
+            last = used;
+            used += rec;
+            any = true;
+        }
+        if (!r->next) break;
+        off += r->next;
+    }
+    if (any) deliver(t, cur, buf, used);
+    free(buf);
+}
+
+/* Every folder of a region read already, read again (its watch lost track) */
+static void region_reread(GrMtree* t, uint32_t root) {
+    gr_vec_clear(&t->stack);
+    gr_vec_push(&t->stack, root);
+    while (t->stack.count) {
+        const uint32_t k = t->stack.items[--t->stack.count];
+        const GrMtNode* n = &t->nodes.items[k];
+        if (!(n->flags & GR_MT_DIR) || n->dir == GR_MT_NONE || !(n->flags & GR_MT_LOADED)) continue;
+        crawl_add(t, k, true);
+        const Dir* d = &t->dirs.items[n->dir];
+        for (uint32_t i = 0; i < d->count; ++i)
+            if ((t->nodes.items[d->kids[i]].flags & (GR_MT_DIR | GR_MT_LINK)) == GR_MT_DIR) gr_vec_push(&t->stack, d->kids[i]);
+    }
+}
+
+/* A folder became a region's top: the watches inside it go (the region's covers them), every folder in it
+   joins the region, and those not read yet are read */
+static void region_adopt(GrMtree* t, uint32_t root) {
+    gr_vec_clear(&t->stack);
+    const GrMtNode* rn = &t->nodes.items[root];
+    if (rn->dir == GR_MT_NONE) return;
+    const Dir* rd = &t->dirs.items[rn->dir];
+    for (uint32_t i = 0; i < rd->count; ++i) gr_vec_push(&t->stack, rd->kids[i]);
+    while (t->stack.count) {
+        const uint32_t k = t->stack.items[--t->stack.count];
+        GrMtNode* n = &t->nodes.items[k];
+        if (!(n->flags & GR_MT_DIR) || (n->flags & GR_MT_LINK)) continue;
+        n->flags |= GR_MT_DEEP;
+        if (n->dir == GR_MT_NONE || !(n->flags & (GR_MT_LOADED | GR_MT_LOADING))) {
+            if (crawlable(t, n)) crawl_add(t, k, false);
+            continue;
+        }
+        Dir* d = &t->dirs.items[n->dir];
+        if (d->watch) {
+            watch_remove(t, d->watch);
+            d->watch = 0;
+            d->subtree = false;
+            t->watching--;
+            n->flags &= (uint16_t)~GR_MT_WATCHED;
+        }
+        for (uint32_t i = 0; i < d->count; ++i) gr_vec_push(&t->stack, d->kids[i]);
+    }
+}
+
 /* A message from a folder's watch, once the folder isn't being read */
 static void handle(GrMtree* t, uint32_t dir_id, Msg* m) {
     Dir* d = &t->dirs.items[dir_id];
     if (d->watch != m->watch) { free(m); return; }             /* from a watch let go */
     switch (m->kind) {
         case MSG_CHANGES:
+            if (d->subtree) { dispatch(t, dir_id, (ChangeMsg*)m); break; }
+            /* fall through */
+        case MSG_LOCAL:
             /* Queued: every change already on its way arrives before the flush, which applies them in one batch */
             if (!gr_vec_push(&d->pending, m)) { free(m); return; }
             if (!d->queued) { d->queued = true; gr_vec_push(&t->flush_dirs, d->gen); gr_vec_push(&t->flush_dirs, dir_id); }
@@ -823,7 +1044,8 @@ static void handle(GrMtree* t, uint32_t dir_id, Msg* m) {
             }
             return;
         case MSG_RESCAN:
-            start_read(t, m->node);
+            if (d->subtree) region_reread(t, m->node);
+            else start_read(t, m->node);
             break;
         case MSG_GONE:
             watch_remove(t, d->watch);
@@ -877,16 +1099,94 @@ static void replay(GrMtree* t, uint32_t dir_id) {
     }
 }
 
+/* A piece of a first reading: new nodes, merged into the sorted list where they belong. Pieces mostly
+   come in order, so each place is found by a binary search from the last one. */
+static bool add_sorted(GrMtree* t, const Scan* s, uint32_t dir_id) {
+    if (!s->n) return true;
+    if (!gr_vec_reserve(&t->nodes, t->nodes.count + s->n)) return false;
+    const uint32_t base = (uint32_t)t->names.count;
+    if (!gr_vec_reserve(&t->names, t->names.count + s->names_len) || !gr_vec_reserve(&t->folded, t->folded.count + s->names_len)) return false;
+    Dir* d = &t->dirs.items[dir_id];
+    const uint32_t cap = d->count + s->n + (d->count + s->n) / 8u + 16u;
+    uint32_t* kids = (uint32_t*)malloc(cap * sizeof(uint32_t));
+    uint32_t* add = (uint32_t*)malloc((size_t)s->n * sizeof(uint32_t));
+    if (!kids || !add) { free(kids); free(add); return false; }
+    memcpy(t->names.items + base, s->names, s->names_len * sizeof(wchar_t));
+    memcpy(t->folded.items + base, s->names + s->names_len, s->names_len * sizeof(wchar_t));
+    t->names.count += s->names_len;
+    t->folded.count += s->names_len;
+    uint64_t last_hash = 0;
+    uint16_t last_ext = 0;
+    for (uint32_t k = 0; k < s->n; ++k) {
+        const Entry* e = &s->e[s->order ? s->order[k] : k];
+        const uint32_t id = new_node(t);
+        GrMtNode* n = &t->nodes.items[id];
+        n->parent = s->m.node;
+        n->name = base + e->name;
+        n->name_len = (uint16_t)GR_MIN(e->len, 65535u);
+        n->size = e->size;
+        n->mtime = e->mtime;
+        set_attrs(n, e->attrs, e->tag);
+        if (e->attrs & FILE_ATTRIBUTE_DIRECTORY) { n->flags |= GR_MT_DIR; n->type = GR_MT_FOLDER; n->size = 0; }
+        else {
+            if (!e->ext_len) n->ext = 0;
+            else if (e->ext_hash == last_hash) n->ext = last_ext;
+            else { n->ext = ext_id(t, s->names + s->names_len + e->name + e->ext_at, (int)e->ext_len, e->ext_hash); last_hash = e->ext_hash; last_ext = n->ext; }
+            n->type = n->ext ? t->exts.items[n->ext].type : GR_MT_OTHER;
+        }
+        count_file(t, n, +1);
+        add[k] = id;
+    }
+    d = &t->dirs.items[dir_id];
+    uint32_t k = 0, from = 0;
+    for (uint32_t a = 0; a < s->n; ++a) {
+        const GrMtNode* n = &t->nodes.items[add[a]];
+        const bool is_dir = (n->flags & GR_MT_DIR) != 0;
+        /* lower_bound over [from, count) */
+        uint32_t lo = from, hi = d->count;
+        if (lo < hi && cmp_node(t, d->kids[hi - 1], t->names.items + n->name, n->name_len, is_dir) < 0) lo = hi;   /* after all: the usual case */
+        while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo) / 2;
+            if (cmp_node(t, d->kids[mid], t->names.items + n->name, n->name_len, is_dir) < 0) lo = mid + 1; else hi = mid;
+        }
+        memcpy(kids + k, d->kids + from, (lo - from) * sizeof(uint32_t));
+        k += lo - from;
+        from = lo;
+        kids[k++] = add[a];
+    }
+    memcpy(kids + k, d->kids + from, (d->count - from) * sizeof(uint32_t));
+    k += d->count - from;
+    free(d->kids);
+    free(add);
+    d->kids = kids;
+    d->count = k;
+    d->cap = cap;
+    return true;
+}
+
 static void merge(GrMtree* t, Scan* s) {
     Dir* d = dir_of_msg(t, &s->m);
     if (!d || d->scan != s->scan) {          /* the folder went while it was read */
-        if (!d || d->watch != s->m.watch) watch_remove(t, s->m.watch);
+        if (!s->part && (!d || d->watch != s->m.watch)) watch_remove(t, s->m.watch);
         return;
     }
     const uint32_t dir_id = t->nodes.items[s->m.node].dir;
+    if (s->part) {                           /* a piece: shown now, the reading goes on */
+        if (!s->error && add_sorted(t, s, dir_id)) { deep_children(t, s->m.node); touch(t, s->m.node); changed(t); }
+        return;
+    }
     d->scan = 0;
     t->nodes.items[s->m.node].flags &= (uint16_t)~GR_MT_LOADING;
-    if (s->m.watch && !d->watch) { d->watch = s->m.watch; t->watching++; t->nodes.items[s->m.node].flags |= GR_MT_WATCHED; }
+    bool adopted = false;
+    if (s->m.watch && s->subtree) {          /* the region's watch: replaces the folder's own, and those inside */
+        if (d->watch) { watch_remove(t, d->watch); t->watching--; }
+        d->watch = s->m.watch;
+        d->subtree = true;
+        t->watching++;
+        t->nodes.items[s->m.node].flags |= GR_MT_WATCHED;
+        adopted = true;
+    } else if (s->m.watch && !d->watch) { d->watch = s->m.watch; t->watching++; t->nodes.items[s->m.node].flags |= GR_MT_WATCHED; }
+    else if (s->m.watch) watch_remove(t, s->m.watch);
     t->last_ms = s->ms;
     t->last_entries = s->n;
     if (s->error) {
@@ -896,8 +1196,19 @@ static void merge(GrMtree* t, Scan* s) {
         if (s->error != ERROR_ACCESS_DENIED && s->error != ERROR_NOT_READY && s->error != ERROR_PATH_NOT_FOUND)
             gr_incident(GR_INC_WARN, t->core->comp, "scan.read", "a folder could not be read (error %lu)", (unsigned long)s->error);
         replay(t, dir_id);
+        touch(t, s->m.node);
         changed(t);
         return;
+    }
+    if (s->stream) {
+        add_sorted(t, s, dir_id);
+        d = &t->dirs.items[dir_id];
+        GrMtNode* dn = &t->nodes.items[s->m.node];
+        dn->flags |= GR_MT_LOADED;
+        dn->flags &= (uint16_t)~GR_MT_ERROR;
+        if (adopted) region_adopt(t, s->m.node);     /* before the replay: inner watches go first */
+        replay(t, dir_id);
+        goto done;
     }
     if (!gr_vec_reserve(&t->nodes, t->nodes.count + s->n)) return;
     uint32_t* kids = (uint32_t*)malloc(((size_t)s->n + s->n / 8u + 16u) * sizeof(uint32_t));
@@ -925,7 +1236,7 @@ static void merge(GrMtree* t, Scan* s) {
             n->name_len = (uint16_t)GR_MIN(e->len, 65535u);
             n->size = e->size;
             n->mtime = e->mtime;
-            set_attrs(n, e->attrs);
+            set_attrs(n, e->attrs, e->tag);
             if (e->attrs & FILE_ATTRIBUTE_DIRECTORY) { n->flags |= GR_MT_DIR; n->type = GR_MT_FOLDER; }
             else {
                 if (!e->ext_len) n->ext = 0;
@@ -972,7 +1283,7 @@ static void merge(GrMtree* t, Scan* s) {
             GrMtNode* n = &t->nodes.items[id];
             n->size = is_dir ? 0 : e->size;
             n->mtime = e->mtime;
-            set_attrs(n, e->attrs);
+            set_attrs(n, e->attrs, e->tag);
             kids[k] = id;
         }
         for (uint32_t i = 0; i < old_count; ++i) if (!seen || !seen[i]) free_subtree(t, old[i]);
@@ -987,10 +1298,14 @@ static void merge(GrMtree* t, Scan* s) {
     GrMtNode* dn = &t->nodes.items[s->m.node];
     dn->flags |= GR_MT_LOADED;
     dn->flags &= (uint16_t)~GR_MT_ERROR;
+    if (adopted) region_adopt(t, s->m.node);
     replay(t, dir_id);
+done:
+    if (!adopted) deep_children(t, s->m.node);
     d = &t->dirs.items[dir_id];
     if (d->again) { d->again = false; start_read(t, s->m.node); }
     compact_names(t);
+    touch(t, s->m.node);
     changed(t);
 }
 
@@ -998,14 +1313,22 @@ static void on_msg(void* ctx, const GrEvent* e) {
     GrMtree* t = (GrMtree*)ctx;
     Msg* m = (Msg*)e->ptr;
     if (!m || m->t != t) return;
-    if (m->kind == MSG_SCAN) { merge(t, (Scan*)m); scan_free((Scan*)m); return; }
-    if (m->kind == MSG_FLUSH) { free(m); flush(t); compact_names(t); changed(t); return; }
+    if (m->kind == MSG_SCAN) {
+        Scan* s = (Scan*)m;
+        if (s->crawl && !s->part) t->crawl_inflight--;
+        merge(t, s);
+        scan_free(s);
+        crawl_pump(t);
+        return;
+    }
+    if (m->kind == MSG_FLUSH) { free(m); flush(t); compact_names(t); crawl_pump(t); changed(t); return; }
     Dir* d = dir_of_msg(t, m);
     if (!d) { free(m); return; }             /* for a folder that went: its watch was let go with it */
     /* Being read: kept for after the reading (its watch may be the one that reading armed) */
     if (d->scan) { if (!gr_vec_push(&d->pending, m)) free(m); return; }
     handle(t, t->nodes.items[m->node].dir, m);
     compact_names(t);
+    crawl_pump(t);
     changed(t);
 }
 
@@ -1025,6 +1348,7 @@ GrMtree* gr_mt_create(void) {
     none.type = GR_MT_OTHER;
     gr_vec_push(&t->exts, none);
     t->filter.size_max = UINT64_MAX;
+    t->epoch = 1;
     t->rows_dirty = true;
     t->sub = gr_event_subscribe(GR_EV_SCAN, on_msg, t);
     t->watcher = c->port ? CreateThread(NULL, 256 * 1024, watcher_main, t, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL) : NULL;
@@ -1053,6 +1377,7 @@ void gr_mt_destroy(GrMtree* t) {
     gr_vec_free(&t->nodes); gr_vec_free(&t->free_nodes); gr_vec_free(&t->dirs); gr_vec_free(&t->free_dirs);
     gr_vec_free(&t->names); gr_vec_free(&t->folded); gr_vec_free(&t->roots); gr_vec_free(&t->exts);
     gr_vec_free(&t->rows); gr_vec_free(&t->stack); gr_vec_free(&t->batch_adds); gr_vec_free(&t->batch_gone); gr_vec_free(&t->flush_dirs);
+    gr_vec_free(&t->crawl);
     gr_map_free(&t->batch_map);
     gr_map_free(&t->ext_by_hash);
     free(t->filter_exts);
@@ -1082,8 +1407,11 @@ static uint32_t add_root(GrMtree* t, const wchar_t* path, const wchar_t* label, 
     return id;
 }
 
+/* A media folder or one the user added: read whole from the start, so filters see all of it */
 uint32_t gr_mt_add_root(GrMtree* t, const wchar_t* path, const wchar_t* label, GrMtType type) {
-    return add_root(t, path, label, type, -1);
+    const uint32_t id = add_root(t, path, label, type, -1);
+    if (id != GR_MT_NONE) make_region(t, id);
+    return id;
 }
 
 static void add_drive(GrMtree* t, int d) {
@@ -1174,12 +1502,16 @@ int gr_mt_path(const GrMtree* t, uint32_t node, wchar_t* out, int cap) {
     return len;
 }
 
-static void start_read(GrMtree* t, uint32_t node) {
+/* Reads a folder. Its watch: a region's top gets one over the whole region (unless it has it), a folder
+   inside a region none (the region's covers it), any other folder its own. */
+static bool start_read_ex(GrMtree* t, uint32_t node, bool crawl) {
     GrMtNode* n = &t->nodes.items[node];
-    if (n->dir == GR_MT_NONE && new_dir(t, node) == GR_MT_NONE) return;
+    if (n->dir == GR_MT_NONE && new_dir(t, node) == GR_MT_NONE) return false;
     n = &t->nodes.items[node];
     Dir* d = &t->dirs.items[n->dir];
-    if (d->scan) { d->again = true; return; }
+    if (d->scan) { d->again = true; return false; }
+    const bool deep = (n->flags & GR_MT_DEEP) != 0;
+    const bool top = deep && ((n->flags & GR_MT_ROOT) || n->parent == GR_MT_NONE || !(t->nodes.items[n->parent].flags & GR_MT_DEEP));
     static wchar_t path[32768];
     wcscpy(path, L"\\\\?\\");
     int pl = 4 + gr_mt_path(t, node, path + 4, (int)GR_COUNT(path) - 8);
@@ -1189,10 +1521,13 @@ static void start_read(GrMtree* t, uint32_t node) {
         pl += 2;
     }
     Scan* s = (Scan*)calloc(1, sizeof(Scan) + (size_t)pl * sizeof(wchar_t));
-    if (!s) return;
+    if (!s) return false;
     s->m = (Msg){ t, MSG_SCAN, node, d->gen, 0 };
     s->scan = ++t->gen;
-    s->arm = d->watch == 0;
+    s->subtree = top;
+    s->arm = top ? !d->subtree : deep ? false : d->watch == 0;
+    s->stream = !(n->flags & GR_MT_LOADED) && d->count == 0;
+    s->crawl = crawl;
     s->core = t->core;
     memcpy(s->path, path, ((size_t)pl + 1) * sizeof(wchar_t));
     d->scan = s->scan;
@@ -1204,7 +1539,35 @@ static void start_read(GrMtree* t, uint32_t node) {
         free(s);
         d->scan = 0;
         n->flags &= (uint16_t)~GR_MT_LOADING;
+        return false;
     }
+    touch(t, node);
+    return true;
+}
+
+/* Reads the next folders regions are waiting for, a few at a time */
+static void crawl_pump(GrMtree* t) {
+    while (t->crawl_inflight < CRAWL_JOBS && t->crawl_head < t->crawl.count) {
+        if (t->nodes.count - t->free_nodes.count > CRAWL_LIMIT) { t->limited = true; break; }
+        const uint32_t v = t->crawl.items[t->crawl_head++];
+        const uint32_t node = v & ~AGAIN_BIT;
+        if (node >= t->nodes.count) continue;
+        const GrMtNode* n = &t->nodes.items[node];
+        if ((n->flags & (GR_MT_DIR | GR_MT_DEAD)) != GR_MT_DIR || (n->flags & GR_MT_LOADING)) continue;
+        if ((n->flags & GR_MT_LOADED) && !(v & AGAIN_BIT)) continue;
+        if (start_read_ex(t, node, true)) t->crawl_inflight++;
+    }
+    if (t->crawl_head >= t->crawl.count) { gr_vec_clear(&t->crawl); t->crawl_head = 0; }
+}
+
+/* A folder and everything below it read whole, watched as one */
+static void make_region(GrMtree* t, uint32_t node) {
+    GrMtNode* n = &t->nodes.items[node];
+    if ((n->flags & GR_MT_DEEP) || !(n->flags & GR_MT_DIR) || (n->flags & GR_MT_DEAD)) return;
+    n->flags |= GR_MT_DEEP;
+    n->flags &= (uint16_t)~GR_MT_LINK;       /* opened by the user: read even if it is a link */
+    start_read(t, node);
+    touch(t, node);
 }
 
 void gr_mt_expand(GrMtree* t, uint32_t node, bool open) {
@@ -1213,7 +1576,9 @@ void gr_mt_expand(GrMtree* t, uint32_t node, bool open) {
     if (!(n->flags & GR_MT_DIR) || (n->flags & GR_MT_DEAD)) return;
     if (open) {
         n->flags |= GR_MT_EXPANDED;
-        if (!(n->flags & (GR_MT_LOADED | GR_MT_LOADING))) start_read(t, node);
+        if (gr_mt_filtering(t) && !(n->flags & GR_MT_DEEP)) make_region(t, node);   /* to show what matches below */
+        else if (!(n->flags & (GR_MT_LOADED | GR_MT_LOADING))) start_read(t, node);
+        crawl_pump(t);
     } else {
         n->flags &= (uint16_t)~GR_MT_EXPANDED;
     }
@@ -1239,8 +1604,34 @@ const uint32_t* gr_mt_children(const GrMtree* t, uint32_t node, uint32_t* count)
 
 /* ---- Filter and rows ----------------------------------------------------------------------------- */
 
+/* What a filter turning on (or hidden files turning visible) needs read: every folder open and not read
+   whole becomes a region, and folders regions skipped as hidden are read */
+static void sweep(GrMtree* t, bool open_regions) {
+    GR_VEC(uint32_t) st = { 0 };
+    for (size_t r = 0; r < t->roots.count; ++r) gr_vec_push(&st, t->roots.items[r].node);
+    while (st.count) {
+        const uint32_t k = st.items[--st.count];
+        GrMtNode* n = &t->nodes.items[k];
+        if ((n->flags & (GR_MT_DIR | GR_MT_DEAD)) != GR_MT_DIR) continue;
+        if (!(n->flags & GR_MT_DEEP)) {
+            if (open_regions && (n->flags & GR_MT_EXPANDED)) { make_region(t, k); continue; }
+        } else if (!(n->flags & (GR_MT_LOADED | GR_MT_LOADING))) {
+            if (crawlable(t, n)) crawl_add(t, k, false);
+            continue;
+        }
+        if (n->dir == GR_MT_NONE) continue;
+        const Dir* d = &t->dirs.items[n->dir];
+        for (uint32_t i = 0; i < d->count; ++i)
+            if (t->nodes.items[d->kids[i]].flags & GR_MT_DIR) gr_vec_push(&st, d->kids[i]);
+    }
+    gr_vec_free(&st);
+    crawl_pump(t);
+}
+
 void gr_mt_set_filter(GrMtree* t, const GrMtFilter* f) {
+    const bool was = gr_mt_filtering(t), was_hidden = t->filter.hidden;
     t->filter = *f;
+    t->epoch = t->epoch + 1u ? t->epoch + 1u : 1u;     /* every count is stale */
     if (f->exts && f->ext_count > 0) {
         if (f->ext_count > t->filter_ext_cap) {
             uint8_t* n = (uint8_t*)realloc(t->filter_exts, (size_t)f->ext_count);
@@ -1260,6 +1651,8 @@ void gr_mt_set_filter(GrMtree* t, const GrMtFilter* f) {
         t->filter_text[n] = 0;
     }
     t->filter.text = t->filter_text[0] ? t->filter_text : NULL;
+    const bool now = gr_mt_filtering(t);
+    if ((now && !was) || (t->filter.hidden && !was_hidden)) sweep(t, now && !was);
     changed(t);
 }
 
@@ -1279,12 +1672,41 @@ static bool wanted(const GrMtree* t, const GrMtNode* n) {
     return true;
 }
 
+/* Files below a folder that match, and its subfolders still to read; only stale folders are counted again
+   (what changed made its path stale), so a change costs its depth, not the tree */
+static void count_dir(GrMtree* t, uint32_t dir_id, int depth) {
+    Dir* d = &t->dirs.items[dir_id];
+    if (d->epoch == t->epoch) return;
+    uint32_t match = 0, unread = 0;
+    if (t->nodes.items[d->node].flags & GR_MT_LOADING) unread++;
+    for (uint32_t i = 0; i < d->count; ++i) {
+        const GrMtNode* c = &t->nodes.items[d->kids[i]];
+        if (!wanted(t, c)) continue;
+        if (!(c->flags & GR_MT_DIR)) { match++; continue; }
+        if (c->dir != GR_MT_NONE && (c->flags & (GR_MT_LOADED | GR_MT_LOADING))) {
+            if (depth < 4096) count_dir(t, c->dir, depth + 1);
+            match += t->dirs.items[c->dir].match;
+            unread += t->dirs.items[c->dir].unread;
+        } else if (crawlable(t, c)) unread++;
+    }
+    d->match = match;
+    d->unread = unread;
+    d->epoch = t->epoch;
+}
+
 static void rebuild(GrMtree* t) {
     gr_vec_clear(&t->rows);
     t->shown_files = 0;
-    /* Filtering, an opened folder with nothing that matches below it goes, with its rows */
-    const bool prune = gr_mt_filtering(t);
-    typedef struct Frame { uint32_t dir, next, row, files; uint16_t depth; } Frame;
+    /* Filtering, a folder shows only if something below it matches */
+    const bool filt = gr_mt_filtering(t);
+    if (filt)
+        for (size_t r = 0; r < t->roots.count; ++r) {
+            const GrMtNode* rn = &t->nodes.items[t->roots.items[r].node];
+            if (rn->dir == GR_MT_NONE) continue;
+            count_dir(t, rn->dir, 0);
+            t->shown_files += t->dirs.items[rn->dir].match;
+        }
+    typedef struct Frame { uint32_t dir, next; uint16_t depth; } Frame;
     Frame stack[512];
     for (size_t r = 0; r < t->roots.count; ++r) {
         const uint32_t root = t->roots.items[r].node;
@@ -1292,23 +1714,20 @@ static void rebuild(GrMtree* t) {
         gr_vec_push(&t->rows, row);
         int sp = 0;
         const GrMtNode* rn = &t->nodes.items[root];
-        if ((rn->flags & GR_MT_EXPANDED) && rn->dir != GR_MT_NONE) stack[sp++] = (Frame){ rn->dir, 0, 0, 0, 1 };
+        if ((rn->flags & GR_MT_EXPANDED) && rn->dir != GR_MT_NONE) stack[sp++] = (Frame){ rn->dir, 0, 1 };
         while (sp > 0) {
             Frame* fr = &stack[sp - 1];
             const Dir* d = &t->dirs.items[fr->dir];
-            if (fr->next >= d->count) {
-                if (prune && sp > 1 && t->shown_files == fr->files) t->rows.count = fr->row;
-                sp--;
-                continue;
-            }
+            if (fr->next >= d->count) { sp--; continue; }
             const uint32_t ci = d->kids[fr->next++];
             const GrMtNode* c = &t->nodes.items[ci];
             if (!wanted(t, c)) continue;
+            if (filt && (c->flags & GR_MT_DIR) && (c->dir == GR_MT_NONE || !t->dirs.items[c->dir].match)) continue;
             GrMtRow cr = { ci, fr->depth };
             if (!gr_vec_push(&t->rows, cr)) break;
-            if (!(c->flags & GR_MT_DIR)) { t->shown_files++; continue; }
+            if (!(c->flags & GR_MT_DIR)) { if (!filt) t->shown_files++; continue; }
             if ((c->flags & GR_MT_EXPANDED) && c->dir != GR_MT_NONE && sp < 512)
-                stack[sp++] = (Frame){ c->dir, 0, (uint32_t)t->rows.count - 1u, t->shown_files, (uint16_t)(fr->depth + 1) };
+                stack[sp++] = (Frame){ c->dir, 0, (uint16_t)(fr->depth + 1) };
         }
     }
     t->rows_dirty = false;
@@ -1322,6 +1741,20 @@ const GrMtRow* gr_mt_rows(GrMtree* t, uint32_t* count) {
 }
 
 uint32_t gr_mt_version(const GrMtree* t) { return t->version; }
+
+int64_t gr_mt_matches(const GrMtree* t, uint32_t node, uint32_t* unread) {
+    if (unread) *unread = 0;
+    if (node >= t->nodes.count) return -1;
+    const GrMtNode* n = &t->nodes.items[node];
+    if (!(n->flags & GR_MT_DIR) || n->dir == GR_MT_NONE) return -1;
+    const Dir* d = &t->dirs.items[n->dir];
+    if (d->epoch != t->epoch) return -1;
+    if (unread) *unread = d->unread;
+    return d->match;
+}
+
+int gr_mt_searching(const GrMtree* t) { return (int)(t->crawl.count - t->crawl_head) + t->crawl_inflight; }
+bool gr_mt_limited(const GrMtree* t) { return t->limited; }
 int gr_mt_ext_count(const GrMtree* t) { return (int)t->exts.count; }
 const wchar_t* gr_mt_ext_name(const GrMtree* t, int e) { return e > 0 && (size_t)e < t->exts.count ? t->exts.items[e].name : L""; }
 GrMtType gr_mt_ext_type(const GrMtree* t, int e) { return e > 0 && (size_t)e < t->exts.count ? (GrMtType)t->exts.items[e].type : GR_MT_OTHER; }
