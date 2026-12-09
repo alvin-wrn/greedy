@@ -34,6 +34,7 @@ typedef enum GrPreviewKind {
     GR_PREVIEW_AUDIO,           /* ext: its GrResKind | a program's pid << 32, path: its resource key */
     GR_PREVIEW_SOUND,           /* path: an audio file (its waveform, all of it) */
     GR_PREVIEW_OTHER,           /* known, not shown (ASIO drivers) */
+    GR_PREVIEW_SCENE,           /* ext: a scene of the production (scene/gr_studio), or 0: the program bank as on air */
 } GrPreviewKind;
 
 typedef struct GrPreviewSource {

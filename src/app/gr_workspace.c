@@ -13,7 +13,8 @@ struct GrWsGroup {
     GrGroup    g;
     GrPanelWin win;             /* when it floats */
     int        key;
-    float      weight;          /* docked: its share of its zone's stack */
+    float      weight;          /* docked: its share of its column's (or zone's) stack */
+    int        col;             /* docked in a side: its column (0 the leftmost); elsewhere 0 */
 };
 
 #define EDGE_DIP    24.0f       /* a window dropped this close to an edge of the main window docks into that empty zone */
@@ -59,6 +60,31 @@ static bool where(GrWorkspace* ws, const GrWsGroup* G, int* zone, int* index) {
 
 static bool floating(const GrWsGroup* G) { return G->g.place == GR_PLACE_FLOAT; }
 static bool across(int zone) { return zone == GR_PLACE_BOTTOM; }        /* its stack runs left to right */
+static bool sided(int zone) { return zone == GR_PLACE_LEFT || zone == GR_PLACE_RIGHT; }   /* holds columns */
+
+/* ---- Columns (sides) ---------------------------------------------------------------------------- */
+
+static int ncols(const GrWsZone* Z) { return Z->groups.count ? Z->groups.items[Z->groups.count - 1]->col + 1 : 0; }
+
+/* Columns stay numbered 0.. with none empty: after a group leaves, the columns after an emptied one move in */
+static void compact(GrWsZone* Z) {
+    bool used[GR_WS_COLS] = { false };
+    for (size_t i = 0; i < Z->groups.count; ++i) used[GR_CLAMP(Z->groups.items[i]->col, 0, GR_WS_COLS - 1)] = true;
+    int map[GR_WS_COLS], n = 0;
+    for (int c = 0; c < GR_WS_COLS; ++c) if (used[c]) { map[c] = n; Z->col_dip[n] = Z->col_dip[c]; n++; } else map[c] = 0;
+    for (size_t i = 0; i < Z->groups.count; ++i) Z->groups.items[i]->col = map[GR_CLAMP(Z->groups.items[i]->col, 0, GR_WS_COLS - 1)];
+}
+
+/* Room for a column at `at`: those from it on move one right. False: the side is full. */
+static bool new_column(GrWsZone* Z, int at) {
+    const int n = ncols(Z);
+    if (n >= GR_WS_COLS) return false;
+    at = GR_CLAMP(at, 0, n);
+    for (size_t i = 0; i < Z->groups.count; ++i) if (Z->groups.items[i]->col >= at) Z->groups.items[i]->col++;
+    memmove(&Z->col_dip[at + 1], &Z->col_dip[at], (size_t)(n - at) * sizeof(float));
+    Z->col_dip[at] = GR_PANEL_MIN_W;             /* opens at its narrowest */
+    return true;
+}
 
 static void inval_main(GrWorkspace* ws, GrRectF r) { if (r.w > 0.0f && r.h > 0.0f) ws->host.invalidate(ws->host.ctx, gr_recti_of(r)); }
 
@@ -102,9 +128,13 @@ static GrWsGroup* new_group(GrPlace place) {
     return G;
 }
 
+/* Into the zone's stack at `at`, kept within its column's run (groups stay sorted by column) */
 static bool insert_group(GrWsZone* Z, size_t at, GrWsGroup* G) {
+    size_t lo = 0, hi;
+    while (lo < Z->groups.count && Z->groups.items[lo]->col < G->col) lo++;
+    for (hi = lo; hi < Z->groups.count && Z->groups.items[hi]->col == G->col; ++hi) {}
+    at = GR_CLAMP(at, lo, hi);
     if (!gr_vec_push(&Z->groups, G)) return false;
-    if (at > Z->groups.count - 1u) at = Z->groups.count - 1u;
     memmove(&Z->groups.items[at + 1], &Z->groups.items[at], (Z->groups.count - 1u - at) * sizeof(GrWsGroup*));
     Z->groups.items[at] = G;
     return true;
@@ -124,6 +154,7 @@ static void detach(GrWorkspace* ws, GrWsGroup* G) {
         GrWsZone* Z = &ws->zone[z];
         memmove(&Z->groups.items[i], &Z->groups.items[i + 1], (Z->groups.count - (size_t)i - 1u) * sizeof(GrWsGroup*));
         Z->groups.count--;
+        if (sided(z)) compact(Z);
         ws->sizing = ws->split_hot = false;
         return;
     }
@@ -182,21 +213,46 @@ static float bottom_height(const GrUi* ui, float dip, GrRectF area) {
 
 static float min_len(const GrUi* ui) { return gr_px(ui, GR_PANEL_HEADER_H + MIN_BODY_DIP); }
 
-/* The groups of a zone share its length by weight */
-static void stack_layout(GrWsZone* Z, GrUi* ui, bool row) {
-    const size_t n = Z->groups.count;
+/* Groups [from, to) of a zone share `box`'s length by weight */
+static void stack_layout(GrWsZone* Z, GrUi* ui, bool row, GrRectF box, size_t from, size_t to) {
     float sum = 0.0f;
-    for (size_t i = 0; i < n; ++i) { if (!(Z->groups.items[i]->weight > 0.0f)) Z->groups.items[i]->weight = 1.0f; sum += Z->groups.items[i]->weight; }
-    const float total = row ? Z->rect.w : Z->rect.h;
-    float at = row ? Z->rect.x : Z->rect.y;
+    for (size_t i = from; i < to; ++i) { if (!(Z->groups.items[i]->weight > 0.0f)) Z->groups.items[i]->weight = 1.0f; sum += Z->groups.items[i]->weight; }
+    const float total = row ? box.w : box.h;
+    float at = row ? box.x : box.y;
     const float end = at + total;
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = from; i < to; ++i) {
         GrWsGroup* G = Z->groups.items[i];
-        const float len = i + 1u == n ? end - at : roundf(total * G->weight / sum);
-        const GrRectF r = row ? (GrRectF){ at, Z->rect.y, len, Z->rect.h } : (GrRectF){ Z->rect.x, at, Z->rect.w, len };
+        const float len = i + 1u == to ? end - at : roundf(total * G->weight / sum);
+        const GrRectF r = row ? (GrRectF){ at, box.y, len, box.h } : (GrRectF){ box.x, at, box.w, len };
         gr_group_sync(&G->g);
         gr_dock_layout(&G->g.dock, ui, r);
         at += len;
+    }
+}
+
+/* A side's width: its columns' (each at least a panel's narrowest), at most 60% of the window */
+static float side_total(const GrWsZone* Z, const GrUi* ui, GrRectF area) {
+    const float lo = gr_px(ui, GR_PANEL_MIN_W);
+    float w = 0.0f;
+    for (int c = 0, n = ncols(Z); c < n; ++c) w += fmaxf(lo, roundf(Z->col_dip[c] * ui->scale));
+    return fminf(w, fmaxf(lo, roundf(area.w * 0.6f)));
+}
+
+/* A side: its columns across its width (shrunk alike when it has less than they ask), the groups of each stacked */
+static void side_layout(GrWsZone* Z, GrUi* ui) {
+    const int n = ncols(Z);
+    const float lo = gr_px(ui, GR_PANEL_MIN_W);
+    float want[GR_WS_COLS], sum = 0.0f;
+    for (int c = 0; c < n; ++c) { want[c] = fmaxf(lo, roundf(Z->col_dip[c] * ui->scale)); sum += want[c]; }
+    float x = Z->rect.x;
+    size_t i = 0;
+    for (int c = 0; c < n; ++c) {
+        const float w = c + 1 == n ? Z->rect.x + Z->rect.w - x : roundf(want[c] * Z->rect.w / sum);
+        Z->col_rect[c] = (GrRectF){ x, Z->rect.y, w, Z->rect.h };
+        x += w;
+        const size_t from = i;
+        while (i < Z->groups.count && Z->groups.items[i]->col == c) i++;
+        stack_layout(Z, ui, false, Z->col_rect[c], from, i);
     }
 }
 
@@ -219,7 +275,7 @@ GrRectF gr_ws_layout(GrWorkspace* ws, GrUi* ui, GrRectF area) {
         GrWsZone* Z = &ws->zone[s];
         if (!Z->groups.count) { Z->rect = (GrRectF){ 0, 0, 0, 0 }; continue; }
         const int k = s == GR_PLACE_LEFT ? 0 : 1;
-        const float w = fminf(side_width(ui, Z->size_dip, area), fmaxf(0.0f, x1 - x0));
+        const float w = fminf(side_total(Z, ui, area), fmaxf(0.0f, x1 - x0));
         const float h = ws->side_full[k] ? area.h : area.h - bh;
         Z->rect = s == GR_PLACE_LEFT ? (GrRectF){ x0, area.y, w, h } : (GrRectF){ x1 - w, area.y, w, h };
         if (s == GR_PLACE_LEFT) x0 += w; else x1 -= w;
@@ -236,7 +292,12 @@ GrRectF gr_ws_layout(GrWorkspace* ws, GrUi* ui, GrRectF area) {
     GrRectF mid = { x0, area.y, fmaxf(0.0f, x1 - x0), area.h - bh };
     GrWsZone* C = &ws->zone[GR_PLACE_CENTER];
     C->rect = C->groups.count ? mid : (GrRectF){ 0, 0, 0, 0 };
-    for (int z = 0; z < GR_WS_ZONES; ++z) if (ws->zone[z].groups.count) stack_layout(&ws->zone[z], ui, across(z));
+    for (int z = 0; z < GR_WS_ZONES; ++z) {
+        GrWsZone* Z = &ws->zone[z];
+        if (!Z->groups.count) continue;
+        if (sided(z)) side_layout(Z, ui);
+        else stack_layout(Z, ui, across(z), Z->rect, 0, Z->groups.count);
+    }
     ws->work = C->groups.count ? (GrRectF){ mid.x, mid.y, 0.0f, 0.0f } : mid;
     const float t = gr_px(ui, TARGET_DIP);
     ws->target = (GrRectF){ roundf(mid.x + (mid.w - t) * 0.5f), roundf(mid.y + (mid.h - t) * 0.5f), t, t };
@@ -245,9 +306,24 @@ GrRectF gr_ws_layout(GrWorkspace* ws, GrUi* ui, GrRectF area) {
 
 /* ---- The lines between parts --------------------------------------------------------------------- */
 
+/* Whether a line exists: a zone's inner edge, a line between two groups of one column, a line between columns */
+static bool split_ok(const GrWorkspace* ws, GrWsSplit s) {
+    const GrWsZone* Z = &ws->zone[s.zone];
+    if (!Z->groups.count) return false;
+    if (s.index == -1) return s.zone != GR_PLACE_CENTER;
+    if (s.index <= -2) return sided(s.zone) && -2 - s.index < ncols(Z) - 1;
+    return (size_t)s.index + 1u < Z->groups.count && Z->groups.items[s.index]->col == Z->groups.items[s.index + 1]->col;
+}
+
+#define SPLIT_FIRST (-1 - GR_WS_COLS)       /* every line of a zone: index from this while index + 1 < groups */
+
 static GrRectF split_rect(GrWorkspace* ws, const GrUi* ui, GrWsSplit s) {
     const float g = gr_px(ui, GRIP_DIP);
     const GrWsZone* Z = &ws->zone[s.zone];
+    if (s.index <= -2) {
+        const GrRectF r = Z->col_rect[-2 - s.index];
+        return (GrRectF){ r.x + r.w - g, Z->rect.y, g * 2.0f, Z->rect.h };
+    }
     if (s.index < 0) {
         const GrRectF r = Z->rect;
         switch (s.zone) {
@@ -265,10 +341,9 @@ static bool split_at(GrWorkspace* ws, float x, float y, GrWsSplit* out) {
     const GrUi ui = ui_of(ws);
     for (int z = 0; z < GR_WS_ZONES; ++z) {
         const GrWsZone* Z = &ws->zone[z];
-        if (!Z->groups.count) continue;
-        for (int i = -1; i + 1 < (int)Z->groups.count; ++i) {
+        for (int i = SPLIT_FIRST; i + 1 < (int)Z->groups.count; ++i) {
             const GrWsSplit s = { z, i };
-            if (gr_rectf_has(split_rect(ws, &ui, s), x, y)) { *out = s; return true; }
+            if (split_ok(ws, s) && gr_rectf_has(split_rect(ws, &ui, s), x, y)) { *out = s; return true; }
         }
     }
     return false;
@@ -276,6 +351,7 @@ static bool split_at(GrWorkspace* ws, float x, float y, GrWsSplit* out) {
 
 static float split_pos(GrWorkspace* ws, GrWsSplit s) {
     const GrWsZone* Z = &ws->zone[s.zone];
+    if (s.index <= -2) { const GrRectF r = Z->col_rect[-2 - s.index]; return r.x + r.w; }
     if (s.index < 0) {
         const GrRectF r = Z->rect;
         return s.zone == GR_PLACE_LEFT ? r.x + r.w : s.zone == GR_PLACE_RIGHT ? r.x : r.y;
@@ -284,33 +360,49 @@ static float split_pos(GrWorkspace* ws, GrWsSplit s) {
     return across(s.zone) ? r.x + r.w : r.y + r.h;
 }
 
-static bool split_vertical(GrWsSplit s) { return s.index < 0 ? s.zone != GR_PLACE_BOTTOM : across(s.zone); }   /* a vertical line, dragged sideways */
+/* A vertical line, dragged sideways */
+static bool split_vertical(GrWsSplit s) { return s.index <= -2 || (s.index < 0 ? s.zone != GR_PLACE_BOTTOM : across(s.zone)); }
 
 static void split_drag(GrWorkspace* ws, float x, float y) {
     const GrUi ui = ui_of(ws);
     const GrWsSplit s = ws->split;
     GrWsZone* Z = &ws->zone[s.zone];
     const float pos = (split_vertical(s) ? x : y) - ws->split_offset;
-    if (s.index < 0) {
+    const float lo = gr_px(&ui, GR_PANEL_MIN_W);
+    if (s.index <= -2) {
+        /* Between two columns: one grows as much as the other shrinks */
+        const int c = -2 - s.index;
+        const GrRectF a = Z->col_rect[c], b = Z->col_rect[c + 1];
+        const float both = a.w + b.w;
+        if (both < lo * 2.0f) return;
+        const float la = GR_CLAMP(pos - a.x, lo, both - lo);
+        Z->col_dip[c] = la / ui.scale;
+        Z->col_dip[c + 1] = (both - la) / ui.scale;
+    } else if (s.index < 0) {
         const GrRectF r = Z->rect;
-        if (s.zone == GR_PLACE_LEFT) Z->size_dip = side_width(&ui, (pos - r.x) / ui.scale, ws->area) / ui.scale;
-        else if (s.zone == GR_PLACE_RIGHT) Z->size_dip = side_width(&ui, (r.x + r.w - pos) / ui.scale, ws->area) / ui.scale;
-        else Z->size_dip = bottom_height(&ui, (r.y + r.h - pos) / ui.scale, ws->area) / ui.scale;
+        if (sided(s.zone)) {
+            /* The column nearest the center: the others keep their width */
+            const int c = s.zone == GR_PLACE_LEFT ? ncols(Z) - 1 : 0;
+            const GrRectF cr = Z->col_rect[c];
+            const float w = s.zone == GR_PLACE_LEFT ? pos - cr.x : cr.x + cr.w - pos;
+            Z->col_dip[c] = side_width(&ui, w / ui.scale, ws->area) / ui.scale;
+        } else {
+            Z->size_dip = bottom_height(&ui, (r.y + r.h - pos) / ui.scale, ws->area) / ui.scale;
+        }
     } else {
         GrWsGroup* a = Z->groups.items[s.index];
         GrWsGroup* b = Z->groups.items[s.index + 1];
         const bool row = across(s.zone);
         const float start = row ? a->g.dock.rect.x : a->g.dock.rect.y;
         const float both = row ? a->g.dock.rect.w + b->g.dock.rect.w : a->g.dock.rect.h + b->g.dock.rect.h;
-        const float lo = fminf(min_len(&ui), both * 0.5f);
-        const float la = GR_CLAMP(pos - start, lo, both - lo);
+        const float lo2 = fminf(min_len(&ui), both * 0.5f);
+        const float la = GR_CLAMP(pos - start, lo2, both - lo2);
         const float wsum = a->weight + b->weight;
         a->weight = wsum * la / both;
         b->weight = wsum - a->weight;
     }
     layout_changed(ws);
 }
-
 static void set_split_hot(GrWorkspace* ws, bool on, GrWsSplit s) {
     if (on == ws->split_hot && (!on || (s.zone == ws->hot_split.zone && s.index == ws->hot_split.index))) return;
     const GrUi ui = ui_of(ws);
@@ -427,7 +519,19 @@ static GrWsDrop drop_at(GrWorkspace* ws, POINT screen) {
                 d.kind = GR_WS_DROP_TABS;
                 d.show = r;
                 return d;
-            } else if (pos < from + b) {
+            }
+            if (sided(z) && ncols(&ws->zone[z]) < GR_WS_COLS) {
+                /* Near its left or right edge: a new column on that side of its column */
+                const float bx = fminf(band, r.w * 0.25f);
+                if (x < r.x + bx || x >= r.x + r.w - bx) {
+                    const GrRectF cr = ws->zone[z].col_rect[ws->zone[z].groups.items[i]->col];
+                    const float half = roundf(cr.w * 0.5f);
+                    d.kind = x < r.x + bx ? GR_WS_DROP_LEFT : GR_WS_DROP_RIGHT;
+                    d.show = d.kind == GR_WS_DROP_LEFT ? (GrRectF){ cr.x, cr.y, half, cr.h } : (GrRectF){ cr.x + cr.w - half, cr.y, half, cr.h };
+                    return d;
+                }
+            }
+            if (pos < from + b) {
                 d.kind = GR_WS_DROP_BEFORE;
             } else if (pos > len - b) {
                 d.kind = GR_WS_DROP_AFTER;
@@ -536,16 +640,23 @@ static void dock_group(GrWorkspace* ws, GrWsGroup* G, GrWsDrop d) {
         free(G);
     } else {
         G->g.place = (GrPlace)d.zone;
+        G->col = 0;
         size_t at = Z->groups.count;
-        if (d.kind == GR_WS_DROP_BEFORE || d.kind == GR_WS_DROP_AFTER) {
-            /* Takes half of the group it goes beside */
+        if ((d.kind == GR_WS_DROP_BEFORE || d.kind == GR_WS_DROP_AFTER) && Z->groups.count) {
+            /* Takes half of the group it goes beside, in its column */
             GrWsGroup* N = Z->groups.items[GR_MIN((size_t)d.index, Z->groups.count - 1u)];
             N->weight *= 0.5f;
             G->weight = N->weight;
+            G->col = N->col;
             at = (size_t)d.index + (d.kind == GR_WS_DROP_AFTER ? 1u : 0u);
+        } else if ((d.kind == GR_WS_DROP_LEFT || d.kind == GR_WS_DROP_RIGHT) && Z->groups.count) {
+            /* A column of its own beside the group's */
+            const int c = Z->groups.items[GR_MIN((size_t)d.index, Z->groups.count - 1u)]->col + (d.kind == GR_WS_DROP_RIGHT ? 1 : 0);
+            G->weight = 1.0f;
+            G->col = new_column(Z, c) ? c : ncols(Z) - 1;
         } else {
             G->weight = 1.0f;
-            if (!Z->groups.count) Z->size_dip = d.zone == GR_PLACE_BOTTOM ? BOTTOM_DIP : GR_PANEL_MIN_W;   /* opens at its narrowest */
+            if (!Z->groups.count) { Z->size_dip = BOTTOM_DIP; Z->col_dip[0] = GR_PANEL_MIN_W; }     /* opens at its narrowest */
         }
         if (!insert_group(Z, at, G)) { free(G); return; }
     }
@@ -586,6 +697,7 @@ static void close_panel(GrWorkspace* ws, GrPanel* p) {
             int z, i;
             rp->key = G->key;
             rp->weight = G->weight;
+            rp->col = G->col;
             if (where(ws, G, &z, &i)) rp->slot = i;
         }
     }
@@ -668,7 +780,7 @@ void gr_ws_init(GrWorkspace* ws, const GrWsHost* host) {
     ws->host = *host;
     ws->active = true;
     ws->corner_hot = ws->corner_press = -1;
-    ws->zone[GR_PLACE_LEFT].size_dip = ws->zone[GR_PLACE_RIGHT].size_dip = GR_PANEL_MIN_W;
+    for (int c = 0; c < GR_WS_COLS; ++c) ws->zone[GR_PLACE_LEFT].col_dip[c] = ws->zone[GR_PLACE_RIGHT].col_dip[c] = GR_PANEL_MIN_W;
     ws->zone[GR_PLACE_BOTTOM].size_dip = BOTTOM_DIP;
 }
 
@@ -760,9 +872,15 @@ static void open_one(GrWorkspace* ws, GrWsPanel* rp, bool show) {
     for (size_t k = 0; rp->key && k < Z->groups.count; ++k) if (Z->groups.items[k]->key == rp->key) G = Z->groups.items[k];
     if (!G && !rp->key && Z->groups.count) G = Z->groups.items[0];      /* never placed: with what is there, as tabs */
     if (!G || G->g.count >= GR_DOCK_TABS) {
-        if (!Z->groups.count) Z->size_dip = z == GR_PLACE_BOTTOM ? BOTTOM_DIP : GR_PANEL_MIN_W;     /* opens at its narrowest */
+        if (!Z->groups.count && !ws->restoring) { Z->size_dip = BOTTOM_DIP; Z->col_dip[0] = GR_PANEL_MIN_W; }       /* opens at its narrowest */
         G = new_group((GrPlace)z);
         if (!G) return;
+        if (sided(z)) {
+            /* Its column, if that is still there; otherwise a new one after the last */
+            const int n = ncols(Z);
+            G->col = GR_CLAMP(rp->col, 0, n);
+            if (G->col == n && n > 0) { if (n < GR_WS_COLS) Z->col_dip[n] = GR_PANEL_MIN_W; else G->col = n - 1; }
+        }
         G->key = rp->key ? rp->key : ++ws->next_key;
         if (G->key > ws->next_key) ws->next_key = G->key;
         G->weight = rp->weight > 0.0f ? rp->weight : 1.0f;
@@ -787,11 +905,11 @@ void gr_ws_open(GrWorkspace* ws, GrPanel* p, bool open) {
     else close_panel(ws, p);
 }
 
-static const char* const kZoneSize[] = { "dock.left.width", "dock.right.width", "dock.bottom.height" };
+static const char* const kZoneSize[] = { "dock.left.width", "dock.right.width", "dock.bottom.height" };   /* sides: the first column */
 
 void gr_ws_save(GrWorkspace* ws) {
     char k[96];
-    for (int z = 0; z < 3; ++z) gr_put_num(kZoneSize[z], ws->zone[z].size_dip);
+    for (int z = 0; z < 3; ++z) gr_put_num(kZoneSize[z], z == GR_PLACE_BOTTOM ? ws->zone[z].size_dip : ws->zone[z].col_dip[0]);
     gr_put_bool("dock.left.full", ws->side_full[0]);
     gr_put_bool("dock.right.full", ws->side_full[1]);
     for (size_t i = 0; i < ws->panels.count; ++i) {
@@ -806,6 +924,7 @@ void gr_ws_save(GrWorkspace* ws) {
                 if (!G->key) G->key = ++ws->next_key;
                 rp->key = G->key;
                 rp->weight = G->weight;
+                rp->col = G->col;
                 rp->home = G->g.place;
                 if (where(ws, G, &z, &s)) rp->slot = s;
             }
@@ -825,6 +944,7 @@ void gr_ws_save(GrWorkspace* ws) {
         snprintf(k, sizeof k, "panel.%s.group", id);  gr_put_int(k, rp->key);
         snprintf(k, sizeof k, "panel.%s.slot", id);   gr_put_int(k, rp->slot);
         snprintf(k, sizeof k, "panel.%s.weight", id); gr_put_num(k, rp->weight);
+        snprintf(k, sizeof k, "panel.%s.col", id);    gr_put_int(k, rp->col);
         if (rp->float_rect.right > rp->float_rect.left) { snprintf(k, sizeof k, "panel.%s.window", id); gr_put_rect(k, &rp->float_rect); }
     }
 }
@@ -851,7 +971,10 @@ static int by_order(const void* a, const void* b) {
 
 void gr_ws_restore(GrWorkspace* ws) {
     char k[96];
-    for (int z = 0; z < 3; ++z) ws->zone[z].size_dip = (float)gr_set_num(kZoneSize[z], z == 2 ? BOTTOM_DIP : GR_PANEL_MIN_W);
+    for (int z = 0; z < 3; ++z) {
+        const float v = (float)gr_set_num(kZoneSize[z], z == 2 ? BOTTOM_DIP : GR_PANEL_MIN_W);
+        if (z == GR_PLACE_BOTTOM) ws->zone[z].size_dip = v; else ws->zone[z].col_dip[0] = v;
+    }
     ws->side_full[0] = gr_set_bool("dock.left.full", false);
     ws->side_full[1] = gr_set_bool("dock.right.full", false);
     Pending* list = (Pending*)calloc(ws->panels.count + 1u, sizeof(Pending));
@@ -867,6 +990,7 @@ void gr_ws_restore(GrWorkspace* ws) {
         if (rp->key > ws->next_key) ws->next_key = rp->key;
         snprintf(k, sizeof k, "panel.%s.slot", id);   rp->slot = gr_set_int(k, 0);
         snprintf(k, sizeof k, "panel.%s.weight", id); rp->weight = (float)gr_set_num(k, 1.0);
+        snprintf(k, sizeof k, "panel.%s.col", id);    rp->col = GR_CLAMP(gr_set_int(k, 0), 0, GR_WS_COLS - 1);
         snprintf(k, sizeof k, "panel.%s.window", id); gr_set_rect(k, &rp->float_rect);
         snprintf(k, sizeof k, "panel.%s.open", id);
         if (!gr_set_bool(k, false)) continue;
@@ -876,12 +1000,14 @@ void gr_ws_restore(GrWorkspace* ws) {
         n++;
     }
     qsort(list, (size_t)n, sizeof(Pending), by_order);
+    ws->restoring = true;
     for (int i = 0; i < n; ++i) {
         /* Slots are where groups were; restored in order, each goes after those before it */
         GrWsPanel* rp = list[i].rp;
         if (rp->place != GR_PLACE_FLOAT) rp->slot = GR_MIN(rp->slot, (int)ws->zone[rp->place].groups.count);
         open_one(ws, rp, list[i].shown);
     }
+    ws->restoring = false;
     free(list);
     visibility(ws);
 }
@@ -905,14 +1031,14 @@ void gr_ws_draw(GrWorkspace* ws, GrUi* ui) {
             }
         }
         /* The lines: the zone's inner edge and those between its groups, lit while dragged or under the mouse */
-        for (int i = -1; Z->groups.count && i + 1 < (int)Z->groups.count; ++i) {
+        for (int i = SPLIT_FIRST; i + 1 < (int)Z->groups.count; ++i) {
             const GrWsSplit s = { z, i };
-            if (i < 0 && z == GR_PLACE_CENTER) continue;
+            if (!split_ok(ws, s)) continue;
             const bool lit = (ws->sizing && ws->split.zone == z && ws->split.index == i) || (ws->split_hot && ws->hot_split.zone == z && ws->hot_split.index == i);
             const float pos = split_pos(ws, s), t = lit ? line * 2.0f : line;
             const GrRectF sr = split_rect(ws, ui, s);
             GrRectF r;
-            if (split_vertical(s)) r = (GrRectF){ z == GR_PLACE_RIGHT && i < 0 ? pos : pos - t, sr.y, t, sr.h };
+            if (split_vertical(s)) r = (GrRectF){ z == GR_PLACE_RIGHT && i == -1 ? pos : pos - t, sr.y, t, sr.h };
             else r = (GrRectF){ sr.x, z == GR_PLACE_BOTTOM && i < 0 ? pos : pos - t, sr.w, t };
             if (gr_canvas_visible(c, r)) gr_canvas_rect(c, r, lit ? GR_C_ACCENT : GR_C_LINE, 0.0f);
         }

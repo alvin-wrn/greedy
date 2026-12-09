@@ -22,6 +22,8 @@
 #include "ui/gr_io_panel.h"
 #include "ui/gr_media_panel.h"
 #include "ui/gr_preview_panel.h"
+#include "ui/gr_composer_panel.h"
+#include "scene/gr_studio.h"
 #include "ui/gr_props_panel.h"
 #include "base/gr_select.h"
 #include "media/gr_preview.h"
@@ -39,6 +41,7 @@
 #define WM_GR_EVENTS     (WM_APP + 2)
 #define TIMER_OCCLUDED   1
 #define TIMER_SAVE       2
+#define TIMER_STUDIO     3                  /* transitions and tasks: every frame while one runs, else four times a second */
 #define SAVE_DELAY_MS    1500
 #define MIN_W_DIP        640
 #define MIN_H_DIP        400
@@ -55,7 +58,7 @@ typedef struct MenuDef { const wchar_t* title; wchar_t mnemonic; const char* cmd
 static const MenuDef kMenuDefs[] = {
     { L"File",   L'f', { "app.exit" } },
     { L"View",   L'v', { "view.statusbar" } },
-    { L"Window", L'w', { "window.io_browser", "window.media_browser", "window.preview", "window.properties", "-", "window.perfmon" } },
+    { L"Window", L'w', { "window.io_browser", "window.media_browser", "window.preview", "window.composer", "window.properties", "-", "window.perfmon" } },
     { L"Help",   L'h', { "help.log", "help.incidents", "-", "help.website" } },
 };
 
@@ -87,6 +90,8 @@ typedef struct App {
     GrPanel*      media_panel;
     GrPanel*      preview_panel;
     GrPanel*      props_panel;
+    GrPanel*      composer_panel;
+    bool          studio_fast;             /* TIMER_STUDIO at frame rate */
     uint32_t      sel_shown;               /* the last selection that brought Properties up */
     GrRectF       work_r, status_r, dock_area;   /* layout, pixels */
     bool          mouse_tracking;
@@ -529,6 +534,8 @@ static bool chk_media(void* ctx) { App* a = (App*)ctx; return a->media_panel && 
 static void cmd_preview(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ctx, ((App*)ctx)->preview_panel); }
 static bool chk_preview(void* ctx) { App* a = (App*)ctx; return a->preview_panel && gr_ws_is_open(&a->ws, a->preview_panel); }
 static void cmd_props(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ctx, ((App*)ctx)->props_panel); }
+static void cmd_composer(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ctx, ((App*)ctx)->composer_panel); }
+static bool chk_composer(void* ctx) { App* a = (App*)ctx; return a->composer_panel && gr_ws_is_open(&a->ws, a->composer_panel); }
 static bool chk_props(void* ctx) { App* a = (App*)ctx; return a->props_panel && gr_ws_is_open(&a->ws, a->props_panel); }
 /* A Greedy bus selected: Properties is where it is edited, so it comes up (once per selection) */
 static void on_selection(void* ctx, const GrEvent* e) {
@@ -539,6 +546,12 @@ static void on_selection(void* ctx, const GrEvent* e) {
     if (seq == a->sel_shown) return;
     a->sel_shown = seq;
     gr_ws_open(&a->ws, a->props_panel, true);
+}
+/* The production changed: a transition or a task started, so the studio is advanced every frame until it ends */
+static void on_studio(void* ctx, const GrEvent* e) {
+    (void)e;
+    App* a = (App*)ctx;
+    if (!a->studio_fast && gr_studio_busy()) { a->studio_fast = true; SetTimer(a->hwnd, TIMER_STUDIO, 15, NULL); }
 }
 /* Something was sent to the Preview: it opens, or comes to the front of its group */
 static void on_preview_source(void* ctx, const GrEvent* e) {
@@ -589,6 +602,7 @@ static void register_commands(App* a) {
         { "window.io_browser",    L"I/O Browser",           L"Ctrl+Shift+I", 'I', true,  true,  false, cmd_io, NULL, chk_io, a },
         { "window.media_browser", L"Media Browser",         L"Ctrl+Shift+E", 'E', true,  true,  false, cmd_media, NULL, chk_media, a },
         { "window.preview",       L"Preview",               L"Ctrl+Shift+P", 'P', true,  true,  false, cmd_preview, NULL, chk_preview, a },
+        { "window.composer",      L"Scene Composer",        L"Ctrl+Shift+C", 'C', true,  true,  false, cmd_composer, NULL, chk_composer, a },
         { "window.properties",    L"Properties",            L"Ctrl+Shift+R", 'R', true,  true,  false, cmd_props, NULL, chk_props, a },
         { "window.perfmon",       L"Performance Monitor",   L"Ctrl+Shift+M", 'M', true,  true,  false, cmd_perf, NULL, chk_perf, a },
         { "asio.bus.add",         L"New ASIO Bus",          NULL,            0,   false, false, false, cmd_bus_add, NULL, NULL, a },
@@ -953,6 +967,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 invalidate_all(a);
                 return 0;
             }
+            if (wp == TIMER_STUDIO) {
+                const bool fast = gr_studio_tick();
+                if (fast != a->studio_fast) { a->studio_fast = fast; SetTimer(h, TIMER_STUDIO, fast ? 15 : 250, NULL); }
+                return 0;
+            }
             if (wp == TIMER_SAVE) {
                 KillTimer(h, TIMER_SAVE);
                 save_window(a);
@@ -1112,6 +1131,9 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     gr_devices_start();
     gr_buses_start();
     gr_preview_start();
+    gr_studio_start();
+    gr_event_subscribe(gr_studio_topic(), on_studio, a);
+    SetTimer(a->hwnd, TIMER_STUDIO, 250, NULL);
     gr_event_subscribe(gr_preview_topic(), on_preview_source, a);
     gr_event_subscribe(gr_select_topic(), on_selection, a);
     a->show_bus_msg = RegisterWindowMessageW(GR_BUS_SHOW_MSG);
@@ -1126,6 +1148,8 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     if (a->preview_panel) gr_ws_add(&a->ws, a->preview_panel, GR_PLACE_CENTER);
     a->props_panel = gr_props_panel_create();
     if (a->props_panel) gr_ws_add(&a->ws, a->props_panel, GR_PLACE_RIGHT);
+    a->composer_panel = gr_composer_panel_create();
+    if (a->composer_panel) gr_ws_add(&a->ws, a->composer_panel, GR_PLACE_BOTTOM);
 
     a->dpi = GetDpiForWindow(a->hwnd);
     gr_frame_style(a->hwnd);
@@ -1186,6 +1210,8 @@ done:
     gr_media_panel_destroy(a->media_panel);
     gr_preview_panel_destroy(a->preview_panel);
     gr_props_panel_destroy(a->props_panel);
+    gr_composer_panel_destroy(a->composer_panel);
+    gr_studio_stop();
     gr_preview_stop();
     gr_devices_stop();
     gr_buses_stop();

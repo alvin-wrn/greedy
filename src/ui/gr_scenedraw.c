@@ -1,0 +1,184 @@
+#include "ui/gr_scenedraw.h"
+#include "ui/gr_controls.h"
+#include <math.h>
+#include <stdio.h>
+#include <time.h>
+#include <wchar.h>
+
+static GrFont* font(GrUi* ui, int weight, float px) { return gr_font_get(ui->fonts, GR_FONT_UI, weight, fmaxf(4.0f, px)); }
+
+GrRectF gr_scene_fit(GrRectF box, int w, int h) {
+    if (w <= 0 || h <= 0 || box.w <= 0.0f || box.h <= 0.0f) return (GrRectF){ box.x, box.y, 0, 0 };
+    const float k = fminf(box.w / (float)w, box.h / (float)h);
+    const float sw = floorf(w * k), sh = floorf(h * k);
+    return (GrRectF){ roundf(box.x + (box.w - sw) * 0.5f), roundf(box.y + (box.h - sh) * 0.5f), sw, sh };
+}
+
+/* The colour a kind of source is drawn with in the layout */
+static GrColor kind_color(const GrSource* s) {
+    switch (s->kind) {
+        case GR_SRC_DEVICE: return GR_RGB(0x5AA9E6);
+        case GR_SRC_FILE:   return GR_RGB(0x4CC38A);
+        case GR_SRC_SCENE:  return GR_RGB(0xE5B454);
+        case GR_SRC_COLOR:  return s->color | 0xFF000000u;
+        case GR_SRC_TITLE:  return GR_C_ACCENT;
+        default:            return GR_RGB(0xE06C75);
+    }
+}
+
+static void text_in(GrUi* ui, GrRectF r, const wchar_t* s, float px, int weight, GrColor c, bool center) {
+    if (!s || !s[0] || r.w < 8.0f || r.h < px * 0.8f) return;
+    GrFont* f = font(ui, weight, px);
+    const float w = fminf(gr_font_width(f, s, -1), r.w);
+    const float x = center ? r.x + (r.w - w) * 0.5f : r.x;
+    gr_text(ui->canvas, f, roundf(x), roundf(r.y + (r.h + gr_font_cap(f)) * 0.5f), s, c, r.w);
+}
+
+/* A title as it would go on air, from its template and its fields */
+static void draw_title(GrUi* ui, const GrSource* s, GrRectF r, float a) {
+    GrCanvas* c = ui->canvas;
+    const GrColor accent = gr_color_alpha(s->color | 0xFF000000u, a), panel = gr_color_alpha(GR_RGBA(0x101016, 0xE6), a), white = gr_color_alpha(GR_RGB(0xFFFFFF), a);
+    const GrColor dim = gr_color_alpha(GR_RGB(0xC8C8D2), a);
+    switch (s->title) {
+        case GR_TITLE_LOWER_THIRD: {
+            const float bar = fmaxf(2.0f, roundf(r.w * 0.012f));
+            gr_canvas_rect(c, r, panel, 0.0f);
+            gr_canvas_rect(c, (GrRectF){ r.x, r.y, bar, r.h }, accent, 0.0f);
+            const GrRectF in = { r.x + bar * 3.0f, r.y + r.h * 0.12f, r.w - bar * 4.0f, r.h * 0.76f };
+            text_in(ui, (GrRectF){ in.x, in.y, in.w, in.h * 0.58f }, gr_src_field_get(s, "name")[0] ? gr_src_field_get(s, "name") : s->name, in.h * 0.42f, 600, white, false);
+            text_in(ui, (GrRectF){ in.x, in.y + in.h * 0.58f, in.w, in.h * 0.42f }, gr_src_field_get(s, "title"), in.h * 0.26f, 400, dim, false);
+            break;
+        }
+        case GR_TITLE_FULL:
+            gr_canvas_rect(c, r, panel, 0.0f);
+            text_in(ui, (GrRectF){ r.x, r.y + r.h * 0.38f, r.w, r.h * 0.14f }, gr_src_field_get(s, "title")[0] ? gr_src_field_get(s, "title") : s->name, r.h * 0.09f, 600, white, true);
+            text_in(ui, (GrRectF){ r.x, r.y + r.h * 0.52f, r.w, r.h * 0.08f }, gr_src_field_get(s, "subtitle"), r.h * 0.045f, 400, dim, true);
+            break;
+        case GR_TITLE_TICKER: {
+            const float tag = fminf(r.w * 0.16f, r.h * 4.0f);
+            gr_canvas_rect(c, r, panel, 0.0f);
+            gr_canvas_rect(c, (GrRectF){ r.x, r.y, tag, r.h }, accent, 0.0f);
+            text_in(ui, (GrRectF){ r.x, r.y, tag, r.h }, gr_src_field_get(s, "tag")[0] ? gr_src_field_get(s, "tag") : L"LIVE", r.h * 0.5f, 600, white, true);
+            text_in(ui, (GrRectF){ r.x + tag + r.h * 0.4f, r.y, r.w - tag - r.h * 0.8f, r.h }, gr_src_field_get(s, "text"), r.h * 0.5f, 400, white, false);
+            break;
+        }
+        case GR_TITLE_SCORE: {
+            gr_canvas_rect(c, r, panel, 0.0f);
+            const float cw = r.w / 5.0f;
+            text_in(ui, (GrRectF){ r.x, r.y, cw * 2.0f, r.h }, gr_src_field_get(s, "home"), r.h * 0.42f, 600, white, true);
+            gr_canvas_rect(c, (GrRectF){ r.x + cw * 2.0f, r.y, cw, r.h }, accent, 0.0f);
+            wchar_t sc[48];
+            swprintf(sc, 48, L"%ls\x2013%ls", gr_src_field_get(s, "home_score")[0] ? gr_src_field_get(s, "home_score") : L"0", gr_src_field_get(s, "away_score")[0] ? gr_src_field_get(s, "away_score") : L"0");
+            text_in(ui, (GrRectF){ r.x + cw * 2.0f, r.y, cw, r.h }, sc, r.h * 0.42f, 600, white, true);
+            text_in(ui, (GrRectF){ r.x + cw * 3.0f, r.y, cw * 2.0f, r.h }, gr_src_field_get(s, "away"), r.h * 0.42f, 600, white, true);
+            break;
+        }
+        case GR_TITLE_CLOCK: {
+            gr_canvas_rect(c, r, panel, 0.0f);
+            wchar_t t[16];
+            time_t now = time(NULL);
+            struct tm lt;
+            localtime_s(&lt, &now);
+            swprintf(t, 16, L"%02d:%02d:%02d", lt.tm_hour, lt.tm_min, lt.tm_sec);
+            text_in(ui, r, t, r.h * 0.5f, 600, white, true);
+            break;
+        }
+        default:
+            gr_canvas_rect(c, r, gr_color_alpha(accent, 0.85f), r.h * 0.18f);
+            text_in(ui, r, gr_src_field_get(s, "text")[0] ? gr_src_field_get(s, "text") : s->name, r.h * 0.34f, 600, white, true);
+            break;
+    }
+}
+
+void gr_scene_draw(GrUi* ui, GrProduction* P, GrObjId scene, GrRectF stage, bool layout, float alpha, GrDrawList* scratch) {
+    GrCanvas* c = ui->canvas;
+    const GrScene* sc = gr_scene_get(P, scene);
+    if (!sc || stage.w <= 0.0f || !gr_canvas_visible(c, stage)) return;
+    const float k = stage.w / (float)sc->w;
+    gr_canvas_rect(c, stage, gr_color_alpha(sc->bg | 0xFF000000u, alpha), 0.0f);
+    if (layout) gr_scene_plan(P, scene, scratch); else gr_scene_flatten(P, scene, scratch);
+    const GrRectI outer = gr_canvas_clip_push(c, gr_recti_of(stage));
+    const float line = fmaxf(1.0f, gr_px(ui, 1.0f));
+    for (size_t i = 0; i < scratch->count; ++i) {
+        const GrDrawItem* it = &scratch->items[i];
+        const GrSource* s = gr_src_get(P, it->source);
+        if (!s) continue;
+        const GrRectF r = { stage.x + it->x * k, stage.y + it->y * k, it->w * k, it->h * k };
+        if (!gr_canvas_visible(c, r)) continue;
+        GrRectI inner = outer;
+        if (it->clip_w > 0.0f) inner = gr_canvas_clip_push(c, gr_recti_of((GrRectF){ stage.x + it->clip_x * k, stage.y + it->clip_y * k, it->clip_w * k, it->clip_h * k }));
+        const float a = layout ? alpha * (it->state & GR_ITEM_HIDDEN ? 0.35f : fmaxf(0.5f, it->opacity)) : alpha * it->opacity;
+        if (layout) {
+            const GrColor kc = it->state & GR_ITEM_MISSING ? GR_C_WARN : kind_color(s);
+            gr_canvas_frame(c, r, gr_color_alpha(kc, (s->kind == GR_SRC_COLOR ? 0.55f : 0.16f) * a), 0.0f, line, gr_color_alpha(kc, 0.9f * a));
+            if (s->kind == GR_SRC_TITLE) draw_title(ui, s, r, a * 0.9f);
+            const float lp = GR_CLAMP(r.h * 0.14f, gr_px(ui, 9.0f), gr_px(ui, 12.0f));
+            /* Its name, where it does not cover what a title shows of itself */
+            if (s->kind != GR_SRC_TITLE || r.h > lp * 6.0f) text_in(ui, (GrRectF){ r.x + gr_px(ui, 5.0f), r.y + gr_px(ui, 3.0f), r.w - gr_px(ui, 10.0f), lp * 1.4f }, s->name, lp, 600, gr_color_alpha(GR_C_TEXT, a), false);
+            if (it->state & GR_ITEM_MISSING) text_in(ui, (GrRectF){ r.x, r.y + r.h * 0.5f - lp, r.w, lp * 2.0f }, L"Missing, and no spare to take over", lp, 400, gr_color_alpha(GR_C_WARN, a), true);
+        } else {
+            switch (s->kind) {
+                case GR_SRC_COLOR: gr_canvas_rect(c, r, gr_color_alpha(s->color | 0xFF000000u, a), 0.0f); break;
+                case GR_SRC_TITLE: draw_title(ui, s, r, a); break;
+                default: {
+                    /* A slate: what will be there, until its picture is composed on the card */
+                    gr_canvas_frame(c, r, gr_color_alpha(GR_RGB(0x1A1A21), a), 0.0f, line, gr_color_alpha(GR_RGB(0x2E2E38), a));
+                    const float lp = GR_CLAMP(r.h * 0.08f, gr_px(ui, 9.0f), gr_px(ui, 18.0f));
+                    text_in(ui, (GrRectF){ r.x, r.y + r.h * 0.5f - lp, r.w, lp * 1.6f }, s->name, lp, 600, gr_color_alpha(GR_C_TEXT_DIM, a), true);
+                    break;
+                }
+            }
+        }
+        if (it->clip_w > 0.0f) gr_canvas_clip(c, inner);
+    }
+    /* A nested scene is no item of its own: its box is drawn over what it holds, so it can be found and taken */
+    if (layout)
+        for (size_t i = 0; i < sc->layers.count; ++i) {
+            const GrLayer* l = &sc->layers.items[i];
+            const GrSource* s = gr_src_get(P, l->source);
+            if (!s || s->kind != GR_SRC_SCENE) continue;
+            const GrRectF r = { stage.x + l->x * k, stage.y + l->y * k, l->w * k, l->h * k };
+            const float a = alpha * (l->visible ? 1.0f : 0.35f);
+            gr_canvas_frame(c, r, 0, 0.0f, line, gr_color_alpha(kind_color(s), 0.9f * a));
+            const float lp = GR_CLAMP(r.h * 0.14f, gr_px(ui, 9.0f), gr_px(ui, 12.0f));
+            text_in(ui, (GrRectF){ r.x + gr_px(ui, 5.0f), r.y + r.h - lp * 1.6f, r.w - gr_px(ui, 10.0f), lp * 1.4f }, s->name, lp, 600, gr_color_alpha(kind_color(s), a), false);
+        }
+    gr_canvas_clip(c, outer);
+}
+
+void gr_bank_draw(GrUi* ui, GrProduction* P, const GrBank* b, GrRectF box, GrDrawList* scratch) {
+    GrCanvas* c = ui->canvas;
+    const GrScene* on = gr_scene_get(P, b->running ? b->from : b->program);
+    const GrScene* next = b->running ? gr_scene_get(P, b->to) : NULL;
+    const GrScene* shape = on ? on : next;
+    if (!shape) return;
+    const GrRectF st = gr_scene_fit(box, shape->w, shape->h);
+    gr_canvas_rect(c, st, GR_RGB(0x000000), 0.0f);
+    if (!next) { if (on) gr_scene_draw(ui, P, on->id, st, false, 1.0f, scratch); return; }
+    const float t = GR_CLAMP(b->pos, 0.0f, 1.0f);
+    switch (b->trans) {
+        case GR_TRANS_DIP:
+            /* Down to the colour, then up into the next scene */
+            if (t < 0.5f) { if (on) gr_scene_draw(ui, P, on->id, st, false, 1.0f, scratch); gr_canvas_rect(c, st, gr_color_alpha(b->dip | 0xFF000000u, t * 2.0f), 0.0f); }
+            else { gr_scene_draw(ui, P, next->id, st, false, 1.0f, scratch); gr_canvas_rect(c, st, gr_color_alpha(b->dip | 0xFF000000u, (1.0f - t) * 2.0f), 0.0f); }
+            break;
+        case GR_TRANS_WIPE: {
+            if (on) gr_scene_draw(ui, P, on->id, st, false, 1.0f, scratch);
+            const GrRectI o = gr_canvas_clip_push(c, gr_recti_of((GrRectF){ st.x, st.y, st.w * t, st.h }));
+            gr_scene_draw(ui, P, next->id, st, false, 1.0f, scratch);
+            gr_canvas_clip(c, o);
+            break;
+        }
+        case GR_TRANS_PUSH: {
+            const GrRectI o = gr_canvas_clip_push(c, gr_recti_of(st));
+            if (on) gr_scene_draw(ui, P, on->id, (GrRectF){ st.x - st.w * t, st.y, st.w, st.h }, false, 1.0f, scratch);
+            gr_scene_draw(ui, P, next->id, (GrRectF){ st.x + st.w * (1.0f - t), st.y, st.w, st.h }, false, 1.0f, scratch);
+            gr_canvas_clip(c, o);
+            break;
+        }
+        default:            /* mix, and a stinger's cut point under its overlay */
+            if (on) gr_scene_draw(ui, P, on->id, st, false, 1.0f, scratch);
+            gr_scene_draw(ui, P, next->id, st, false, t, scratch);
+            break;
+    }
+}

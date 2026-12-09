@@ -32,6 +32,18 @@ void gr_select_file(const wchar_t* path) {
     changed();
 }
 
+void gr_select_object(int type, uint32_t id, uint32_t scene) {
+    if (!id) { gr_select_clear(); return; }
+    if (S.kind == GR_SEL_OBJECT && S.obj == id && S.obj_type == type) return;
+    S.kind = GR_SEL_OBJECT;
+    S.res = 0;
+    S.path[0] = 0;
+    S.obj_type = type;
+    S.obj = id;
+    S.scene = scene;
+    changed();
+}
+
 void gr_select_clear(void) {
     if (S.kind == GR_SEL_NONE) return;
     S.kind = GR_SEL_NONE;

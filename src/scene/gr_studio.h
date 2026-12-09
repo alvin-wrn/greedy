@@ -1,0 +1,30 @@
+#ifndef GR_STUDIO_H
+#define GR_STUDIO_H
+
+/* The production Greedy is running (scene/gr_scene), as a service of the interface thread: loaded at start,
+   saved a moment after it changes (and on exit), advanced while transitions or tasks run, and every change
+   told on one topic (a = what changed: GrObjType, b = its id), once per batch so a drag does not flood the
+   views. The file is %APPDATA%\Greedy\productions\<workspace>.greedy: each position keeps its own. */
+
+#include "scene/gr_scene.h"
+
+void          gr_studio_start(void);         /* after the settings are open */
+void          gr_studio_stop(void);           /* saves */
+GrProduction* gr_studio(void);
+uint32_t      gr_studio_topic(void);
+/* Call often (a timer): advances transitions and tasks to now, saves when it has been quiet for a second.
+   Returns true while something is moving and wants the next call soon. */
+bool          gr_studio_tick(void);
+bool          gr_studio_busy(void);
+const wchar_t* gr_studio_path(void);
+
+/* Recording a task: what the operator does (switching, showing, hiding, setting any property) becomes its
+   steps, by name, so it can be run again live and given parameters afterwards */
+GrObjId       gr_studio_record_start(void);  /* a new task; returns its id */
+void          gr_studio_record_stop(void);
+GrObjId       gr_studio_recording(void);     /* 0: not recording */
+void          gr_studio_record(GrActKind act, const wchar_t* target, const char* prop, const wchar_t* value);
+/* A layer's name as tasks use it: "Scene/Layer" */
+void          gr_studio_layer_path(GrObjId scene, GrObjId layer, wchar_t* out, int cap);
+
+#endif

@@ -11,6 +11,9 @@
      in the bottom zone), as a new group above or below it; near an edge of the main window, into
      that zone when it is empty; on the target in the middle, into the center. Anywhere else it just
      moves, and with Ctrl held it never docks.
+   - The sides hold columns side by side, as in image editors: a window dropped near a docked side group's
+     left or right edge opens a new column there. The line between two columns sizes both; a side's inner
+     edge sizes the column nearest the center.
    - A tab dragged out of a floating group takes that panel into a window of its own.
    Where every panel was (zone, place in the stack, share of it, window, tab order, which tab is
    shown) is kept in the workspace settings, so the next start and the next opening put it back.
@@ -40,21 +43,28 @@ typedef struct GrWsPanel {
     RECT     float_rect;        /* its window, when it floats */
     int      key;               /* panels with the same key open in the same group */
     int      slot;              /* docked: its group's place in the zone's stack */
+    int      col;               /* docked in a side: its group's column */
     float    weight;            /* docked: its group's share of the stack */
 } GrWsPanel;
 
 #define GR_WS_ZONES 4           /* GR_PLACE_LEFT .. GR_PLACE_CENTER */
+#define GR_WS_COLS  8           /* columns a side can hold */
 
 typedef struct GrWsZone {
-    GR_VEC(GrWsGroup*) groups;  /* left, right, center: top to bottom; bottom: left to right */
-    float   size_dip;           /* left, right: width; bottom: height (kept while it is empty) */
+    GR_VEC(GrWsGroup*) groups;  /* left, right: column by column (left to right), top to bottom in each;
+                                   center: top to bottom; bottom: left to right */
+    float   size_dip;           /* bottom: height (kept while it is empty) */
+    float   col_dip[GR_WS_COLS];    /* left, right: each column's width */
+    GrRectF col_rect[GR_WS_COLS];   /* from the last layout */
     GrRectF rect;               /* from the last layout; empty while the zone is */
 } GrWsZone;
 
-/* A line between parts that is dragged: a zone's inner edge (index -1) or the line after group i */
+/* A line between parts that is dragged: a zone's inner edge (index -1), the line after group i (index >= 0,
+   between two groups of one column) or, in a side, the line after column c (index -2 - c) */
 typedef struct GrWsSplit { int zone, index; } GrWsSplit;
 
-typedef enum GrWsDropKind { GR_WS_DROP_NONE, GR_WS_DROP_TABS, GR_WS_DROP_BEFORE, GR_WS_DROP_AFTER, GR_WS_DROP_ZONE } GrWsDropKind;
+typedef enum GrWsDropKind { GR_WS_DROP_NONE, GR_WS_DROP_TABS, GR_WS_DROP_BEFORE, GR_WS_DROP_AFTER, GR_WS_DROP_ZONE,
+                            GR_WS_DROP_LEFT, GR_WS_DROP_RIGHT /* a side: a new column beside the group's */ } GrWsDropKind;
 typedef struct GrWsDrop {
     GrWsDropKind kind;
     int          zone, index;   /* the zone, and the group it joins or goes beside */
@@ -73,6 +83,7 @@ typedef struct GrWorkspace {
     bool             dragging;              /* a floating window is being moved */
     bool             active, reduced_motion;
     int              next_key;
+    bool             restoring;             /* panels reopened as they were: zones keep the sizes saved */
     /* What the mouse is doing in the main window */
     GrWsGroup*       hover;
     GrWsGroup*       pressed;               /* a button, a tab or the header held down */

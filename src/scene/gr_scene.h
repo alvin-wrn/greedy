@@ -1,0 +1,288 @@
+#ifndef GR_SCENE_H
+#define GR_SCENE_H
+
+/* The production: everything that is composed, switched and put on air, apart from any interface.
+
+   - Sources are the raw signals as the hardware or the file gives them (a camera, a screen, a window, a
+     microphone, a bus, an image, a video, a sound), plus what Greedy makes itself: colour mattes, titles
+     (lower thirds, full-screen graphics, tickers, scores, clocks, bugs) and instant replays of another
+     source. A device source is found again by its resource's key after a restart. Each source can name
+     spares in order (the camera and the microphone kept ready beside the one in use): taken by hand, by a
+     task, or by themselves when the source disappears.
+   - Scenes are canvases (any size and rate) of layers, bottom to top. A layer shows a source (another scene
+     included: scenes nest, loops refused) with its own place, size, rotation, crop, opacity, blend and key,
+     its own sound (gain, pan, mute, delay) and a sync group, so picture and sound leave together.
+   - Banks are switchers, as the M/E rows of a vision mixer: a preview scene being prepared, a program scene
+     on air, and transitions between them (cut, mix, dip, wipe, push, stinger) run automatically or by a
+     T-bar. A production may have as many banks as it has programme outputs (main, clean feed, a screen in
+     the studio...).
+   - Tasks are sequences of steps (switch, show, hide, set any property, fill a title's field, take a spare,
+     mark or play a replay, wait, run another task) with named parameters ($name) given when they are run
+     live: one "Goal" task shows the score with whatever team and minute it is called with.
+
+   Every property of every object has a name and a type in one table: the same names are saved to the
+   production file, set by tasks ("+=10" and "-=0.5" move a number), and listed by the interface. Nothing has
+   a fixed limit. Not thread-safe: the production lives on the interface thread; renderers take what
+   gr_scene_flatten gives. */
+
+#include "base/gr_mclock.h"
+#include "base/gr_res.h"
+#include "base/gr_vec.h"
+#include <windows.h>
+
+typedef uint32_t GrObjId;                       /* every object of a production has one; 0 = none */
+
+typedef enum GrObjType { GR_OBJ_SOURCE, GR_OBJ_SCENE, GR_OBJ_LAYER, GR_OBJ_BANK, GR_OBJ_TASK, GR_OBJ_TYPES } GrObjType;
+
+typedef enum GrSrcKind {
+    GR_SRC_DEVICE,                              /* a resource: camera, screen, window, audio endpoint, bus */
+    GR_SRC_FILE,                                /* an image, a video, a sound */
+    GR_SRC_SCENE,                               /* another scene */
+    GR_SRC_COLOR,                               /* a matte */
+    GR_SRC_TITLE,                               /* a graphic made from a template and its fields */
+    GR_SRC_REPLAY,                              /* another source, recorded and played back */
+    GR_SRC_KINDS
+} GrSrcKind;
+
+typedef enum GrTitleKind { GR_TITLE_LOWER_THIRD, GR_TITLE_FULL, GR_TITLE_TICKER, GR_TITLE_SCORE, GR_TITLE_CLOCK, GR_TITLE_BUG, GR_TITLE_KINDS } GrTitleKind;
+typedef enum GrBlend { GR_BLEND_NORMAL, GR_BLEND_ADD, GR_BLEND_MULTIPLY, GR_BLEND_SCREEN, GR_BLEND_LUMA_KEY, GR_BLEND_CHROMA_KEY, GR_BLEND_KINDS } GrBlend;
+typedef enum GrTransKind { GR_TRANS_CUT, GR_TRANS_MIX, GR_TRANS_DIP, GR_TRANS_WIPE, GR_TRANS_PUSH, GR_TRANS_STINGER, GR_TRANS_KINDS } GrTransKind;
+
+typedef struct GrField { char key[24]; wchar_t value[128]; } GrField;      /* a title's text, by name */
+
+typedef struct GrSource {
+    GrObjId     id;
+    GrSrcKind   kind;
+    wchar_t     name[64];
+    int         res_kind;                       /* GR_SRC_DEVICE: its GrResKind ... */
+    wchar_t     key[200];                       /* ... and key: what finds it again */
+    GrResId     res;                            /* found now (0: not present; a file: 1 when it exists) */
+    wchar_t     path[MAX_PATH];                 /* GR_SRC_FILE */
+    GrObjId     scene;                          /* GR_SRC_SCENE */
+    GrColor     color;                          /* a matte; a title's accent */
+    GrTitleKind title;
+    GR_VEC(GrField) fields;                     /* a title's texts */
+    GrObjId     replay_of;                      /* GR_SRC_REPLAY: the source recorded ... */
+    float       replay_secs;                    /* ... this far back ... */
+    float       replay_speed;                   /* ... played at this speed (1 = real time) */
+    GR_VEC(GrTime) marks;                       /* moments marked in the replay */
+    int         play_mark;                      /* the mark playing, -1 = live */
+    /* The raw signal, as delivered: nothing is converted until something asks */
+    int         w, h;
+    GrRate      fps;
+    uint32_t    fourcc;                         /* its pixel format, as the device gives it */
+    uint32_t    channels, rate;
+    GrTime      latency;                        /* capture to delivery */
+    /* Spares */
+    GR_VEC(GrObjId) spares;                     /* in order of preference */
+    bool        auto_spare;                     /* take the first present spare when this one is lost */
+    GrObjId     using_spare;                    /* 0: itself */
+} GrSource;
+
+typedef struct GrLayer {
+    GrObjId  id, source;
+    wchar_t  name[64];
+    float    x, y, w, h;                        /* on the scene's canvas, in its pixels */
+    float    rot;                               /* degrees, about its centre */
+    float    crop_l, crop_t, crop_r, crop_b;    /* of the source, 0..1 each */
+    float    opacity;
+    GrBlend  blend;
+    GrColor  key_color;                         /* chroma key */
+    float    key_tol;                           /* key tolerance 0..1 */
+    bool     visible, locked;
+    float    gain_db, pan;                      /* its sound */
+    bool     mute;
+    float    delay_ms;                          /* held back on purpose, on top of compensation */
+    uint32_t sync;                              /* layers sharing a sync group (not 0) leave together */
+    float    in_ms, out_ms;                     /* how long it takes to come in and go out */
+} GrLayer;
+
+typedef struct GrScene {
+    GrObjId  id;
+    wchar_t  name[64];
+    int      w, h;
+    GrRate   fps;
+    GrColor  bg;
+    uint32_t sample_rate;
+    GR_VEC(GrLayer) layers;                     /* bottom to top */
+} GrScene;
+
+typedef struct GrBank {
+    GrObjId     id;
+    wchar_t     name[48];
+    GrObjId     program, preview;               /* scenes */
+    GrTransKind trans;
+    float       trans_ms;
+    GrColor     dip;                            /* a dip's colour */
+    GrObjId     stinger;                        /* a stinger's source */
+    /* A transition going on */
+    bool        running, manual;                /* manual: the T-bar moves it */
+    GrTime      t0;
+    float       pos;                            /* 0..1 */
+    GrObjId     from, to;
+} GrBank;
+
+typedef enum GrActKind {
+    GR_ACT_PREVIEW,                             /* target: a scene; bank: prop */
+    GR_ACT_PROGRAM,                             /* straight to air, no transition */
+    GR_ACT_CUT, GR_ACT_AUTO,                    /* target: a bank (empty: the first) */
+    GR_ACT_TBAR,                                /* value: 0..1 */
+    GR_ACT_SHOW, GR_ACT_HIDE, GR_ACT_TOGGLE,    /* target: a layer ("Scene/Layer" or "Layer") */
+    GR_ACT_SET,                                 /* target: any object by name; prop, value ("+=n" / "-=n": relative) */
+    GR_ACT_FIELD,                               /* target: a title; prop: the field; value */
+    GR_ACT_SPARE,                               /* target: a source; value: a spare's name, empty for the next */
+    GR_ACT_MARK,                                /* target: a replay */
+    GR_ACT_REPLAY,                              /* target: a replay; value: the mark (-1 live, empty the last); prop "speed" */
+    GR_ACT_WAIT,                                /* value: milliseconds */
+    GR_ACT_RUN,                                 /* target: a task; value: its arguments, separated by | */
+    GR_ACT_KINDS
+} GrActKind;
+
+typedef struct GrStep { GrActKind act; wchar_t target[96]; char prop[24]; wchar_t value[160]; } GrStep;
+typedef struct GrParam { wchar_t name[32]; wchar_t def[96]; } GrParam;
+
+typedef struct GrTask {
+    GrObjId id;
+    wchar_t name[64];
+    GR_VEC(GrParam) params;
+    GR_VEC(GrStep)  steps;
+} GrTask;
+
+/* A task being run: where it is, until when it waits, and what it was called with */
+typedef struct GrRun {
+    GrObjId  task;
+    size_t   step;
+    GrTime   wake;
+    int      depth;                             /* tasks run by tasks */
+    wchar_t  args[8][96];
+    int      nargs;
+} GrRun;
+
+typedef struct GrProduction {
+    GR_VEC(GrSource) sources;
+    GR_VEC(GrScene)  scenes;
+    GR_VEC(GrBank)   banks;
+    GR_VEC(GrTask)   tasks;
+    GR_VEC(GrRun)    runs;
+    GrObjId  next_id;
+    uint32_t version;                           /* changes with every change */
+    bool     dirty;                             /* not saved since */
+    wchar_t  error[160];                        /* what the last failed call says */
+    /* Lookups the production keeps: by id (a direct table: ids are dense) and by name (a hash). Adding keeps
+       them; removing, moving a layer or renaming has them rebuilt at the next lookup. */
+    struct GrIdx { uint8_t type; uint32_t a, b; }* idx;     /* type + 1 (0: free); the index, a layer's too */
+    uint32_t  idx_cap;
+    uint32_t* names;                            /* ids (top bit: a layer by its name alone) */
+    uint32_t  names_cap, names_used;
+    bool      indexed;
+    void     (*changed)(void* ctx, GrObjType what, GrObjId id);   /* may be NULL */
+    void*    ctx;
+} GrProduction;
+
+/* ---- The production ---- */
+void      gr_prod_init(GrProduction* P);
+void      gr_prod_free(GrProduction* P);
+bool      gr_prod_save(GrProduction* P, const wchar_t* path);
+bool      gr_prod_load(GrProduction* P, const wchar_t* path);   /* replaces what it holds; false: error says why */
+/* Device sources found again (by kind and key) among the resources present, spares taken where allowed */
+void      gr_prod_resolve(GrProduction* P);
+/* Advances transitions and running tasks to `now`; true if anything changed */
+bool      gr_prod_tick(GrProduction* P, GrTime now);
+
+/* ---- Objects ---- */
+GrSource* gr_src_add(GrProduction* P, GrSrcKind kind, const wchar_t* name);
+GrSource* gr_src_get(GrProduction* P, GrObjId id);
+GrSource* gr_src_find(GrProduction* P, const wchar_t* name);
+void      gr_src_remove(GrProduction* P, GrObjId id);          /* with every layer that shows it */
+/* The source actually shown: itself, or the spare it is using */
+GrSource* gr_src_live(GrProduction* P, GrObjId id);
+bool      gr_src_field(GrProduction* P, GrSource* s, const char* key, const wchar_t* value);
+const wchar_t* gr_src_field_get(const GrSource* s, const char* key);
+
+GrScene*  gr_scene_add(GrProduction* P, const wchar_t* name, int w, int h, GrRate fps);
+GrScene*  gr_scene_get(GrProduction* P, GrObjId id);
+GrScene*  gr_scene_find(GrProduction* P, const wchar_t* name);
+GrScene*  gr_scene_dup(GrProduction* P, GrObjId id);
+void      gr_scene_remove(GrProduction* P, GrObjId id);
+/* A layer showing `source` on top, fitted inside the canvas keeping the source's shape. NULL: a loop (a scene
+   into itself) or no memory; error says which. The pointer lasts until the next layer is added or removed. */
+GrLayer*  gr_layer_add(GrProduction* P, GrScene* sc, GrObjId source);
+GrLayer*  gr_layer_get(GrScene* sc, GrObjId id, size_t* index);
+void      gr_layer_remove(GrProduction* P, GrScene* sc, GrObjId id);
+void      gr_layer_move(GrProduction* P, GrScene* sc, GrObjId id, int to);     /* to a place, bottom 0 */
+/* "Scene/Layer", or "Layer" in the scenes on air and in preview first, then the rest */
+GrLayer*  gr_layer_find(GrProduction* P, const wchar_t* path, GrScene** scene);
+
+GrBank*   gr_bank_add(GrProduction* P, const wchar_t* name);
+GrBank*   gr_bank_get(GrProduction* P, GrObjId id);
+GrBank*   gr_bank_find(GrProduction* P, const wchar_t* name);
+void      gr_bank_preview(GrProduction* P, GrBank* b, GrObjId scene);
+void      gr_bank_program(GrProduction* P, GrBank* b, GrObjId scene);
+void      gr_bank_cut(GrProduction* P, GrBank* b);
+void      gr_bank_auto(GrProduction* P, GrBank* b, GrTime now);
+void      gr_bank_tbar(GrProduction* P, GrBank* b, float pos);
+
+GrTask*   gr_task_add(GrProduction* P, const wchar_t* name);
+GrTask*   gr_task_get(GrProduction* P, GrObjId id);
+GrTask*   gr_task_find(GrProduction* P, const wchar_t* name);
+void      gr_task_remove(GrProduction* P, GrObjId id);
+bool      gr_task_step(GrTask* t, GrActKind act, const wchar_t* target, const char* prop, const wchar_t* value);
+bool      gr_task_param(GrTask* t, const wchar_t* name, const wchar_t* def);
+/* After changing an object's steps, params or fields directly: saved and told like any other change */
+void      gr_prod_touch(GrProduction* P, GrObjType t, GrObjId id);
+/* A step as one line, "act | target | prop | value", and back; false: an action it does not know */
+void      gr_step_text(const GrStep* s, wchar_t* out, int cap);
+bool      gr_step_parse(const wchar_t* text, GrStep* out);
+/* Starts it live with these arguments (missing ones take their defaults); steps run at once until a wait */
+bool      gr_task_run(GrProduction* P, GrObjId task, const wchar_t* const* args, int nargs, GrTime now);
+
+/* ---- Properties, by name ---- */
+typedef enum GrPropType { GR_P_FLOAT, GR_P_INT, GR_P_BOOL, GR_P_COLOR, GR_P_TEXT, GR_P_ENUM, GR_P_ID, GR_P_RATE, GR_P_TIME } GrPropType;
+typedef struct GrProp {
+    const char*        name;
+    GrPropType         type;
+    size_t             off, size;
+    float              lo, hi;                  /* numbers: the range (lo == hi: none) */
+    const char* const* names;                   /* GR_P_ENUM */
+    int                count;
+} GrProp;
+const GrProp* gr_props(GrObjType t, int* count);
+const GrProp* gr_prop_find(GrObjType t, const char* name);
+void      gr_prop_get(const void* obj, const GrProp* p, wchar_t* out, int cap);
+bool      gr_prop_set(GrProduction* P, GrObjType t, void* obj, const GrProp* p, const wchar_t* text);   /* "+=n"/"-=n": relative */
+double    gr_prop_num(const void* obj, const GrProp* p);
+void      gr_prop_set_num(GrProduction* P, GrObjType t, void* obj, const GrProp* p, double v);
+const char* gr_enum_name(const GrProp* p, int v);
+extern const char* const gr_act_names[GR_ACT_KINDS];
+extern const char* const gr_src_kind_names[GR_SRC_KINDS];
+extern const char* const gr_title_names[GR_TITLE_KINDS];
+extern const char* const gr_trans_names[GR_TRANS_KINDS];
+
+/* ---- For renderers ---- */
+/* One layer as it lands on the scene's canvas, nested scenes resolved */
+typedef struct GrDrawItem {
+    GrObjId  source;                            /* what to draw: the live one (a spare if in use) */
+    GrObjId  layer, scene;                      /* the layer and the scene it is in */
+    float    x, y, w, h, rot;                   /* on the top scene's canvas */
+    float    crop_l, crop_t, crop_r, crop_b;
+    float    opacity;                           /* with every scene above it */
+    GrBlend  blend;
+    float    clip_x, clip_y, clip_w, clip_h;    /* nested: the part of the top canvas it may cover (w 0: all) */
+    int      depth;                             /* 0: a layer of the top scene */
+    uint8_t  state;                             /* gr_scene_plan only: GR_ITEM_HIDDEN, GR_ITEM_MISSING */
+} GrDrawItem;
+enum { GR_ITEM_HIDDEN = 1, GR_ITEM_MISSING = 2 };
+typedef GR_VEC(GrDrawItem) GrDrawList;
+typedef GR_VEC(GrTime) GrTimeList;
+/* What a scene shows, bottom to top, into out (grown as needed); returns how many. Hidden layers and
+   sources missing with no spare are left out. */
+size_t    gr_scene_flatten(GrProduction* P, GrObjId scene, GrDrawList* out);
+/* The same for editing: hidden layers and missing sources are kept too, marked in state */
+size_t    gr_scene_plan(GrProduction* P, GrObjId scene, GrDrawList* out);
+
+/* Latency compensation for a scene (engine/gr_latency): each visible layer's source as a node, the scene as
+   their meeting point, sync groups held together. waits[i]: how long layer i of the scene is held. */
+typedef struct GrSceneLatency { bool ok; GrTime worst, induced; } GrSceneLatency;
+GrSceneLatency gr_scene_latency(GrProduction* P, GrObjId scene, GrTime compose, GrTimeList* waits);
+
+#endif

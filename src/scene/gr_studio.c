@@ -1,0 +1,120 @@
+#include "scene/gr_studio.h"
+#include "base/gr_events.h"
+#include "base/gr_log.h"
+#include "base/gr_settings.h"
+#include <shlobj.h>
+#include <stdio.h>
+#include <wchar.h>
+
+static GrProduction g_prod;
+static uint32_t g_topic;
+static bool g_posted;               /* a change event is on its way: the next changes ride on it */
+static GrTime g_changed_at;
+static wchar_t g_path[MAX_PATH];
+static int g_sub;
+static GrObjId g_rec;               /* the task being recorded */
+static uint32_t g_seen;             /* the version last told */
+
+static void changed(void* ctx, GrObjType what, GrObjId id) {
+    (void)ctx;
+    g_changed_at = gr_now();
+    if (g_posted) return;
+    g_posted = gr_event_post(g_topic, (uint64_t)what, id, NULL);
+}
+
+/* First subscriber of the topic: the batch is delivered, the next change posts again */
+static void delivered(void* ctx, const GrEvent* e) { (void)ctx; (void)e; g_posted = false; }
+
+/* A production to start from: one bank and one empty scene, the size of the main screen's picture standard */
+static void fresh(GrProduction* P) {
+    GrScene* sc = gr_scene_add(P, L"Scene 1", 1920, 1080, (GrRate){ 60, 1 });
+    GrBank* b = gr_bank_add(P, L"Program");
+    if (sc && b) { b->program = sc->id; }
+    P->dirty = false;
+}
+
+void gr_studio_start(void) {
+    gr_prod_init(&g_prod);
+    g_topic = gr_event_topic("studio");
+    g_sub = gr_event_subscribe(g_topic, delivered, NULL);
+    wchar_t* appdata = NULL;
+    if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_RoamingAppData, 0, NULL, &appdata))) {
+        wchar_t dir[MAX_PATH];
+        swprintf(dir, MAX_PATH, L"%ls\\Greedy\\productions", appdata);
+        CreateDirectoryW(dir, NULL);
+        swprintf(g_path, MAX_PATH, L"%ls\\%ls.greedy", dir, gr_settings_workspace() ? gr_settings_workspace() : L"default");
+        CoTaskMemFree(appdata);
+    }
+    if (g_path[0] && GetFileAttributesW(g_path) != INVALID_FILE_ATTRIBUTES) {
+        if (!gr_prod_load(&g_prod, g_path)) { gr_log("Studio   %ls", g_prod.error); gr_prod_free(&g_prod); fresh(&g_prod); }
+    } else {
+        fresh(&g_prod);
+    }
+    gr_prod_resolve(&g_prod);
+    g_prod.changed = changed;
+    g_prod.ctx = NULL;
+}
+
+void gr_studio_stop(void) {
+    if (g_prod.dirty && g_path[0] && !gr_prod_save(&g_prod, g_path)) gr_log("Studio   %ls", g_prod.error);
+    gr_event_unsubscribe(g_sub);
+    g_prod.changed = NULL;
+    gr_prod_free(&g_prod);
+}
+
+GrProduction* gr_studio(void) { return &g_prod; }
+uint32_t gr_studio_topic(void) { return g_topic; }
+const wchar_t* gr_studio_path(void) { return g_path; }
+
+bool gr_studio_busy(void) {
+    for (size_t i = 0; i < g_prod.banks.count; ++i) if (g_prod.banks.items[i].running && !g_prod.banks.items[i].manual) return true;
+    return g_prod.runs.count > 0;
+}
+
+bool gr_studio_tick(void) {
+    const GrTime now = gr_now();
+    gr_prod_tick(&g_prod, now);
+    /* A transition moving changes no saved state, but the views must follow it */
+    if (g_prod.version != g_seen) {
+        g_seen = g_prod.version;
+        if (!g_posted) g_posted = gr_event_post(g_topic, GR_OBJ_BANK, 0, NULL);
+    }
+    if (g_prod.dirty && g_path[0] && now - g_changed_at > GR_TIME_SECOND) {
+        if (!gr_prod_save(&g_prod, g_path)) { gr_log("Studio   %ls", g_prod.error); g_changed_at = now; }
+    }
+    return gr_studio_busy();
+}
+
+GrObjId gr_studio_record_start(void) {
+    wchar_t name[64];
+    for (int n = 1;; ++n) { swprintf(name, 64, L"Recorded %d", n); if (!gr_task_find(&g_prod, name)) break; }
+    GrTask* t = gr_task_add(&g_prod, name);
+    g_rec = t ? t->id : 0;
+    return g_rec;
+}
+
+void gr_studio_record_stop(void) { g_rec = 0; changed(NULL, GR_OBJ_TASK, 0); }
+GrObjId gr_studio_recording(void) { return gr_task_get(&g_prod, g_rec) ? g_rec : 0; }
+
+void gr_studio_record(GrActKind act, const wchar_t* target, const char* prop, const wchar_t* value) {
+    GrTask* t = gr_task_get(&g_prod, g_rec);
+    if (!t) return;
+    /* The same property set again right away: one step with the last value (a drag is one move) */
+    if (t->steps.count) {
+        GrStep* last = &t->steps.items[t->steps.count - 1];
+        if (act == GR_ACT_SET && last->act == GR_ACT_SET && !wcscmp(last->target, target) && !strcmp(last->prop, prop ? prop : "")) {
+            wcsncpy(last->value, value ? value : L"", GR_COUNT(last->value) - 1);
+            changed(NULL, GR_OBJ_TASK, t->id);
+            return;
+        }
+    }
+    gr_task_step(t, act, target, prop, value);
+    g_prod.dirty = true;
+    changed(NULL, GR_OBJ_TASK, t->id);
+}
+
+void gr_studio_layer_path(GrObjId scene, GrObjId layer, wchar_t* out, int cap) {
+    GrScene* sc = gr_scene_get(&g_prod, scene);
+    const GrLayer* l = gr_layer_get(sc, layer, NULL);
+    swprintf(out, (size_t)cap, L"%ls/%ls", sc ? sc->name : L"", l ? l->name : L"");
+}

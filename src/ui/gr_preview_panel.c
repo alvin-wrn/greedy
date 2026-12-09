@@ -2,6 +2,8 @@
 #include "base/gr_clock.h"
 #include "base/gr_events.h"
 #include "media/gr_preview.h"
+#include "scene/gr_studio.h"
+#include "ui/gr_scenedraw.h"
 #include "ui/gr_buswire.h"
 #include "ui/gr_controls.h"
 #include <math.h>
@@ -39,6 +41,8 @@ typedef struct View {
     bool            whole;                  /* an audio file: all of it in view */
     float           mx, my;                 /* the mouse, while over the body */
     bool            over;
+    int             sub_studio;
+    GrDrawList      scratch;                /* a scene's draw list, kept between frames */
 } View;
 
 enum { HIT_LIVE = 1, HIT_WAVE, HIT_PIC, HIT_FIT, HIT_ONE, HIT_PLAY, HIT_BACK, HIT_FWD, HIT_TRACK };
@@ -653,6 +657,27 @@ static void centered(GrUi* ui, GrRectF r, const wchar_t* big, const wchar_t* sma
     }
 }
 
+/* A scene, or the bank on air: drawn from the production as it is now, transitions as they move */
+static void draw_scene(View* v, GrUi* ui, GrRectF s) {
+    GrProduction* P = gr_studio();
+    const GrBank* b = P->banks.count ? &P->banks.items[0] : NULL;
+    const GrRectF box = { s.x + gr_px(ui, 8.0f), s.y + gr_px(ui, 8.0f), s.w - gr_px(ui, 16.0f), s.h - gr_px(ui, 16.0f) };
+    if (!v->src.ext) {
+        if (b && (b->program || b->running)) gr_bank_draw(ui, P, b, box, &v->scratch);
+        else centered(ui, s, NULL, L"Nothing on air: take a scene to program in the Scene Composer");
+        return;
+    }
+    const GrScene* sc = gr_scene_get(P, (GrObjId)v->src.ext);
+    if (!sc) { centered(ui, s, L"This scene is gone", NULL); return; }
+    gr_scene_draw(ui, P, sc->id, gr_scene_fit(box, sc->w, sc->h), false, 1.0f, &v->scratch);
+}
+
+static void on_studio(void* ctx, const GrEvent* e) {
+    (void)e;
+    View* v = (View*)ctx;
+    if (v->src.kind == GR_PREVIEW_SCENE) { gr_panel_damage(&v->panel, v->stage); gr_panel_damage(&v->panel, v->bar); }
+}
+
 static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     View* v = view_of(p);
     GrCanvas* c = ui->canvas;
@@ -689,6 +714,12 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
         else if (srv && (v->src.kind == GR_PREVIEW_CAMERA || v->src.kind == GR_PREVIEW_VIDEO)) swprintf(right, 128, L"%ls \x00B7 %.0f fps \x00B7 %ls", st.info[0] ? st.info : L"", st.fps, st.on_card ? L"on the card" : L"through memory");
         else if (srv && live) swprintf(right, 128, L"%d \x00D7 %d \x00B7 %.0f fps \x00B7 %ls", pw, ph, st.fps, st.on_card ? L"on the card" : L"through memory");
         else if (srv) swprintf(right, 128, L"%d \x00D7 %d", pw, ph);
+        else if (v->src.kind == GR_PREVIEW_SCENE) {
+            GrProduction* P = gr_studio();
+            const GrBank* b = P->banks.count ? &P->banks.items[0] : NULL;
+            const GrScene* sc = gr_scene_get(P, v->src.ext ? (GrObjId)v->src.ext : b ? (b->running ? b->to : b->program) : 0);
+            if (sc) swprintf(right, 128, L"%ls%ls \x00B7 %d \x00D7 %d \x00B7 %.4g fps", b && !v->src.ext && b->running ? L"\x2192 " : L"", sc->name, sc->w, sc->h, sc->fps.den ? (double)sc->fps.num / sc->fps.den : 0.0);
+        }
         else if (v->src.kind == GR_PREVIEW_BUS && v->wire.have) swprintf(right, 128, L"%u in \x00B7 %u out \x00B7 %d program%ls", v->wire.info.cfg.in_ch, v->wire.info.cfg.out_ch, v->wire.nprogs, v->wire.nprogs == 1 ? L"" : L"s");
         const float rw = right[0] ? fminf(gr_font_width(small, right, -1), bar.w * 0.55f) : 0.0f;
         const float base = roundf(bar.y + bar.h * 0.5f + gr_font_cap(f) * 0.5f);
@@ -743,6 +774,9 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
             gr_preview_scope_unlock();
             break;
         }
+        case GR_PREVIEW_SCENE:
+            draw_scene(v, ui, s);
+            break;
         case GR_PREVIEW_OTHER:
             centered(ui, s, v->src.name, asio ? L"An ASIO driver is previewed when a project uses it: opening it takes the device"
                                                          : L"No preview for this kind of source yet");
@@ -780,6 +814,7 @@ GrPanel* gr_preview_panel_create(void) {
     gr_preview_get(&v->src);
     v->sub = gr_event_subscribe(gr_preview_topic(), on_preview, v);
     v->sub_meter = gr_event_subscribe(gr_buses_topic(), on_meter, v);
+    v->sub_studio = gr_event_subscribe(gr_studio_topic(), on_studio, v);
     return &v->panel;
 }
 
@@ -788,6 +823,8 @@ void gr_preview_panel_destroy(GrPanel* p) {
     View* v = view_of(p);
     gr_event_unsubscribe(v->sub);
     gr_event_unsubscribe(v->sub_meter);
+    gr_event_unsubscribe(v->sub_studio);
+    gr_vec_free(&v->scratch);
     if (v->watching) gr_preview_watch(false);
     if (v->bus_watch) gr_buses_watch(false);
     gr_panel_free(p);

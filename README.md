@@ -28,7 +28,7 @@ It grew out of [RATA](https://github.com/alvin-wrn/rata), my audiovisual playgro
 </p>
 
 > [!NOTE]
-> **Early days.** What exists today is the foundation (the main window, the renderer, the hardware detection, the real-time core, the menus and panels), the I/O Browser, the Media Browser and Greedy's own ASIO buses. The engine (nodes, routing, latency compensation across every device) is next.
+> **Early days.** What exists today is the foundation (the main window, the renderer, the hardware detection, the real-time core, the menus and panels), the I/O Browser, the Media Browser, Greedy's own ASIO buses, the production model and the Scene Composer. The live compositor and mixer that put real pictures and sound through the scenes (nodes, routing, latency compensation across every device) are next.
 
 ## The rules
 
@@ -48,14 +48,29 @@ It grew out of [RATA](https://github.com/alvin-wrn/rata), my audiovisual playgro
 ## Menus and panels
 
 - **Menus in the title bar**, after the logo: File, View, Window and Help. They open with a click, slide from one to the next as the mouse moves along the bar, and work from the keyboard too: Alt or F10 opens File, Alt plus a letter opens that menu, arrows move, Enter chooses, Esc closes.
-- **Four zones, stacks of tab groups**, as in the big editing suites: left, right, bottom and center. Each bottom corner belongs to the bottom zone (it runs under that side: room for timelines) or to the side (it runs the whole height), each on its own: where the two lines meet, a handle shows under the mouse, and a click hands the corner over. Nothing is undocked; the choice is kept with the workspace. Each zone holds a stack of groups (the bottom one side by side), and each group has its own tabs, with no limit on how many.
+- **Four zones, stacks of tab groups**, as in the big editing suites: left, right, bottom and center. Each bottom corner belongs to the bottom zone (it runs under that side: room for timelines) or to the side (it runs the whole height), each on its own: where the two lines meet, a handle shows under the mouse, and a click hands the corner over. Nothing is undocked; the choice is kept with the workspace. Each zone holds a stack of groups (the bottom one side by side), and each group has its own tabs, with no limit on how many. **The sides take columns:** up to eight side by side, each its own stack.
 - **One selection, one Properties panel.** What is selected in any browser (a bus, a device, a file) is Greedy's selection, and **Window › Properties** (Ctrl+Shift+R) shows everything about it. It works like a tool's details panel: the browsers stay lists, and editing happens in one place. Its sections fold and stay folded. Selecting a Greedy bus brings Properties up.
-- **Panels dock or float.** Drag a tab or a group's header out to pull it into a window of its own, which can go anywhere. Dragged over the main window it turns see-through and shows where it would go: on a group's header it joins its tabs; near a group's top or bottom edge (left or right in the bottom zone) it becomes a new group above or below; near an edge of the main window it opens that zone; on the target in the middle it takes the center. Anywhere else it just floats, and with Ctrl held it never docks. The button beside its ✕ sends it back to the zone it came from, or out again.
-- **Every line between parts is dragged:** a zone's inner edge, and the line between two groups of a stack. **Floating**, a window is resized from every edge, stays above the main window and minimises with it. Closed, a panel reopens where it was, and the whole arrangement comes back with the workspace.
+- **Panels dock or float.** Drag a tab or a group's header out to pull it into a window of its own, which can go anywhere. Dragged over the main window it turns see-through and shows where it would go: on a group's header it joins its tabs; near a group's top or bottom edge (left or right in the bottom zone) it becomes a new group above or below; near the left or right edge of a side group it becomes a new column beside it; near an edge of the main window it opens that zone; on the target in the middle it takes the center. Anywhere else it just floats, and with Ctrl held it never docks. The button beside its ✕ sends it back to the zone it came from, or out again.
+- **Every line between parts is dragged:** a zone's inner edge (it widens the innermost column), the line between two columns (one gives what the other takes), and the line between two groups of a stack. **Floating**, a window is resized from every edge, stays above the main window and minimises with it. Closed, a panel reopens where it was, and the whole arrangement comes back with the workspace.
 - A floating panel draws with the main window's device, shaders, atlas and caches into a surface of its own, and redraws only what changed, like the main window.
 
-## Preview
+## Scene Composer
 
+**Window › Scene Composer** (Ctrl+Shift+C), at the bottom by default, under the Preview. Where scenes are built and switched, laid out as a vision mixer's desk around a layout editor. It edits the plan; the Preview shows the result.
+
+- **A production** behind it (`src/scene`): sources, scenes, layers, banks and tasks, each with an id, saved a second after a change to `%APPDATA%\Greedy\productions\<workspace>.greedy` (plain text, written atomically), so every position (playout, ingest...) keeps its own.
+- **Sources from the raw signal up.** A source is a device (by kind and key, as the I/O Browser finds it), a file, another scene, a matte, a title or a replay, and keeps what its signal is: size, frame rate, pixel format, channels, sample rate, latency. **Spares:** a device can have spare devices in order; when it goes missing the first spare present takes over, and the source does not switch back by itself in the middle of a show.
+- **Layers** place a source on the canvas: position, size, rotation, crop, opacity, blend (normal, add, multiply, screen, luma key, chroma key with its colour and tolerance), shown, locked, and for sound gain, pan, mute and a delay, its fades and whether it lines up with the rest. **Scenes nest:** a scene dragged from the list onto the stage goes in as a layer, at half size where it was dropped; its crop becomes a clip, loops are refused, sixteen levels deep.
+- **The stage:** every layer's box, coloured by kind (devices blue, files green, nested scenes amber, titles violet, missing ones flagged), with the safe areas (93% and 90%). Click to select (again on a stack to reach the one below), drag to move, eight handles to resize (corners keep the shape, Shift frees it); edges stick to the canvas' edges and centre and to the other layers' edges and centres, with a guide where they meet (Alt: no sticking); arrows nudge a pixel, Shift ten. Under it: the scene, its size, rate, layers, and how late its output is after capture and how much is held back to line it up (from the latency solver).
+- **The bank:** program and preview with their tally (red on air, green next, also on the scene list), **CUT** (Enter), **AUTO** (Space; pressed again it finishes at once), the transition (cut, mix, dip to a colour, wipe, push, stinger) and its time (drag, wheel or ±), and a **T-bar** to take it by hand. A double click on a scene puts it in preview. **Show program** sends the bank's output to the Preview, transitions included as they run.
+- **Titles** for television and sport: lower third, full screen, ticker, score, clock and bug, each a template filled from its fields (name, role, teams, scores, text...). Their fields are edited in Properties and set live by tasks.
+- **Replays:** a source can replay another, keeping its last seconds, with marks and a playback speed.
+- **Tasks:** steps run live (preview, program, cut, auto, T-bar, show, hide, toggle, set any property, set a title's field, switch to a spare, mark, replay, wait, run another task) with **parameters** (`$team`, or `$1`, `$2`...) given each time it runs. Relative values (`+=1`, `-=0.1`) work on properties and on fields, so a *Goal* task can add to the score. **Record task** turns what the operator does next (switching, showing and hiding, moving and resizing, editing any property in Properties) into steps by name, ready to be given parameters. A task runs from its play button, a double click, or **Run now** in Properties with arguments separated by `;`.
+- **Properties edits all of it:** a selected layer shows every property of the layer and of its source, each with the control it needs (numbers scrubbed by dragging, Shift finer, Ctrl coarser, the wheel steps them, a click types; switches; segmented choices; colours with their swatch; a source named instead of numbered). A task shows its parameters and its steps as editable lines (`action | target | property | value`), added and removed in place.
+
+Not yet: the pictures and sound themselves. In the Preview, devices and files are labelled slates and only mattes and titles are drawn; the GPU compositor and the mixer that take every layer's real signal are the next step.
+
+## Preview
 **Window › Preview** (Ctrl+Shift+P), in the center by default. A double click on a resource in the browsers sends it there, and the Preview comes to the front:
 
 | Source | What it shows |
@@ -68,6 +83,7 @@ It grew out of [RATA](https://github.com/alvin-wrn/rata), my audiovisual playgro
 | Audio file | Any format Windows reads (WAV, MP3, AAC, FLAC, WMA...), decoded on a worker into the same waveform, all of the file: it fills in as it decodes (a 5-minute MP3 in 0.75 s, a 12-minute AAC track in 3.8 s), then shows its exact length. Every sample is kept (up to 192 MB, 17 minutes of stereo at 48 kHz) so any part zooms down to single samples; the ruler counts from the start, peak and RMS are those of what is in view, **Whole file** or a double click shows all of it again, Home and End go to its ends |
 | Image file | Any format Windows reads, decoded on a worker and scaled down past 8 192 pixels a side. The worker also builds the mip levels and makes the texture itself, so the window only swaps it in: a 10 000 × 5 000 PNG costs the window a 0.21 ms frame (103 ms when the window uploaded it) |
 | Greedy bus | Its wiring, live (experimental, see below) |
+| Scene or program | A scene of the production, or the program bank as on air with its transition as it moves (from the Scene Composer's **Show program**) |
 
 Every picture (screens, windows, cameras, videos, images) starts fitted whole and centered, shrunk with trilinear filtering from its mip levels. The wheel zooms around the pointer up to 6400 %, dragging moves it, **Fit** and **1:1** (or a double click to fit) sit at the bottom right with the zoom; from 200 % pixels are sharp squares, and from 1200 % a grid shows between them and the one under the pointer is outlined. Under the pointer, at the bottom left: that pixel's position and colour (R, G, B, alpha when not opaque, hex), read back from the card one frame later so the view never waits for it.
 
@@ -88,7 +104,8 @@ Everything below the interface is a set of services with no interface of their o
 | Fault isolation | Each part is a component: a crash in one leaves a dump and an incident, and stops only that part |
 | Latency compensation | When every signal of a live graph arrives and how long each must wait so that what meets lines up, adding no more delay than the meeting needs. Policies as for the buses (coordinated, fast: never waits nor makes others wait, delayed by a set time) and sync groups (a scene's picture and sound delivered together). One pass, linear: 0.04 ms for 1 000 nodes, 0.8 ms for 10 000, 27 ms for 100 000 (`build\gr_latbench.exe`, which also checks a production worked by hand) |
 | Budgets | Deadlines per task (a frame, a pass), with misses counted and reported |
-| Selection | What the operator has selected, one thing Greedy-wide; browsers set it, Properties shows it, a change is an event |
+| Selection | What the operator has selected, one thing Greedy-wide; browsers and the composer set it, Properties shows it, a change is an event |
+| Production | Sources, scenes, layers, banks, tasks: every property by name and type, so tasks, Properties and files share one table. Found by id or name through an index: flattening a 1 000-layer scene three scenes deep for drawing takes 7.7 µs, its latency 0.035 ms; 1 000 tasks waking together advance in 0.12 ms; a 13.4 MB production (33 000 layers) saves in 75 ms and loads in 82 ms (`build\gr_scenetest.exe`, which also runs 44 checks of a studio) |
 | Settings | Per workspace (`-workspace <name>`): each position (playout, ingest...) keeps its own panels and choices |
 
 ## I/O Browser
@@ -221,10 +238,12 @@ src/
   io/     live device, loopback, screen, window and camera detection
   media/  the file tree behind the Media Browser, the Preview's sources (screens, windows, cameras, video, image and audio files, audio and its waveform history)
   asio/   Greedy's buses: the driver DLL, the bus service, the sample-rate converter
-  ui/     theme, icons, widgets, title bar, menus, docked panels, status bar, the browsers', Preview's, Properties' and monitor's views, the bus wiring
+  engine/ the latency solver
+  scene/  the production (sources, scenes, layers, banks, tasks, its file) and the studio that runs it
+  ui/     theme, icons, widgets, title bar, menus, docked panels, status bar, the browsers', Preview's, Properties', Scene Composer's and monitor's views, scenes drawn, the bus wiring
   app/    start-up, the frameless window, floating panel windows, the loop
 res/      manifest and resources
-tools/    gr_mkicon: builds greedy.ico from the logo with the app's own rasteriser
+tools/    gr_mkicon: builds greedy.ico from the logo with the app's own rasteriser; benches and checks (buses, latency, productions)
 assets/   logo and screenshot
 ```
 
@@ -236,7 +255,7 @@ Needs [w64devkit](https://github.com/skeeto/w64devkit) (GCC and windres) on `PAT
 build.bat
 ```
 
-The result is `bin\greedy.exe`, the buses' bench `build\gr_busbench.exe` (`gr_busbench [in] [out] [buffer] [programs] [seconds] [timing] [mix] [rate] [sounding] [programs' rate] [format]`) and the bus drivers `bin\GreedyAsio64.dll` and `bin\GreedyAsio32.dll` (the 32-bit one needs w64devkit's `i686-w64-mingw32-gcc`). It targets x86-64-v2 (SSE4.2, POPCNT), which Windows 11 24H2 itself already requires.
+The result is `bin\greedy.exe`, the latency bench `build\gr_latbench.exe`, the production checks `build\gr_scenetest.exe`, the buses' bench `build\gr_busbench.exe` (`gr_busbench [in] [out] [buffer] [programs] [seconds] [timing] [mix] [rate] [sounding] [programs' rate] [format]`) and the bus drivers `bin\GreedyAsio64.dll` and `bin\GreedyAsio32.dll` (the 32-bit one needs w64devkit's `i686-w64-mingw32-gcc`). It targets x86-64-v2 (SSE4.2, POPCNT), which Windows 11 24H2 itself already requires.
 
 ## License
 
