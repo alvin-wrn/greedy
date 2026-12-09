@@ -40,24 +40,12 @@ bool gr_titlebar_draw(GrTitlebar* t, GrUi* ui) {
     const float h = t->height, w = t->width;
     gr_canvas_rect(c, (GrRectF){ 0, 0, w, h }, GR_C_CHROME, 0.0f);
 
-    /* Logo and title */
+    /* The logo; the menus follow it. No title: the taskbar and Alt+Tab already name the window. */
     const float k = ui->active ? 1.0f : 0.55f;
     GrAtlasSlot logo;
     const float ly = roundf((h - t->logo_size) * 0.5f);
     if (gr_icon(ui->icons, GR_ICON_LOGO, (int)t->logo_size, &logo))
         gr_canvas_mask(c, (int)t->logo_x, (int)ly, logo, gr_color_alpha(GR_C_ACCENT, k));
-    GrFont* f = gr_font_get(ui->fonts, GR_FONT_UI, 400, GR_TITLE_PX * ui->scale);
-    if (f && t->title) {
-        /* Centred on the window when there is room, otherwise in the space the menus leave */
-        const float base = roundf(h * 0.5f + gr_font_cap(f) * 0.5f);
-        const float lo = fmaxf(t->text_x0, t->logo_x + t->logo_size) + gr_px(ui, 16.0f);
-        const float hi = gr_titlebar_button(t, GR_TITLE_MIN).x - gr_px(ui, 16.0f);
-        const float tw = gr_font_width(f, t->title, -1);
-        float x = roundf((w - tw) * 0.5f);
-        if (x < lo) x = lo;
-        if (hi - x >= gr_px(ui, 40.0f))
-            gr_text(c, f, x, base, t->title, ui->active ? GR_C_TEXT_DIM : GR_C_TEXT_FAINT, hi - x);
-    }
 
     /* Caption buttons: the hover shows as a rounded plate inside the button, but the whole button,
        up to the edge of the screen when maximised, takes the click */

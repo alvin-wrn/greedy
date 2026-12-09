@@ -26,6 +26,8 @@ static const char* const kMaximize[] = { "M.5 .5H9.5V9.5H.5Z" };
 static const char* const kRestore[]  = { "M.5 2.5H7.5V9.5H.5Z", "M2.5 2.5V.5H9.5V7.5H7.5" };
 static const char* const kClose[]    = { "M.5 .5L9.5 9.5", "M9.5 .5L.5 9.5" };
 static const char* const kCheck[]    = { "M1 5.2L3.8 8L9 2" };
+static const char* const kUndock[]   = { "M4.5 1.5H.5V9.5H8.5V5.5", "M6.5 .5H9.5V3.5", "M9.5 .5L5 5" };
+static const char* const kDock[]     = { "M.5 .5H9.5V9.5H.5Z", "M6.5 .5V9.5", "M7.5 2.5H8.5", "M7.5 4.5H8.5" };
 
 static const GrSvg kIcons[GR_ICON_COUNT] = {
     [GR_ICON_LOGO]     = { kLogo,     2, 708.66f, 708.66f, 0.0f, false },
@@ -34,6 +36,8 @@ static const GrSvg kIcons[GR_ICON_COUNT] = {
     [GR_ICON_RESTORE]  = { kRestore,  2, 10.0f, 10.0f, 1.0f, true },
     [GR_ICON_CLOSE]    = { kClose,    2, 10.0f, 10.0f, 1.0f, true },
     [GR_ICON_CHECK]    = { kCheck,    1, 10.0f, 10.0f, 1.2f, false },
+    [GR_ICON_UNDOCK]   = { kUndock,   3, 10.0f, 10.0f, 1.0f, true },
+    [GR_ICON_DOCK]     = { kDock,     4, 10.0f, 10.0f, 1.0f, true },
 };
 
 const GrSvg* gr_icon_svg(GrIconId id) { return (int)id >= 0 && id < GR_ICON_COUNT ? &kIcons[id] : NULL; }

@@ -13,6 +13,8 @@ typedef enum GrIconId {
     GR_ICON_RESTORE,
     GR_ICON_CLOSE,
     GR_ICON_CHECK,
+    GR_ICON_UNDOCK,             /* a panel out into a window of its own */
+    GR_ICON_DOCK,               /* and back to the side of the main window */
     GR_ICON_COUNT
 } GrIconId;
 

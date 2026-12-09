@@ -15,11 +15,22 @@
 
 typedef struct GrCanvas GrCanvas;
 
+/* Where frames are drawn: a surface that keeps the last image of one window. The canvas has its own;
+   another window gets one of these, so every window shares the shaders, the atlas and the caches. */
+typedef struct GrCanvasTarget {
+    ID3D11Texture2D*        surf;
+    ID3D11RenderTargetView* rtv;
+    int                     w, h;
+} GrCanvasTarget;
+
 GrCanvas* gr_canvas_create(void);                    /* compiles the shaders; no device needed yet */
 void      gr_canvas_destroy(GrCanvas* c);
 bool      gr_canvas_bind(GrCanvas* c, GrDevice* d);  /* its GPU objects on this device */
 void      gr_canvas_unbind(GrCanvas* c);
 GrAtlas*  gr_canvas_atlas(GrCanvas* c);
+/* The surface the next frames go to and are copied from; NULL: the canvas' own */
+void      gr_canvas_target(GrCanvas* c, GrCanvasTarget* t);
+void      gr_canvas_target_free(GrCanvasTarget* t);
 
 /* damage: the area to draw again (empty = all of it), filled with clear first */
 void gr_canvas_begin(GrCanvas* c, int w, int h, GrRectI damage, GrColor clear);

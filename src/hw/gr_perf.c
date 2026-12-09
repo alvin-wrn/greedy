@@ -1,5 +1,6 @@
 #include "hw/gr_perf.h"
 #include "base/gr_clock.h"
+#include "base/gr_cpuacct.h"
 #include "base/gr_log.h"
 #include <pdh.h>
 #include <pdhmsg.h>
@@ -30,6 +31,10 @@ struct GrPerf {
     uint64_t     last_cpu_100ns, last_wall_100ns;
     uint64_t     last_read, last_write;
     int          logical;
+    uint64_t*    cyc_now;                 /* cycles of Greedy's own threads per processor */
+    uint64_t*    cyc_last;
+    uint64_t     last_proc_cycles;        /* the whole process's */
+    GrCpuMark    mark;
 };
 
 /* ---- PDH helpers --------------------------------------------------------------------------------- */
@@ -161,6 +166,25 @@ static void sample(GrPerf* p) {
     if (p->last_wall_100ns && wall > p->last_wall_100ns)
         self = (float)((double)(cpu_t - p->last_cpu_100ns) * 100.0 / ((double)(wall - p->last_wall_100ns) * (double)p->logical));
     const double secs = p->last_wall_100ns ? (double)(wall - p->last_wall_100ns) / 1e7 : 0.0;
+    /* Greedy per logical processor: the process's time, split as its own threads' cycles were */
+    float* cores_self = (float*)calloc((size_t)(p->logical ? p->logical : 1), sizeof(float));
+    float seen = 0.0f;
+    ULONG64 proc_cycles = 0;
+    QueryProcessCycleTime(GetCurrentProcess(), &proc_cycles);
+    gr_cpuacct_read(p->cyc_now, p->logical);
+    if (cores_self && p->last_wall_100ns && wall > p->last_wall_100ns && proc_cycles > p->last_proc_cycles) {
+        const double cycles = (double)(proc_cycles - p->last_proc_cycles);
+        const double busy = (double)(cpu_t - p->last_cpu_100ns), span = (double)(wall - p->last_wall_100ns);
+        double counted = 0.0;
+        for (int i = 0; i < p->logical; ++i) {
+            const double d = (double)(p->cyc_now[i] - p->cyc_last[i]);
+            counted += d;
+            cores_self[i] = (float)GR_CLAMP(busy * (d / cycles) * 100.0 / span, 0.0, 100.0);
+        }
+        seen = (float)GR_CLAMP(counted / cycles, 0.0, 1.0);
+    }
+    memcpy(p->cyc_last, p->cyc_now, (size_t)p->logical * sizeof(uint64_t));
+    p->last_proc_cycles = proc_cycles;
     p->last_cpu_100ns = cpu_t;
     p->last_wall_100ns = wall;
     IO_COUNTERS io;
@@ -183,11 +207,19 @@ static void sample(GrPerf* p) {
     /* Publish */
     AcquireSRWLockExclusive(&p->lock);
     GrPerfView* v = &p->cur;
-    if (v->core_count != core_count) {
+    if (v->core_count != core_count || !v->cores_self) {
         float* c = (float*)realloc(v->cores, (size_t)(core_count ? core_count : 1) * sizeof(float));
-        if (c) { v->cores = c; v->core_count = core_count; }
+        if (c) v->cores = c;
+        float* s = (float*)realloc(v->cores_self, (size_t)(core_count ? core_count : 1) * sizeof(float));
+        if (s) v->cores_self = s;
+        v->core_count = c && s ? core_count : 0;
     }
-    for (int i = 0; i < v->core_count && cores; ++i) v->cores[i] = cores[i].v;
+    for (int i = 0; i < v->core_count && cores; ++i) {
+        v->cores[i] = cores[i].v;
+        /* Greedy's part can't be more than the processor's use (the two are measured apart) */
+        v->cores_self[i] = cores_self && i < p->logical ? GR_MIN(cores_self[i], cores[i].v) : 0.0f;
+    }
+    v->self_seen = seen;
     if (gpus) { free(v->gpus); v->gpus = gpus; gpus = NULL; v->gpu_count = p->gpu_count; }
     v->cpu = cpu;
     v->cpu_self = GR_CLAMP(self, 0.0f, 100.0f);
@@ -206,19 +238,28 @@ static void sample(GrPerf* p) {
     push_hist(v, GR_PERF_S_CPU, cpu);
     push_hist(v, GR_PERF_S_CPU_SELF, v->cpu_self);
     push_hist(v, GR_PERF_S_MEM, v->mem_total ? (float)((double)v->mem_used * 100.0 / (double)v->mem_total) : 0.0f);
+    push_hist(v, GR_PERF_S_MEM_SELF, v->mem_total ? (float)((double)v->self_working_set * 100.0 / (double)v->mem_total) : 0.0f);
     push_hist(v, GR_PERF_S_DISK, (float)(disk_r + disk_w));
-    for (int g = 0; g < v->gpu_count; ++g) push_hist(v, GR_PERF_S_GPU0 + g, v->gpus[g].util);
+    /* Greedy's counters include reads served from the cache, which never reach a disk */
+    push_hist(v, GR_PERF_S_DISK_SELF, (float)GR_MIN(rd + wr, disk_r + disk_w));
+    for (int g = 0; g < v->gpu_count; ++g) {
+        push_hist(v, GR_PERF_S_GPU(g), v->gpus[g].util);
+        push_hist(v, GR_PERF_S_GPU_SELF(g), GR_MIN(v->gpus[g].util_self, v->gpus[g].util));
+    }
     if (v->history < GR_PERF_HISTORY) v->history++;
     v->samples++;
     ReleaseSRWLockExclusive(&p->lock);
     free(gpus);
     free(cores);
+    free(cores_self);
+    gr_cpuacct_note(&p->mark);                /* the sampler's own share, like every Greedy thread */
 }
 
 static DWORD WINAPI sampler(LPVOID arg) {
     GrPerf* p = (GrPerf*)arg;
     SetThreadDescription(GetCurrentThread(), L"greedy perf");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    gr_cpuacct_begin(&p->mark);
     PdhCollectQueryData(p->q);                          /* the base the first rates are measured from */
     sample(p);                                          /* Greedy's own counters get their base too */
     DWORD wait = 300;                                   /* the first numbers soon, then the steady pace */
@@ -244,9 +285,11 @@ GrPerf* gr_perf_start(const GrGpuList* gpus, HWND notify, UINT msg, int interval
     const size_t slots = (size_t)(gpus->count ? gpus->count : 1) * (size_t)p->engines;
     p->engine_sum = (float*)calloc(slots, sizeof(float));
     p->engine_self = (float*)calloc(slots, sizeof(float));
-    p->cur.series = GR_PERF_S_GPU0 + gpus->count;
+    p->cur.series = GR_PERF_S_GPU0 + gpus->count * 2;
+    p->cyc_now = (uint64_t*)calloc((size_t)(p->logical ? p->logical : 1), sizeof(uint64_t));
+    p->cyc_last = (uint64_t*)calloc((size_t)(p->logical ? p->logical : 1), sizeof(uint64_t));
     p->cur.hist = (float*)calloc((size_t)p->cur.series * GR_PERF_HISTORY, sizeof(float));
-    if (!p->luids || !p->engine_sum || !p->engine_self || !p->cur.hist || PdhOpenQueryW(NULL, 0, &p->q) != ERROR_SUCCESS) {
+    if (!p->cyc_now || !p->cyc_last || !p->luids || !p->engine_sum || !p->engine_self || !p->cur.hist || PdhOpenQueryW(NULL, 0, &p->q) != ERROR_SUCCESS) {
         gr_perf_stop(p);
         return NULL;
     }
@@ -281,6 +324,8 @@ void gr_perf_stop(GrPerf* p) {
     free(p->engine_sum);
     free(p->engine_self);
     free(p->luids);
+    free(p->cyc_now);
+    free(p->cyc_last);
     free(p);
 }
 
@@ -291,20 +336,28 @@ bool gr_perf_read(GrPerf* p, GrPerfView* out) {
     bool ok = v->samples > 0;
     if (ok) {
         float* cores = out->cores;
+        float* cself = out->cores_self;
         GrPerfGpu* gpus = out->gpus;
         float* hist = out->hist;
-        if (out->core_count != v->core_count) cores = (float*)realloc(cores, (size_t)(v->core_count ? v->core_count : 1) * sizeof(float));
+        if (out->core_count != v->core_count || !cores || !cself) {
+            cores = (float*)realloc(cores, (size_t)(v->core_count ? v->core_count : 1) * sizeof(float));
+            if (cores) out->cores = cores;
+            cself = (float*)realloc(cself, (size_t)(v->core_count ? v->core_count : 1) * sizeof(float));
+            if (cself) out->cores_self = cself;
+        }
         if (out->gpu_count != v->gpu_count) gpus = (GrPerfGpu*)realloc(gpus, (size_t)(v->gpu_count ? v->gpu_count : 1) * sizeof(GrPerfGpu));
         if (out->series != v->series) hist = (float*)realloc(hist, (size_t)v->series * GR_PERF_HISTORY * sizeof(float));
         if (cores) out->cores = cores;          /* whatever moved belongs to out from now on */
         if (gpus) out->gpus = gpus;
         if (hist) out->hist = hist;
-        if (cores && gpus && hist) {
+        if (cores && cself && gpus && hist) {
             *out = *v;
             out->cores = cores;
+            out->cores_self = cself;
             out->gpus = gpus;
             out->hist = hist;
             memcpy(cores, v->cores, (size_t)v->core_count * sizeof(float));
+            if (v->core_count) memcpy(cself, v->cores_self, (size_t)v->core_count * sizeof(float));
             memcpy(gpus, v->gpus, (size_t)v->gpu_count * sizeof(GrPerfGpu));
             memcpy(hist, v->hist, (size_t)v->series * GR_PERF_HISTORY * sizeof(float));
         } else {
@@ -318,6 +371,7 @@ bool gr_perf_read(GrPerf* p, GrPerfView* out) {
 
 void gr_perf_view_free(GrPerfView* v) {
     free(v->cores);
+    free(v->cores_self);
     free(v->gpus);
     free(v->hist);
     memset(v, 0, sizeof(*v));

@@ -10,14 +10,17 @@
 
 #define GR_PERF_HISTORY 120             /* samples kept for the graphs: two minutes at one a second */
 
-enum {                                  /* series kept in the history */
+enum {                                  /* series kept in the history; each "self" is Greedy's part of the one before */
     GR_PERF_S_CPU,                      /* % of the whole processor */
-    GR_PERF_S_CPU_SELF,                 /* % of it Greedy uses */
+    GR_PERF_S_CPU_SELF,
     GR_PERF_S_MEM,                      /* % of memory in use */
+    GR_PERF_S_MEM_SELF,                 /* Greedy's working set, % of memory */
     GR_PERF_S_DISK,                     /* bytes/s read and written by every disk */
-    GR_PERF_S_GPU0                      /* then one per card: % of its busiest engine */
+    GR_PERF_S_DISK_SELF,                /* Greedy's input and output, bytes/s */
+    GR_PERF_S_GPU0                      /* then two per card: % of its busiest engine, and Greedy's */
 };
-
+#define GR_PERF_S_GPU(g)       (GR_PERF_S_GPU0 + (g) * 2)
+#define GR_PERF_S_GPU_SELF(g)  (GR_PERF_S_GPU0 + (g) * 2 + 1)
 typedef struct GrPerfGpu {
     float    util;                      /* busiest engine, % */
     float    util_self;                 /* Greedy's use of its busiest engine, % */
@@ -31,6 +34,8 @@ typedef struct GrPerfView {
     float      cpu, cpu_self;
     int        core_count;
     float*     cores;                   /* % of each logical processor */
+    float*     cores_self;              /* the part of it Greedy's own threads used */
+    float      self_seen;               /* share of Greedy's processor time its own threads account for, 0..1 */
     uint64_t   mem_used, mem_total, commit_used, commit_limit;
     uint64_t   self_working_set, self_private;
     uint32_t   self_handles;

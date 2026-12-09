@@ -16,8 +16,10 @@
 #define GR_C_POPUP_LINE    GR_RGB(0x2E2E38)
 #define GR_C_TRACK         GR_RGB(0x22222A)    /* empty part of meters and graphs */
 #define GR_C_ACCENT_SOFT   GR_RGBA(0x8A69F8, 0x3A)  /* highlighted menu item */
-#define GR_C_ACCENT_FILL   GR_RGBA(0x8A69F8, 0x55)  /* graph areas */
-#define GR_C_SELF          GR_RGB(0xE9E9EF)    /* Greedy's own share in graphs */
+/* Meters and graphs: Greedy's share is the solid accent, the rest of the system the same colour seen through */
+#define GR_C_GREEDY        GR_C_ACCENT
+#define GR_C_OTHERS        GR_RGBA(0x8A69F8, 0x50)
+#define GR_C_OTHERS_TOP    GR_RGBA(0x8A69F8, 0xA0)  /* the top edge of a graph's total */
 #define GR_C_TEXT          GR_RGB(0xE9E9EF)
 #define GR_C_TEXT_DIM      GR_RGB(0x9A9AA6)
 #define GR_C_TEXT_FAINT    GR_RGB(0x62626E)
@@ -35,7 +37,6 @@
 #define GR_CAPTION_W       42.0f
 #define GR_CAPTION_ICON    10.0f
 #define GR_LOGO            16.0f
-#define GR_TITLE_PX        12.0f
 #define GR_STATUSBAR_DIP     24.0f
 #define GR_STATUS_PX       11.5f
 #define GR_MENU_PX         12.0f               /* menu bar and menus */

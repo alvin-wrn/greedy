@@ -44,9 +44,8 @@ struct GrCanvas {
     ID3D11Texture2D*          tex;
     ID3D11ShaderResourceView* srv;
     int                       tex_size;
-    ID3D11Texture2D*          surf;       /* the last image, kept between frames */
-    ID3D11RenderTargetView*   surf_rtv;
-    int                       surf_w, surf_h;
+    GrCanvasTarget            own;        /* the last image, kept between frames */
+    GrCanvasTarget*           t;          /* the target in use: own, or a window's */
 };
 
 static const char kHlsl[] =
@@ -109,9 +108,7 @@ void gr_canvas_destroy(GrCanvas* c) {
 }
 
 void gr_canvas_unbind(GrCanvas* c) {
-    GR_RELEASE(c->surf_rtv);
-    GR_RELEASE(c->surf);
-    c->surf_w = c->surf_h = 0;
+    gr_canvas_target_free(&c->own);
     GR_RELEASE(c->srv);
     GR_RELEASE(c->tex);
     GR_RELEASE(c->sampler);
@@ -178,6 +175,14 @@ bool gr_canvas_bind(GrCanvas* c, GrDevice* d) {
 
 GrAtlas* gr_canvas_atlas(GrCanvas* c) { return &c->atlas; }
 
+void gr_canvas_target(GrCanvas* c, GrCanvasTarget* t) { c->t = t ? t : &c->own; }
+
+void gr_canvas_target_free(GrCanvasTarget* t) {
+    GR_RELEASE(t->rtv);
+    GR_RELEASE(t->surf);
+    t->w = t->h = 0;
+}
+
 static GrRectI intersect(GrRectI a, GrRectI b) {
     GrRectI r = { GR_MAX(a.x0, b.x0), GR_MAX(a.y0, b.y0), GR_MIN(a.x1, b.x1), GR_MIN(a.y1, b.y1) };
     return r;
@@ -192,7 +197,8 @@ void gr_canvas_begin(GrCanvas* c, int w, int h, GrRectI damage, GrColor clear) {
     c->h = h;
     const GrRectI all = { 0, 0, w, h };
     /* A new or resized surface holds no image yet: all of it is drawn */
-    const bool fresh = !c->surf || c->surf_w != w || c->surf_h != h;
+    if (!c->t) c->t = &c->own;
+    const bool fresh = !c->t->surf || c->t->w != w || c->t->h != h;
     c->damage = (gr_recti_empty(damage) || fresh) ? all : intersect(damage, all);
     c->clip = all;
     c->cut = c->damage;
@@ -313,9 +319,9 @@ static bool upload(GrCanvas* c) {
 }
 
 static bool ensure_surface(GrCanvas* c) {
-    if (c->surf && c->surf_w == c->w && c->surf_h == c->h) return true;
-    GR_RELEASE(c->surf_rtv);
-    GR_RELEASE(c->surf);
+    GrCanvasTarget* t = c->t ? c->t : &c->own;
+    if (t->surf && t->w == c->w && t->h == c->h) return true;
+    gr_canvas_target_free(t);
     ID3D11Device* dv = c->dev->dev;
     D3D11_TEXTURE2D_DESC td;
     memset(&td, 0, sizeof td);
@@ -326,13 +332,13 @@ static bool ensure_surface(GrCanvas* c) {
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET;
-    if (FAILED(dv->lpVtbl->CreateTexture2D(dv, &td, NULL, &c->surf)) ||
-        FAILED(dv->lpVtbl->CreateRenderTargetView(dv, (ID3D11Resource*)c->surf, NULL, &c->surf_rtv))) {
-        GR_RELEASE(c->surf);
+    if (FAILED(dv->lpVtbl->CreateTexture2D(dv, &td, NULL, &t->surf)) ||
+        FAILED(dv->lpVtbl->CreateRenderTargetView(dv, (ID3D11Resource*)t->surf, NULL, &t->rtv))) {
+        gr_canvas_target_free(t);
         return false;
     }
-    c->surf_w = c->w;
-    c->surf_h = c->h;
+    t->w = c->w;
+    t->h = c->h;
     return true;
 }
 
@@ -341,7 +347,7 @@ bool gr_canvas_end(GrCanvas* c, GrDevice* d) {
     c->last_culled = c->culled;
     if (!c->dev || c->dev != d || c->w <= 0 || c->h <= 0 || !ensure_surface(c)) return true;
     ID3D11DeviceContext* cx = d->ctx;
-    cx->lpVtbl->OMSetRenderTargets(cx, 1, &c->surf_rtv, NULL);
+    cx->lpVtbl->OMSetRenderTargets(cx, 1, &c->t->rtv, NULL);
     D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)c->w, (float)c->h, 0.0f, 1.0f };
     cx->lpVtbl->RSSetViewports(cx, 1, &vp);
     if (!c->shapes.count) return true;
@@ -372,11 +378,12 @@ bool gr_canvas_end(GrCanvas* c, GrDevice* d) {
 }
 
 void gr_canvas_copy(GrCanvas* c, GrDevice* d, ID3D11Texture2D* dst, GrRectI r) {
-    if (!c->surf || !dst || c->dev != d) return;
-    r = intersect(r, (GrRectI){ 0, 0, c->surf_w, c->surf_h });
+    const GrCanvasTarget* t = c->t ? c->t : &c->own;
+    if (!t->surf || !dst || c->dev != d) return;
+    r = intersect(r, (GrRectI){ 0, 0, t->w, t->h });
     if (gr_recti_empty(r)) return;
     D3D11_BOX box = { (UINT)r.x0, (UINT)r.y0, 0, (UINT)r.x1, (UINT)r.y1, 1 };
-    d->ctx->lpVtbl->CopySubresourceRegion(d->ctx, (ID3D11Resource*)dst, 0, (UINT)r.x0, (UINT)r.y0, 0, (ID3D11Resource*)c->surf, 0, &box);
+    d->ctx->lpVtbl->CopySubresourceRegion(d->ctx, (ID3D11Resource*)dst, 0, (UINT)r.x0, (UINT)r.y0, 0, (ID3D11Resource*)t->surf, 0, &box);
 }
 
 size_t gr_canvas_shapes(const GrCanvas* c) { return c->last_count; }

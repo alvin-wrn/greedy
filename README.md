@@ -47,22 +47,28 @@ It grew out of [RATA](https://github.com/alvin-wrn/rata), my audiovisual playgro
 
 ## Menus and panels
 
-- **Menus in the title bar**, after the logo: File, View, Window and Help, with the title centred when there is room. They open with a click, slide from one to the next as the mouse moves along the bar, and work from the keyboard too: Alt or F10 opens File, Alt plus a letter opens that menu, arrows move, Enter chooses, Esc closes.
-- **Docked panels on the right**, as in the big editing suites. Drag the edge to make one wider (up to 60% of the window), scroll it with the wheel, close it with its ✕ or the same menu entry.
+- **Menus in the title bar**, after the logo: File, View, Window and Help. They open with a click, slide from one to the next as the mouse moves along the bar, and work from the keyboard too: Alt or F10 opens File, Alt plus a letter opens that menu, arrows move, Enter chooses, Esc closes.
+- **Panels dock or float**, as in the big editing suites. Drag a docked panel by its header to pull it out into a window of its own; drag that window near the left or right edge of the main window to dock it there again (the spot lights up before you let go). A double click on its header, or the button beside its ✕, does the same in one step.
+- **Docked**, a panel's inner edge is dragged to make it wider (up to 60% of the window). **Floating**, it is resized from every edge, stays above the main window and minimises with it. Closed, it reopens where it was.
+- A floating panel draws with the main window's device, shaders, atlas and caches into a surface of its own, and redraws only what changed, like the main window.
 
 ## Performance Monitor
 
 **Window › Performance Monitor** (Ctrl+Shift+M). For sessions that push the machine, it shows how hard each part works and how much of that is Greedy, with two minutes of history:
 
+Every section reads the same way: the measure large, its scale small after it, **Greedy's share** at the right, and below it a graph where **Greedy's part is solid** and the rest of the system the same violet seen through. At a glance you see how busy the machine is, how much of that is Greedy, and, on the processor, how evenly the load spreads over every logical processor.
+
 | Section | What it shows |
 |---|---|
-| Processor | Total use and Greedy's share drawn over it, and every logical processor on its own |
+| Processor | Total use and Greedy's share, and every logical processor as a column with Greedy's part of it |
 | Memory | In use, committed, and Greedy's working set and private memory |
 | Graphics | Each card: its busiest engine (as Task Manager counts it), dedicated and shared memory, Greedy's part of both, and whether it draws the UI or takes the compute |
 | Disk | Read and write across all disks, and Greedy's own |
 | Greedy | Workers busy and queued, handles, the last frame's cost, shapes drawn and culled, and what the monitor itself costs |
 
 Sampling runs on its own low-priority thread from Windows' performance counters, and **only while the panel is open**. Closed, it costs nothing.
+
+Windows reports a process's processor time only as a whole, so Greedy counts its own share per logical processor itself: each of its threads (the workers, the window, the sampler) adds the cycles it used to the processor it ran on, at a cost well under a microsecond. Threads Greedy didn't create, such as the graphics driver's, can't be followed that way; the monitor says how much of Greedy's time the per-processor view accounts for.
 
 ## Rendering
 - **On demand.** Idle means idle: 0 ms of CPU over 10 seconds. Frames run only while something moves, paced by the screen through a waitable swap chain with one frame of latency.
@@ -98,6 +104,7 @@ On a Ryzen 7 4800H with a Radeon iGPU and an RTX 3050, Windows 11 25H2:
 | Redrawn while hovering | 2.7% of the window on average |
 | Idle | 0 ms of CPU over 10 s |
 | Performance Monitor open | ~220 ms of CPU per minute (0.4% of one thread), ~2 ms per sample |
+| Performance Monitor floating | ~31 ms of CPU over 10 s |
 | Performance Monitor closed | 0 ms of CPU over 10 s |
 | Menus opened and closed | 0 pixels left different afterwards |
 
@@ -105,11 +112,11 @@ On a Ryzen 7 4800H with a Radeon iGPU and an RTX 3050, Windows 11 25H2:
 
 ```
 src/
-  base/   containers, clock, log, worker pool: what every part uses
+  base/   containers, clock, log, worker pool, per-processor accounting: what every part uses
   hw/     hardware detection and live performance sampling
   gfx/    device, swap chain, canvas, atlas, shaders, text, SVG
   ui/     theme, icons, widgets, title bar, menus, docked panels, status bar, Performance Monitor
-  app/    start-up, the frameless window, the loop
+  app/    start-up, the frameless window, floating panel windows, the loop
 res/      manifest and resources
 tools/    gr_mkicon: builds greedy.ico from the logo with the app's own rasteriser
 assets/   logo and screenshot

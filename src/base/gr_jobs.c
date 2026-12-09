@@ -1,4 +1,5 @@
 #include "base/gr_jobs.h"
+#include "base/gr_cpuacct.h"
 #include <windows.h>
 #include <stdlib.h>
 
@@ -15,6 +16,8 @@ static volatile LONG      g_busy;          /* jobs running now */
 
 static DWORD WINAPI worker(LPVOID p) {
     (void)p;
+    GrCpuMark mark;
+    gr_cpuacct_begin(&mark);
     for (;;) {
         AcquireSRWLockExclusive(&g_lock);
         while (!g_count && !g_stop) SleepConditionVariableSRW(&g_wake, &g_lock, INFINITE, 0);
@@ -26,6 +29,7 @@ static DWORD WINAPI worker(LPVOID p) {
         InterlockedIncrement(&g_busy);
         j.fn(j.arg);
         InterlockedDecrement(&g_busy);
+        gr_cpuacct_note(&mark);
     }
 }
 

@@ -1,7 +1,7 @@
 #ifndef GR_TITLEBAR_H
 #define GR_TITLEBAR_H
 
-/* The title bar: the logo (it opens the window menu, as in any Windows app), the title, and the
+/* The title bar: the logo (it opens the window menu, as in any Windows app), room for the menus, and the
    minimise, maximise and close buttons. It only lays out, answers what is under a point, and draws;
    the window turns its answers into what Windows expects (snap layouts included). */
 
@@ -17,14 +17,12 @@ typedef enum GrTitleHit {
 } GrTitleHit;
 
 typedef struct GrTitlebar {
-    const wchar_t* title;
     bool           maximized;
     GrTitleHit     hover, press;
     float          fade[3];     /* hover of min, max, close: 0..1 */
     float          height;      /* pixels, from the last layout */
     float          width;
     float          button_w, logo_x, logo_size, menu_w;
-    float          text_x0;     /* where the title may start: after the menu bar, set by the owner */
 } GrTitlebar;
 
 void       gr_titlebar_layout(GrTitlebar* t, const GrUi* ui, float width);
