@@ -494,8 +494,18 @@ static void watch(View* v, bool on) {
     gr_buses_watch(on);
 }
 
-static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
+/* Wide enough for the bus editor beside the list (the list as wide as the panel's narrowest, up to 400 dip) */
+#define SIDE_LIST_MIN 260.0f
+#define SIDE_LIST_MAX 400.0f
+#define SIDE_EDIT_MIN 340.0f
+
+static void draw(GrPanel* p, GrUi* ui, GrRectF full) {
     View* v = view_of(p);
+    build_rows(v);
+    const bool beside = selected_bus(v) >= 0 && full.w >= gr_px(ui, SIDE_LIST_MIN + SIDE_EDIT_MIN);
+    const float line = fmaxf(1.0f, gr_px(ui, 1.0f));
+    const float col = beside ? roundf(fminf(fmaxf(full.w * 0.4f, gr_px(ui, SIDE_LIST_MIN)), gr_px(ui, SIDE_LIST_MAX))) : full.w;
+    const GrRectF body = { full.x, full.y, col, full.h };
     const float pad = gr_px(ui, GR_PAD), x = body.x + pad, w = body.w - pad * 2.0f;
     v->row_h = gr_px(ui, 38.0f);
     v->head_h = gr_px(ui, 30.0f);
@@ -516,8 +526,8 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     gr_textbox(ui, p, HIT_SEARCH, v->r_search, &v->search, v->tab == TAB_VIDEO ? L"Search screens, windows, cameras" : L"Search devices", GR_ICON_SEARCH, v->typing && p->focused);
     y += bh + gr_px(ui, 6.0f);
     const float rest = fmaxf(0.0f, body.y + body.h - y);
-    /* A Greedy bus selected: the list keeps what it needs (at most two fifths), the editor the rest */
-    build_rows(v);
+    /* A Greedy bus selected: beside the list when there is room, otherwise under it (the list keeping what
+       it needs, at most two fifths) */
     const int bus = selected_bus(v);
     if (bus != v->bus) {
         commit_name(v);
@@ -532,14 +542,20 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     }
     watch(v, v->bus >= 0 && p->shown);
     if (v->bus >= 0) {
-        float content = 0.0f;
-        for (size_t i = 0; i < v->rows.count; ++i) content += v->rows.items[i].item < 0 ? v->head_h : v->row_h;
-        const float lh = fminf(content, roundf(rest * 0.4f));
-        v->list = (GrRectF){ body.x, y, body.w, lh };
-        draw_rows(v, ui);
-        const float line = fmaxf(1.0f, gr_px(ui, 1.0f));
-        gr_canvas_rect(ui->canvas, (GrRectF){ body.x, y + lh, body.w, line }, GR_C_FIELD_LINE, 0.0f);
-        v->editor = (GrRectF){ body.x, y + lh + line, body.w, fmaxf(0.0f, rest - lh - line) };
+        if (beside) {
+            v->list = (GrRectF){ body.x, y, body.w, rest };
+            draw_rows(v, ui);
+            gr_canvas_rect(ui->canvas, (GrRectF){ full.x + col, full.y, line, full.h }, GR_C_FIELD_LINE, 0.0f);
+            v->editor = (GrRectF){ full.x + col + line, full.y, fmaxf(0.0f, full.w - col - line), full.h };
+        } else {
+            float content = 0.0f;
+            for (size_t i = 0; i < v->rows.count; ++i) content += v->rows.items[i].item < 0 ? v->head_h : v->row_h;
+            const float lh = fminf(content, roundf(rest * 0.4f));
+            v->list = (GrRectF){ body.x, y, body.w, lh };
+            draw_rows(v, ui);
+            gr_canvas_rect(ui->canvas, (GrRectF){ body.x, y + lh, body.w, line }, GR_C_FIELD_LINE, 0.0f);
+            v->editor = (GrRectF){ body.x, y + lh + line, body.w, fmaxf(0.0f, rest - lh - line) };
+        }
         const GrRectI outer = gr_canvas_clip_push(ui->canvas, gr_recti_of(v->editor));
         v->ed_scroll.view = v->editor.h;
         v->ed_scroll.content = draw_editor(v, ui, v->editor);
@@ -622,9 +638,22 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
                 if (clicks == 2) {                         /* to the Preview */
                     GrPreviewSource s;
                     memset(&s, 0, sizeof s);
-                    s.kind = it->kind == GR_RES_DISPLAY ? GR_PREVIEW_SCREEN : it->kind == GR_RES_ASIO_BUS ? GR_PREVIEW_BUS : GR_PREVIEW_OTHER;
+                    switch (it->kind) {
+                        case GR_RES_DISPLAY:  s.kind = GR_PREVIEW_SCREEN; break;
+                        case GR_RES_WINDOW:   s.kind = GR_PREVIEW_WINDOW; break;
+                        case GR_RES_CAMERA:   s.kind = GR_PREVIEW_CAMERA; wcsncpy(s.path, it->key, MAX_PATH - 1); break;
+                        case GR_RES_ASIO_BUS: s.kind = GR_PREVIEW_BUS; break;
+                        case GR_RES_AUDIO_IN:
+                        case GR_RES_AUDIO_OUT:
+                        case GR_RES_AUDIO_LOOPBACK:
+                        case GR_RES_APP_LOOPBACK:
+                            s.kind = GR_PREVIEW_AUDIO;
+                            wcsncpy(s.path, it->key, MAX_PATH - 1);
+                            break;
+                        default:              s.kind = GR_PREVIEW_OTHER; break;
+                    }
                     s.res = it->id;
-                    s.ext = it->ext;
+                    s.ext = s.kind == GR_PREVIEW_AUDIO ? (uint64_t)it->kind | (it->kind == GR_RES_APP_LOOPBACK ? it->ext << 32 : 0) : it->ext;
                     wcsncpy(s.name, it->name, 127);
                     wcsncpy(s.detail, it->detail, 127);
                     gr_preview_show(&s);

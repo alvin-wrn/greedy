@@ -49,6 +49,7 @@ It grew out of [RATA](https://github.com/alvin-wrn/rata), my audiovisual playgro
 
 - **Menus in the title bar**, after the logo: File, View, Window and Help. They open with a click, slide from one to the next as the mouse moves along the bar, and work from the keyboard too: Alt or F10 opens File, Alt plus a letter opens that menu, arrows move, Enter chooses, Esc closes.
 - **Four zones, stacks of tab groups**, as in the big editing suites: left, right, bottom and center. Each bottom corner belongs to the bottom zone (it runs under that side: room for timelines) or to the side (it runs the whole height), each on its own: where the two lines meet, a handle shows under the mouse, and a click hands the corner over. Nothing is undocked; the choice is kept with the workspace. Each zone holds a stack of groups (the bottom one side by side), and each group has its own tabs, with no limit on how many.
+- **Panels use the room they get.** The I/O Browser puts a bus's editor beside the list when the panel is wide enough, under it otherwise.
 - **Panels dock or float.** Drag a tab or a group's header out to pull it into a window of its own, which can go anywhere. Dragged over the main window it turns see-through and shows where it would go: on a group's header it joins its tabs; near a group's top or bottom edge (left or right in the bottom zone) it becomes a new group above or below; near an edge of the main window it opens that zone; on the target in the middle it takes the center. Anywhere else it just floats, and with Ctrl held it never docks. The button beside its ✕ sends it back to the zone it came from, or out again.
 - **Every line between parts is dragged:** a zone's inner edge, and the line between two groups of a stack. **Floating**, a window is resized from every edge, stays above the main window and minimises with it. Closed, a panel reopens where it was, and the whole arrangement comes back with the workspace.
 - A floating panel draws with the main window's device, shaders, atlas and caches into a surface of its own, and redraws only what changed, like the main window.
@@ -60,10 +61,14 @@ It grew out of [RATA](https://github.com/alvin-wrn/rata), my audiovisual playgro
 | Source | What it shows |
 |---|---|
 | Screen | Live, as the screen changes (desktop duplication, on a capture thread and device of its own, on the card that drives that screen). When that card also draws Greedy, frames go from capture to view without leaving the card: a shared texture handed over with a keyed mutex, never through memory. A frame the view hasn't taken yet is skipped, never queued |
+| Window | Live, with Windows.Graphics.Capture: what the window draws, even covered or partly off screen, on the card that draws Greedy and handed over the same way. Says so when it is minimized or closed |
+| Camera | Media Foundation, its largest mode at its highest rate, decoded and converted on the card when it can (otherwise in memory, uploaded by the capture thread, never by the window). Says so when another program has it or privacy settings forbid it |
+| Video file | The picture only, at its own pace and looping, decoded on the card (a 1080p H.264 recording decodes at 425 fps there, 67 fps in memory) |
+| Audio input, output, loopback, program | A live **waveform**, channel by channel: lowest to highest with the RMS inside, clipping in red, peak and RMS of the last 300 ms in dBFS beside each lane, a time ruler. The wheel zooms time (from 2 ms, where single samples are joined into a trace, to the whole history), Shift+wheel zooms amplitude, dragging freezes the view and looks back, a double click or **Back to live** returns, Space pauses. Everything is opened shared and only read: inputs as the system's level meter does, outputs through their loopback, a program through process loopback. Silence keeps time going. The history (up to 30 s of samples, then summaries of 64 and 4 096 samples for many minutes, 32 MB at most) lives only while it is shown and is never saved |
 | Image file | Any format Windows reads, decoded on a worker and scaled down past 8 192 pixels a side. The worker also builds the mip levels and makes the texture itself, so the window only swaps it in: a 10 000 × 5 000 PNG costs the window a 0.21 ms frame (103 ms when the window uploaded it) |
 | Greedy bus | Its wiring, live (experimental, see below) |
 
-Pictures are shrunk with trilinear filtering from their mip levels, fitted whole and centered. Nothing is captured or decoded while the Preview isn't on screen. Still to come: video files, cameras, single windows, the cursor in screen captures.
+Pictures are shrunk with trilinear filtering from their mip levels, fitted whole and centered. Nothing is captured or decoded while the Preview isn't on screen. ASIO drivers are not opened just to look (that would take the device). Still to come: audio files, the cursor in screen captures.
 
 **Bus wiring (experimental).** A bus as two maps side by side: programs playing into the bus's outputs, and Greedy's sends (the inputs) reaching every program. The channels are Greedy's, so the wires end there, facing each other in the middle. A wire is as opaque and as thick as the sound in it right now. Channels are grouped as the height allows (256 outputs read as 15 groups of 18 in a 1600 × 920 window), each group as loud as its loudest channel. It reads levels the bus service keeps per program and per channel only while it is shown, apart from the editor's meters. Not editable; it may change or go.
 
@@ -191,7 +196,7 @@ src/
   hw/     hardware detection and live performance sampling
   gfx/    device, swap chain, canvas, atlas, shaders, text, SVG
   io/     live device, loopback, screen, window and camera detection
-  media/  the file tree behind the Media Browser, the Preview's sources (screen capture, images)
+  media/  the file tree behind the Media Browser, the Preview's sources (screens, windows, cameras, video and image files, audio and its waveform history)
   asio/   Greedy's buses: the driver DLL, the bus service, the sample-rate converter
   ui/     theme, icons, widgets, title bar, menus, docked panels, status bar, the browsers', Preview's and monitor's views, the bus wiring
   app/    start-up, the frameless window, floating panel windows, the loop

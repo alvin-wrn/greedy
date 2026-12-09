@@ -3,6 +3,9 @@
 #include "base/gr_events.h"
 #include "base/gr_jobs.h"
 #include "base/gr_log.h"
+#include "media/gr_audiopeek.h"
+#include "media/gr_video.h"
+#include "media/gr_wgc.h"
 #include <dxgi1_5.h>
 #include <wincodec.h>
 #include <stdlib.h>
@@ -60,6 +63,8 @@ static struct {
     double          fps;
     bool            on_card;
     wchar_t         status[96];
+    wchar_t         info[96];             /* how the source delivers (a camera's mode) */
+    GrScope*        scope;                /* an audio source's history (the capture's; read under the lock) */
 } P = { .lock = SRWLOCK_INIT };
 
 static void set_status(const wchar_t* s) {
@@ -81,17 +86,31 @@ static void delivered(bool skipped) {
     if (!skipped && !InterlockedExchange(&P.fresh, 1)) gr_event_post(P.topic, GR_PREVIEW_PICTURE, (uint64_t)P.gen, NULL);
 }
 
-/* ---- Screens ------------------------------------------------------------------------------------- */
+/* ---- Capture: screens, windows, cameras, video files, audio levels ------------------------------- */
 
+/* Every live source hands its frames over the same way: on the card, a shared texture with a keyed
+   mutex (capture takes key 0 and gives 1, the view takes 1 and gives 0), so nothing crosses through
+   memory; otherwise (another card) read back once into memory. A frame the view hasn't taken yet is
+   skipped, never queued. */
 typedef struct Cap {
+    int                     kind;         /* what is open */
+    LONG                    gen, failed;  /* the source open / one that couldn't be */
     HMONITOR                mon;
-    LONG                    gen;
     ID3D11Device*           dev;
     ID3D11DeviceContext*    ctx;
-    IDXGIOutputDuplication* dup;
+    IDXGIOutputDuplication* dup;          /* a screen */
+    GrWgc*                  wgc;          /* a window */
+    GrVideo*               cam;          /* a camera or a video file */
+    GrPeek*                 peek;         /* an audio source */
+    GrScope*                scope;        /* its history, shared with the view */
+    double                  posted;       /* when the view was last told (ms) */
+    double                  base;         /* a file: when its time 0 was shown (ms, gr_clock_ms) */
+    HANDLE                  frame_ev;     /* the window's frames are announced on it */
     ID3D11Texture2D*        shared;       /* on the card: handed to the view */
     IDXGIKeyedMutex*        keyed;
     ID3D11Texture2D*        staging;      /* through memory */
+    uint8_t*                rows;         /* a camera's frame in memory, made opaque */
+    size_t                  rows_cap;
     int                     w, h;
     bool                    on_card, first;
     LUID                    luid;
@@ -99,19 +118,73 @@ typedef struct Cap {
 
 static void cap_close(Cap* c) {
     if (c->dup) { c->dup->lpVtbl->Release(c->dup); c->dup = NULL; }
+    if (c->wgc) { gr_wgc_close(c->wgc); c->wgc = NULL; }
+    if (c->cam) { gr_video_close(c->cam); c->cam = NULL; }
+    if (c->peek) { gr_peek_close(c->peek); c->peek = NULL; }
+    if (c->scope) {
+        AcquireSRWLockExclusive(&P.lock);
+        P.scope = NULL;
+        ReleaseSRWLockExclusive(&P.lock);
+        gr_scope_free(c->scope);
+        c->scope = NULL;
+    }
     if (c->keyed) { c->keyed->lpVtbl->Release(c->keyed); c->keyed = NULL; }
     GR_RELEASE(c->shared);
     GR_RELEASE(c->staging);
     GR_RELEASE(c->ctx);
     GR_RELEASE(c->dev);
     c->w = c->h = 0;
+    c->kind = GR_PREVIEW_NONE;
     AcquireSRWLockExclusive(&P.lock);
     P.shared = NULL;
     ReleaseSRWLockExclusive(&P.lock);
 }
 
-static bool cap_open(Cap* c, HMONITOR mon) {
-    cap_close(c);
+static bool same_luid(LUID a, LUID b) { return a.LowPart == b.LowPart && a.HighPart == b.HighPart; }
+
+static bool ui_on(LUID l) {
+    AcquireSRWLockShared(&P.lock);
+    const bool same = P.have_luid && same_luid(P.ui_luid, l);
+    ReleaseSRWLockShared(&P.lock);
+    return same;
+}
+
+/* A device of the capture's own on a card: video support when asked (for a camera's decoder) */
+static bool make_device(Cap* c, IDXGIAdapter1* ad, bool video) {
+    const UINT base = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    const D3D_DRIVER_TYPE dt = ad ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+    HRESULT hr = D3D11CreateDevice((IDXGIAdapter*)ad, dt, NULL, base | (video ? D3D11_CREATE_DEVICE_VIDEO_SUPPORT : 0), NULL, 0, D3D11_SDK_VERSION, &c->dev, NULL, &c->ctx);
+    if (FAILED(hr) && video) hr = D3D11CreateDevice((IDXGIAdapter*)ad, dt, NULL, base, NULL, 0, D3D11_SDK_VERSION, &c->dev, NULL, &c->ctx);
+    return SUCCEEDED(hr);
+}
+
+/* On the card that draws Greedy (windows and cameras can be taken on any) */
+static bool open_on_ui(Cap* c, bool video) {
+    IDXGIFactory1* f = NULL;
+    IDXGIAdapter1* found = NULL;
+    AcquireSRWLockShared(&P.lock);
+    const LUID want = P.ui_luid;
+    const bool have = P.have_luid;
+    ReleaseSRWLockShared(&P.lock);
+    if (have && SUCCEEDED(CreateDXGIFactory1(&kIidFactory1, (void**)&f))) {
+        IDXGIAdapter1* ad = NULL;
+        for (UINT a = 0; !found && f->lpVtbl->EnumAdapters1(f, a, &ad) == S_OK; ++a) {
+            DXGI_ADAPTER_DESC1 d;
+            if (SUCCEEDED(ad->lpVtbl->GetDesc1(ad, &d)) && same_luid(d.AdapterLuid, want)) found = ad;
+            else ad->lpVtbl->Release(ad);
+        }
+        f->lpVtbl->Release(f);
+    }
+    const bool ok = make_device(c, found, video);
+    if (found) found->lpVtbl->Release(found);
+    if (!ok) return false;
+    c->luid = want;
+    c->on_card = found != NULL;
+    c->first = true;
+    return true;
+}
+
+static bool open_screen(Cap* c, HMONITOR mon) {
     IDXGIFactory1* f = NULL;
     if (FAILED(CreateDXGIFactory1(&kIidFactory1, (void**)&f))) return false;
     IDXGIAdapter1* found_ad = NULL;
@@ -131,12 +204,12 @@ static bool cap_open(Cap* c, HMONITOR mon) {
     DXGI_ADAPTER_DESC1 add;
     found_ad->lpVtbl->GetDesc1(found_ad, &add);
     c->luid = add.AdapterLuid;
-    HRESULT hr = D3D11CreateDevice((IDXGIAdapter*)found_ad, D3D_DRIVER_TYPE_UNKNOWN, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &c->dev, NULL, &c->ctx);
+    const bool made = make_device(c, found_ad, false);
     found_ad->lpVtbl->Release(found_ad);
-    if (SUCCEEDED(hr)) {
+    HRESULT hr = made ? E_FAIL : E_OUTOFMEMORY;
+    if (made) {
         /* Eight-bit BGRA whatever the desktop is (HDR desktops too, converted by the system) */
         IDXGIOutput5* o5 = NULL;
-        hr = E_FAIL;
         if (SUCCEEDED(found_out->lpVtbl->QueryInterface(found_out, &kIidOutput5, (void**)&o5))) {
             const DXGI_FORMAT fmts[1] = { DXGI_FORMAT_B8G8R8A8_UNORM };
             hr = o5->lpVtbl->DuplicateOutput1(o5, (IUnknown*)c->dev, 0, 1, fmts, &c->dup);
@@ -153,28 +226,24 @@ static bool cap_open(Cap* c, HMONITOR mon) {
     found_out->lpVtbl->Release(found_out);
     if (FAILED(hr) || !c->dup) {
         set_status(hr == E_ACCESSDENIED ? L"Windows does not allow capturing this screen right now" : L"This screen can't be captured");
-        cap_close(c);
         return false;
     }
-    AcquireSRWLockShared(&P.lock);
-    c->on_card = P.have_luid && P.ui_luid.LowPart == c->luid.LowPart && P.ui_luid.HighPart == c->luid.HighPart;
-    ReleaseSRWLockShared(&P.lock);
+    c->on_card = ui_on(c->luid);
     c->mon = mon;
     c->first = true;
-    set_status(NULL);
     return true;
 }
 
-/* The textures the pictures go through, the size of the screen */
-static bool cap_targets(Cap* c, const D3D11_TEXTURE2D_DESC* src) {
-    if (c->w == (int)src->Width && c->h == (int)src->Height && (c->shared || c->staging)) return true;
+/* The textures frames go through, the size of the picture */
+static bool cap_targets(Cap* c, int w, int h) {
+    if (c->w == w && c->h == h && (c->shared || c->staging)) return true;
     if (c->keyed) { c->keyed->lpVtbl->Release(c->keyed); c->keyed = NULL; }
     GR_RELEASE(c->shared);
     GR_RELEASE(c->staging);
     D3D11_TEXTURE2D_DESC td;
     memset(&td, 0, sizeof td);
-    td.Width = src->Width;
-    td.Height = src->Height;
+    td.Width = (UINT)w;
+    td.Height = (UINT)h;
     td.MipLevels = td.ArraySize = 1;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     td.SampleDesc.Count = 1;
@@ -182,61 +251,67 @@ static bool cap_targets(Cap* c, const D3D11_TEXTURE2D_DESC* src) {
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
         td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-        HANDLE h = NULL;
+        HANDLE sh = NULL;
         IDXGIResource* r = NULL;
         if (FAILED(c->dev->lpVtbl->CreateTexture2D(c->dev, &td, NULL, &c->shared)) ||
             FAILED(c->shared->lpVtbl->QueryInterface(c->shared, &kIidKeyed, (void**)&c->keyed)) ||
             FAILED(c->shared->lpVtbl->QueryInterface(c->shared, &kIidResource, (void**)&r)) ||
-            FAILED(r->lpVtbl->GetSharedHandle(r, &h))) {
+            FAILED(r->lpVtbl->GetSharedHandle(r, &sh))) {
             if (r) r->lpVtbl->Release(r);
             c->on_card = false;                       /* through memory, then */
-            return cap_targets(c, src);
+            return cap_targets(c, w, h);
         }
         r->lpVtbl->Release(r);
         AcquireSRWLockExclusive(&P.lock);
-        P.shared = h;
+        P.shared = sh;
         P.shared_gen++;
-        P.sw = (int)td.Width;
-        P.sh = (int)td.Height;
+        P.sw = w;
+        P.sh = h;
         ReleaseSRWLockExclusive(&P.lock);
     } else {
         td.Usage = D3D11_USAGE_STAGING;
         td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         if (FAILED(c->dev->lpVtbl->CreateTexture2D(c->dev, &td, NULL, &c->staging))) return false;
     }
-    c->w = (int)td.Width;
-    c->h = (int)td.Height;
+    c->w = w;
+    c->h = h;
     return true;
 }
 
-static void cap_frame(Cap* c, ID3D11Texture2D* tex) {
+static uint8_t* cpu_target(int w, int h) {          /* under P.lock */
+    if (!P.cpu || P.cw != w || P.ch != h) {
+        free(P.cpu);
+        P.cpu = (uint8_t*)malloc((size_t)w * (size_t)h * 4u);
+        P.cw = P.cpu ? w : 0;
+        P.ch = P.cpu ? h : 0;
+    }
+    return P.cpu;
+}
+
+/* A frame on the capture's card: the w x h corner of subresource sub of tex (BGRA) */
+static void cap_texture(Cap* c, ID3D11Texture2D* tex, UINT sub, int w, int h) {
     D3D11_TEXTURE2D_DESC d;
     tex->lpVtbl->GetDesc(tex, &d);
-    if (d.Format != DXGI_FORMAT_B8G8R8A8_UNORM || !cap_targets(c, &d)) return;
+    if (d.Format != DXGI_FORMAT_B8G8R8A8_UNORM || w < 1 || h < 1 || !cap_targets(c, w, h)) return;
+    const D3D11_BOX box = { 0, 0, 0, (UINT)w, (UINT)h, 1 };
     if (c->on_card) {
-        /* Only when the view has taken the last one: otherwise this one is skipped, the next will do */
         if (c->keyed->lpVtbl->AcquireSync(c->keyed, 0, 0) != S_OK) { delivered(true); return; }
-        c->ctx->lpVtbl->CopyResource(c->ctx, (ID3D11Resource*)c->shared, (ID3D11Resource*)tex);
+        c->ctx->lpVtbl->CopySubresourceRegion(c->ctx, (ID3D11Resource*)c->shared, 0, 0, 0, 0, (ID3D11Resource*)tex, sub, &box);
         c->keyed->lpVtbl->ReleaseSync(c->keyed, 1);
         AcquireSRWLockExclusive(&P.lock);
         P.mode = MODE_CARD;
         P.on_card = true;
         ReleaseSRWLockExclusive(&P.lock);
     } else {
-        c->ctx->lpVtbl->CopyResource(c->ctx, (ID3D11Resource*)c->staging, (ID3D11Resource*)tex);
+        c->ctx->lpVtbl->CopySubresourceRegion(c->ctx, (ID3D11Resource*)c->staging, 0, 0, 0, 0, (ID3D11Resource*)tex, sub, &box);
         D3D11_MAPPED_SUBRESOURCE m;
         if (FAILED(c->ctx->lpVtbl->Map(c->ctx, (ID3D11Resource*)c->staging, 0, D3D11_MAP_READ, 0, &m))) return;
         AcquireSRWLockExclusive(&P.lock);
-        if (!P.cpu || P.cw != c->w || P.ch != c->h) {
-            free(P.cpu);
-            P.cpu = (uint8_t*)malloc((size_t)c->w * (size_t)c->h * 4u);
-            P.cw = P.cpu ? c->w : 0;
-            P.ch = P.cpu ? c->h : 0;
-        }
-        if (P.cpu) {
-            for (int y = 0; y < c->h; ++y) memcpy(P.cpu + (size_t)y * (size_t)c->w * 4u, (const uint8_t*)m.pData + (size_t)y * m.RowPitch, (size_t)c->w * 4u);
-            /* The desktop's alpha is not meant to be seen: opaque */
-            for (size_t i = 3; i < (size_t)c->w * (size_t)c->h * 4u; i += 4) P.cpu[i] = 255;
+        uint8_t* out = cpu_target(w, h);
+        if (out) {
+            for (int y = 0; y < h; ++y) memcpy(out + (size_t)y * (size_t)w * 4u, (const uint8_t*)m.pData + (size_t)y * m.RowPitch, (size_t)w * 4u);
+            if (c->kind == GR_PREVIEW_SCREEN)      /* the desktop's alpha is not meant to be seen: opaque */
+                for (size_t i = 3; i < (size_t)w * (size_t)h * 4u; i += 4) out[i] = 255;
         }
         P.mode = MODE_MEMORY;
         P.on_card = false;
@@ -246,47 +321,234 @@ static void cap_frame(Cap* c, ID3D11Texture2D* tex) {
     delivered(false);
 }
 
+/* A frame in memory (BGRX rows, pitch apart, maybe bottom-up): made opaque and uploaded here, on the
+   capture's thread, so the view only copies it on the card */
+static void cap_pixels(Cap* c, const uint8_t* px, LONG pitch, int w, int h) {
+    if (w < 1 || h < 1) return;
+    const size_t row = (size_t)w * 4u;
+    if (c->on_card) {
+        if (!cap_targets(c, w, h)) return;
+        if (c->rows_cap < row * (size_t)h) {
+            uint8_t* n = (uint8_t*)realloc(c->rows, row * (size_t)h);
+            if (!n) return;
+            c->rows = n;
+            c->rows_cap = row * (size_t)h;
+        }
+        for (int y = 0; y < h; ++y) {
+            const uint32_t* s = (const uint32_t*)(const void*)(px + (ptrdiff_t)y * pitch);
+            uint32_t* d = (uint32_t*)(void*)(c->rows + (size_t)y * row);
+            for (int x = 0; x < w; ++x) d[x] = s[x] | 0xFF000000u;
+        }
+        if (c->keyed->lpVtbl->AcquireSync(c->keyed, 0, 0) != S_OK) { delivered(true); return; }
+        c->ctx->lpVtbl->UpdateSubresource(c->ctx, (ID3D11Resource*)c->shared, 0, NULL, c->rows, (UINT)row, 0);
+        c->keyed->lpVtbl->ReleaseSync(c->keyed, 1);
+        AcquireSRWLockExclusive(&P.lock);
+        P.mode = MODE_CARD;
+        P.on_card = false;                          /* decoded in memory, uploaded by the capture */
+        ReleaseSRWLockExclusive(&P.lock);
+    } else {
+        AcquireSRWLockExclusive(&P.lock);
+        uint8_t* out = cpu_target(w, h);
+        if (out)
+            for (int y = 0; y < h; ++y) {
+                const uint32_t* s = (const uint32_t*)(const void*)(px + (ptrdiff_t)y * pitch);
+                uint32_t* d = (uint32_t*)(void*)(out + (size_t)y * row);
+                for (int x = 0; x < w; ++x) d[x] = s[x] | 0xFF000000u;
+            }
+        P.mode = MODE_MEMORY;
+        P.on_card = false;
+        ReleaseSRWLockExclusive(&P.lock);
+    }
+    delivered(false);
+}
+
+static bool cap_open(Cap* c, int kind, uint64_t ext, const wchar_t* path) {
+    cap_close(c);
+    const wchar_t* why = NULL;
+    bool ok = false;
+    switch (kind) {
+        case GR_PREVIEW_SCREEN:
+            ok = open_screen(c, (HMONITOR)(uintptr_t)ext);
+            break;
+        case GR_PREVIEW_WINDOW:
+            if (open_on_ui(c, false)) ok = (c->wgc = gr_wgc_open(c->dev, (HWND)(uintptr_t)ext, c->frame_ev, &why)) != NULL;
+            break;
+        case GR_PREVIEW_CAMERA:
+            if (open_on_ui(c, true)) ok = (c->cam = gr_video_open(c->dev, path, &why)) != NULL;
+            break;
+        case GR_PREVIEW_VIDEO:
+            if (open_on_ui(c, true)) ok = (c->cam = gr_video_open_file(c->dev, path, &why)) != NULL;
+            break;
+        case GR_PREVIEW_AUDIO:
+            ok = (c->peek = gr_peek_open((GrResKind)(ext & 0xFFFF), path, (uint32_t)(ext >> 32), &why)) != NULL;
+            if (ok && !(c->scope = gr_scope_make(gr_peek_channels(c->peek), gr_peek_rate(c->peek)))) { ok = false; why = L"Not enough memory for its history"; }
+            if (ok) {
+                AcquireSRWLockExclusive(&P.lock);
+                wcsncpy(P.info, gr_peek_format(c->peek), 95);
+                P.info[95] = 0;
+                P.scope = c->scope;
+                ReleaseSRWLockExclusive(&P.lock);
+            }
+            break;
+        default: break;
+    }
+    if (!ok) {
+        if (why) set_status(why);
+        cap_close(c);
+        return false;
+    }
+    c->kind = kind;
+    set_status(NULL);
+    return true;
+}
+
+static void screen_step(Cap* c) {
+    DXGI_OUTDUPL_FRAME_INFO fi;
+    IDXGIResource* res = NULL;
+    const HRESULT hr = c->dup->lpVtbl->AcquireNextFrame(c->dup, 100, &fi, &res);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) return;
+    if (FAILED(hr)) {                     /* the mode changed, the secure desktop came up...: open it again */
+        c->gen = -1;
+        WaitForSingleObject(P.wake, 100);
+        return;
+    }
+    /* Only a new image counts (the mouse moving alone brings none) */
+    if (fi.LastPresentTime.QuadPart || c->first) {
+        ID3D11Texture2D* tex = NULL;
+        if (SUCCEEDED(res->lpVtbl->QueryInterface(res, &kIidTex2D, (void**)&tex))) {
+            D3D11_TEXTURE2D_DESC d;
+            tex->lpVtbl->GetDesc(tex, &d);
+            cap_texture(c, tex, 0, (int)d.Width, (int)d.Height);
+            tex->lpVtbl->Release(tex);
+            c->first = false;
+        }
+    }
+    res->lpVtbl->Release(res);
+    c->dup->lpVtbl->ReleaseFrame(c->dup);
+}
+
+static void window_step(Cap* c, HWND hwnd) {
+    const HANDLE evs[2] = { c->frame_ev, P.wake };
+    const DWORD r = WaitForMultipleObjects(2, evs, FALSE, 500);
+    if (r == WAIT_OBJECT_0) {
+        int w = 0, h = 0;
+        ID3D11Texture2D* tex = gr_wgc_frame(c->wgc, &w, &h);
+        if (tex) { cap_texture(c, tex, 0, w, h); c->first = false; }
+        gr_wgc_done(c->wgc);
+        if (!P.status[0]) return;
+        set_status(NULL);
+    } else if (r == WAIT_TIMEOUT) {
+        if (!IsWindow(hwnd)) { set_status(L"The window was closed"); c->failed = c->gen; cap_close(c); }
+        else if (c->first && IsIconic(hwnd)) set_status(L"The window is minimized: it shows when it is restored");
+    }
+}
+
+static void video_step(Cap* c) {
+    GrVideoFrame f;
+    bool gone = false;
+    if (gr_video_read(c->cam, &f, &gone)) {
+        /* A file is shown at its own pace: each frame waits for its time */
+        if (c->kind == GR_PREVIEW_VIDEO) {
+            const double due = (double)f.time / 10000.0;
+            double wait = due - (gr_clock_ms() - c->base);
+            /* A new run, a jump ahead, or far behind (the machine was busy): its clock starts again here */
+            if (f.restart || wait > 1000.0 || wait < -250.0) { c->base = gr_clock_ms() - due; wait = 0.0; }
+            if (wait > 1.0 && WaitForSingleObject(P.wake, (DWORD)wait) == WAIT_OBJECT_0) {
+                gr_video_done(c->cam);
+                SetEvent(P.wake);                       /* the loop sees what changed */
+                return;
+            }
+        }
+        if (f.tex) cap_texture(c, f.tex, f.sub, f.w, f.h);
+        else cap_pixels(c, f.pixels, f.pitch, f.w, f.h);
+        if (c->first) {
+            c->first = false;
+            AcquireSRWLockExclusive(&P.lock);
+            wcsncpy(P.info, gr_video_mode(c->cam), 95);
+            P.info[95] = 0;
+            ReleaseSRWLockExclusive(&P.lock);
+        }
+    }
+    gr_video_done(c->cam);
+    if (gone) {                          /* unplugged, or taken by another program: tried again soon */
+        set_status(c->kind == GR_PREVIEW_VIDEO ? L"This video stopped decoding" : L"The camera stopped (unplugged, or taken by another program)");
+        c->gen = -1;
+        WaitForSingleObject(P.wake, 1000);
+    }
+}
+
+static void audio_step(Cap* c) {
+    WaitForSingleObject(P.wake, 10);                    /* WASAPI's own period */
+    if (!c->peek) return;
+    if (gr_peek_pump(c->peek, c->scope) < 0) {
+        set_status(L"The device stopped");
+        c->gen = -1;
+        WaitForSingleObject(P.wake, 1000);
+        return;
+    }
+    /* The view scrolls with it: told at most about 60 times a second, and only once until it has drawn */
+    const double now = gr_clock_ms();
+    if (now - c->posted >= 16.0 && !InterlockedExchange(&P.fresh, 1)) {
+        c->posted = now;
+        gr_event_post(P.topic, GR_PREVIEW_PICTURE, (uint64_t)P.gen, NULL);
+    }
+}
+
+static bool is_live(int kind) {
+    return kind == GR_PREVIEW_SCREEN || kind == GR_PREVIEW_WINDOW || kind == GR_PREVIEW_CAMERA || kind == GR_PREVIEW_VIDEO || kind == GR_PREVIEW_AUDIO;
+}
+
 static DWORD WINAPI capture_main(void* arg) {
     (void)arg;
+    const HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);     /* the window capture's runtime, the camera */
     Cap c;
     memset(&c, 0, sizeof c);
+    c.gen = c.failed = -1;
+    c.frame_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     while (!P.stop) {
         AcquireSRWLockShared(&P.lock);
-        const bool want = P.src.kind == GR_PREVIEW_SCREEN && P.watchers > 0;
-        const HMONITOR mon = (HMONITOR)(uintptr_t)P.src.ext;
+        const int kind = P.src.kind;
+        const bool live = is_live(kind) && P.watchers > 0;
+        const uint64_t ext = P.src.ext;
+        wchar_t path[MAX_PATH];
+        wcscpy(path, P.src.path);
         const LONG gen = P.gen;
-        const bool luid_moved = c.dev && P.have_luid && (c.on_card != (P.ui_luid.LowPart == c.luid.LowPart && P.ui_luid.HighPart == c.luid.HighPart));
+        /* The view moved to another card: frames are handed over differently */
+        const bool moved = c.dev && P.have_luid && c.on_card != same_luid(P.ui_luid, c.luid) && kind != GR_PREVIEW_CAMERA;
         ReleaseSRWLockShared(&P.lock);
-        if (!want) {
-            if (c.dev) cap_close(&c);
+        if (!live) {
+            if (c.dev || c.kind) cap_close(&c);
+            c.gen = -1;
             WaitForSingleObject(P.wake, INFINITE);
             continue;
         }
-        if (!c.dup || c.gen != gen || c.mon != mon || luid_moved) {
-            c.gen = gen;
-            if (!cap_open(&c, mon)) { WaitForSingleObject(P.wake, 500); continue; }
-        }
-        DXGI_OUTDUPL_FRAME_INFO fi;
-        IDXGIResource* res = NULL;
-        const HRESULT hr = c.dup->lpVtbl->AcquireNextFrame(c.dup, 100, &fi, &res);
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT) continue;
-        if (FAILED(hr)) {                 /* the mode changed, the secure desktop came up...: open it again */
-            if (c.dup) { c.dup->lpVtbl->Release(c.dup); c.dup = NULL; }
-            WaitForSingleObject(P.wake, 100);
+        /* A source that couldn't be opened: a window again only when another source comes (it won't come
+           back), a screen or a camera tried again every second (the secure desktop, a cable) */
+        if (c.failed == gen) {
+            if (kind == GR_PREVIEW_WINDOW) { WaitForSingleObject(P.wake, INFINITE); continue; }
+            WaitForSingleObject(P.wake, 1000);
+            c.failed = -1;
             continue;
         }
-        /* Only a new image counts (the mouse moving alone brings none) */
-        if (fi.LastPresentTime.QuadPart || c.first) {
-            ID3D11Texture2D* tex = NULL;
-            if (SUCCEEDED(res->lpVtbl->QueryInterface(res, &kIidTex2D, (void**)&tex))) { cap_frame(&c, tex); tex->lpVtbl->Release(tex); c.first = false; }
+        if (!c.kind || c.gen != gen || moved) {
+            c.gen = gen;
+            if (!cap_open(&c, kind, ext, path)) { c.failed = gen; continue; }
         }
-        res->lpVtbl->Release(res);
-        c.dup->lpVtbl->ReleaseFrame(c.dup);
+        switch (c.kind) {
+            case GR_PREVIEW_SCREEN: screen_step(&c); break;
+            case GR_PREVIEW_WINDOW: window_step(&c, (HWND)(uintptr_t)ext); break;
+            case GR_PREVIEW_CAMERA:
+            case GR_PREVIEW_VIDEO:  video_step(&c); break;
+            case GR_PREVIEW_AUDIO:  audio_step(&c); break;
+            default: break;
+        }
     }
     cap_close(&c);
+    free(c.rows);
+    if (c.frame_ev) CloseHandle(c.frame_ev);
+    if (SUCCEEDED(com)) CoUninitialize();
     return 0;
 }
-
 /* ---- Image files --------------------------------------------------------------------------------- */
 
 typedef struct ImageJob { LONG gen; wchar_t path[MAX_PATH]; } ImageJob;
@@ -448,6 +710,16 @@ void gr_preview_stop(void) {
 
 uint32_t gr_preview_topic(void) { return P.topic; }
 
+void gr_preview_heard(void) { InterlockedExchange(&P.fresh, 0); }
+
+const GrScope* gr_preview_scope_lock(void) {
+    InterlockedExchange(&P.fresh, 0);
+    AcquireSRWLockShared(&P.lock);
+    return P.scope;
+}
+
+void gr_preview_scope_unlock(void) { ReleaseSRWLockShared(&P.lock); }
+
 void gr_preview_show(const GrPreviewSource* s) {
     AcquireSRWLockExclusive(&P.lock);
     P.src = *s;
@@ -455,6 +727,7 @@ void gr_preview_show(const GrPreviewSource* s) {
     const LONG gen = ++P.gen;
     P.mode = MODE_NONE;
     P.status[0] = 0;
+    P.info[0] = 0;
     P.frames = P.skipped = P.fps_frames = 0;
     P.fps = 0.0;
     P.fps_t0 = gr_clock_ticks();
@@ -493,6 +766,7 @@ void gr_preview_stats(GrPreviewStats* out) {
     out->skipped = P.skipped;
     out->on_card = P.on_card;
     wcscpy(out->status, P.status);
+    wcscpy(out->info, P.info);
     ReleaseSRWLockShared(&P.lock);
 }
 

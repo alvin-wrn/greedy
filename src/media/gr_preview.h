@@ -1,7 +1,8 @@
 #ifndef GR_PREVIEW_H
 #define GR_PREVIEW_H
 
-/* What the preview shows, apart from how it is shown: a source (a screen, an image file, a bus...) and,
+/* What the preview shows, apart from how it is shown: a source (a screen, a window, a camera, an image
+   file, a bus...) and,
    for those that have one, its picture, kept current.
 
    - Screens are captured on a thread of their own with the system's desktop duplication, on a device of
@@ -9,19 +10,28 @@
      When that card is also the one that draws Greedy, the picture goes from capture to view on the card
      (a shared texture, handed over with a keyed mutex): nothing crosses through memory. Otherwise it is
      read back once and uploaded (and the stats say so).
+   - Windows are captured with Windows.Graphics.Capture (covered or partly off screen too), on the card
+     that draws Greedy, handed over the same way.
+   - Cameras are read with Media Foundation, decoded and converted on that card when it can; otherwise in
+     memory, then uploaded by the capture thread (never by the view).
    - Image files are decoded on a worker (any format Windows reads), at most 8192 pixels a side.
    - Everything is made only while a view watches; a source that is replaced stops at once.
    The view gets the latest picture on its own device, with mip levels, ready to be shrunk smoothly. */
 
 #include "base/gr_res.h"
 #include "gfx/gr_device.h"
+#include "media/gr_scope.h"
 
 typedef enum GrPreviewKind {
     GR_PREVIEW_NONE,
     GR_PREVIEW_SCREEN,          /* ext: its HMONITOR */
     GR_PREVIEW_IMAGE,           /* path */
     GR_PREVIEW_BUS,             /* ext: the bus number */
-    GR_PREVIEW_OTHER,           /* known, not shown yet (windows, cameras, audio, video files...) */
+    GR_PREVIEW_WINDOW,          /* ext: its HWND */
+    GR_PREVIEW_CAMERA,          /* path: its symbolic link */
+    GR_PREVIEW_VIDEO,           /* path: a video file (picture only, looped) */
+    GR_PREVIEW_AUDIO,           /* ext: its GrResKind | a program's pid << 32, path: its resource key */
+    GR_PREVIEW_OTHER,           /* known, not shown yet (ASIO drivers, audio files) */
 } GrPreviewKind;
 
 typedef struct GrPreviewSource {
@@ -39,6 +49,7 @@ typedef struct GrPreviewStats {
     uint64_t frames, skipped;   /* skipped: the view had not taken the last one yet */
     bool     on_card;           /* from capture to view without going through memory */
     wchar_t  status[96];        /* what went wrong, if anything */
+    wchar_t  info[96];          /* how the source delivers: a camera's mode */
 } GrPreviewStats;
 
 enum { GR_PREVIEW_SOURCE = 1, GR_PREVIEW_PICTURE = 2 };   /* the topic's a: the source changed, a new picture */
@@ -54,5 +65,11 @@ ID3D11ShaderResourceView* gr_preview_picture(GrDevice* d, int* w, int* h);
 void     gr_preview_use_device(GrDevice* d);             /* the drawing device: image files become textures on it as they load */
 void     gr_preview_device_lost(void);                    /* lets go of everything on the drawing device */
 void     gr_preview_stats(GrPreviewStats* out);
+/* An audio source's history (NULL if none): valid until the unlock, which must come soon (one frame) */
+/* The view got a picture event: the next one may come (call it on receipt, drawn or not, so a hidden or
+   covered window doesn't stop the events for good) */
+void     gr_preview_heard(void);
+const GrScope* gr_preview_scope_lock(void);
+void     gr_preview_scope_unlock(void);
 
 #endif
