@@ -17,6 +17,7 @@ typedef struct GrHw {
     GrDisplayList displays;
     GrMedia       media;            /* empty until the worker finishes */
     bool          media_ready;
+    bool          media_pending;  /* asked for, the worker is on it */
     double        ms_cpu, ms_sys, ms_gpus, ms_displays;
 } GrHw;
 
@@ -25,9 +26,11 @@ void gr_hw_free(GrHw* hw);
 void gr_hw_refresh_displays(GrHw* hw);
 void gr_hw_refresh_power(GrHw* hw);
 
-/* Video hardware on a worker; when done, `msg` is posted to `notify` with the result in lParam:
-   hand it to gr_hw_take_media on the window's thread */
-bool gr_hw_detect_media_async(const GrHw* hw, HWND notify, UINT msg);
+/* Video hardware on a worker, the first time something needs it (it opens a device on every card,
+   which wakes a sleeping discrete card: not something to do at start-up). When done, `msg` is posted to
+   `notify` with the result in lParam: hand it to gr_hw_take_media on the window's thread. Asking again
+   while it runs or after it finished does nothing. */
+bool gr_hw_need_media(GrHw* hw, HWND notify, UINT msg);
 void gr_hw_take_media(GrHw* hw, LPARAM result);
 
 /* The card that drives this screen: the interface is drawn there, so nothing crosses between cards

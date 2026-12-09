@@ -10,7 +10,7 @@
 
 typedef struct GrSwap {
     IDXGISwapChain2*        sc;
-    ID3D11RenderTargetView* rtv;
+    ID3D11Texture2D*        back;        /* the buffer the next frame goes into */
     HANDLE                  waitable;    /* signalled when a new frame can start without queueing */
     int                     w, h;
     bool                    occluded;    /* nothing of it can be seen */

@@ -47,7 +47,8 @@ static void media_job(void* p) {
     }
 }
 
-bool gr_hw_detect_media_async(const GrHw* hw, HWND notify, UINT msg) {
+bool gr_hw_need_media(GrHw* hw, HWND notify, UINT msg) {
+    if (hw->media_ready || hw->media_pending) return true;
     MediaJob* j = (MediaJob*)calloc(1, sizeof *j);
     if (!j) return false;
     j->notify = notify;
@@ -57,6 +58,7 @@ bool gr_hw_detect_media_async(const GrHw* hw, HWND notify, UINT msg) {
     if (!j->gpus.gpu) { free(j); return false; }
     memcpy(j->gpus.gpu, hw->gpus.gpu, (size_t)hw->gpus.count * sizeof(GrGpu));
     if (!gr_jobs_run(media_job, j)) { free(j->gpus.gpu); free(j); return false; }
+    hw->media_pending = true;
     return true;
 }
 
@@ -66,6 +68,7 @@ void gr_hw_take_media(GrHw* hw, LPARAM result) {
     gr_media_free(&hw->media);
     hw->media = j->media;                /* the GPU indices match: the list is the same */
     hw->media_ready = true;
+    hw->media_pending = false;
     for (int k = 0; hw->media.level && k < hw->media.gpu_count && k < hw->gpus.count; ++k) hw->gpus.gpu[k].level = hw->media.level[k];
     gr_gpu_free(&j->gpus);
     free(j);

@@ -21,7 +21,7 @@ void gr_statusbar_draw(const GrStatusbar* s, GrUi* ui, GrRectF r) {
     const int n = GR_MIN(s->count, 64);
     float total = pad * 2.0f;
     int visible = 0;
-    for (int i = 0; i < n; ++i) { shown[i] = true; total += item_width(&s->items[i], f, ui); visible++; }
+    for (int i = 0; i < n; ++i) { if (!s->items[i].text[0]) continue; shown[i] = true; total += item_width(&s->items[i], f, ui); visible++; }
     total += gap * (float)GR_MAX(visible - 1, 0);
     while (total > r.w && visible > 0) {
         int worst = -1;

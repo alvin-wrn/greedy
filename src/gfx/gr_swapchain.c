@@ -3,12 +3,9 @@
 
 #define SWAP_FLAGS DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
 
-static bool make_rtv(GrSwap* s, GrDevice* d) {
-    ID3D11Texture2D* bb = NULL;
-    if (FAILED(s->sc->lpVtbl->GetBuffer(s->sc, 0, &IID_ID3D11Texture2D, (void**)&bb))) return false;
-    HRESULT hr = d->dev->lpVtbl->CreateRenderTargetView(d->dev, (ID3D11Resource*)bb, NULL, &s->rtv);
-    GR_RELEASE(bb);
-    return SUCCEEDED(hr);
+/* With the flip model, buffer 0 always stands for the buffer being drawn: Direct3D 11 rotates it */
+static bool get_back(GrSwap* s) {
+    return SUCCEEDED(s->sc->lpVtbl->GetBuffer(s->sc, 0, &IID_ID3D11Texture2D, (void**)&s->back));
 }
 
 bool gr_swap_create(GrSwap* s, GrDevice* d, HWND hwnd, int w, int h) {
@@ -35,7 +32,7 @@ bool gr_swap_create(GrSwap* s, GrDevice* d, HWND hwnd, int w, int h) {
     d->factory->lpVtbl->MakeWindowAssociation(d->factory, hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
     s->w = (int)sd.Width;
     s->h = (int)sd.Height;
-    if (!make_rtv(s, d)) { gr_swap_destroy(s); return false; }
+    if (!get_back(s)) { gr_swap_destroy(s); return false; }
     return true;
 }
 
@@ -43,11 +40,12 @@ bool gr_swap_resize(GrSwap* s, GrDevice* d, int w, int h) {
     if (!s->sc || w <= 0 || h <= 0) return false;
     if (w == s->w && h == s->h) return true;
     d->ctx->lpVtbl->OMSetRenderTargets(d->ctx, 0, NULL, NULL);
-    GR_RELEASE(s->rtv);
+    d->ctx->lpVtbl->Flush(d->ctx);
+    GR_RELEASE(s->back);
     if (FAILED(s->sc->lpVtbl->ResizeBuffers(s->sc, 0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, SWAP_FLAGS))) return false;
     s->w = w;
     s->h = h;
-    return make_rtv(s, d);
+    return get_back(s);
 }
 
 HRESULT gr_swap_present(GrSwap* s, const RECT* dirty, int n) {
@@ -60,7 +58,7 @@ HRESULT gr_swap_present(GrSwap* s, const RECT* dirty, int n) {
 }
 
 void gr_swap_destroy(GrSwap* s) {
-    GR_RELEASE(s->rtv);
+    GR_RELEASE(s->back);
     GR_RELEASE(s->sc);
     if (s->waitable) CloseHandle(s->waitable);
     memset(s, 0, sizeof(*s));

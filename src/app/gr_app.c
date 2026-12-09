@@ -34,6 +34,8 @@ typedef struct App {
     GrSwap        swap;
     bool          frame_token;          /* the swap chain's waitable was taken and not yet used */
     bool          full_present;         /* the next present must cover everything */
+    int           stale_buffers;        /* swap chain buffers that don't hold the last image yet */
+    GrRectI       prev_damage;          /* what the frame before changed: the other buffer lacks it */
     GrCanvas*     canvas;
     GrFonts*      fonts;
     GrIcons*      icons;
@@ -53,6 +55,7 @@ typedef struct App {
     /* measurements */
     uint64_t      frames;
     double        cpu_ms_last, cpu_ms_sum, cpu_ms_max;
+    double        redrawn_last, redrawn_sum;  /* share of the window drawn again */
 } App;
 
 static App g_app;
@@ -77,6 +80,7 @@ static void invalidate(App* a, GrRectI r) {
 static void invalidate_all(App* a) {
     a->damage = (GrRectI){ 0, 0, a->w, a->h };
     a->full_present = true;
+    a->stale_buffers = 2;
 }
 
 static GrRectI titlebar_rect(const App* a) { return (GrRectI){ 0, 0, a->w, (int)ceilf(GR_TITLEBAR_DIP * scale_of(a)) + 1 }; }
@@ -152,7 +156,7 @@ static void update_status(App* a) {
             }
         swprintf(t, GR_COUNT(t), L"HW encode %ls", list[0] ? list : L"none");
     } else {
-        swprintf(t, GR_COUNT(t), L"HW video\x2026");
+        t[0] = 0;                              /* not asked for yet: nothing to show */
     }
     set_item(a, ITEM_VIDEO, GR_STATUS_LEFT, 7, 0, t);
 
@@ -160,7 +164,7 @@ static void update_status(App* a) {
     set_item(a, ITEM_RAM, GR_STATUS_LEFT, 8, 0, t);
 
     /* Right side, from the edge inwards */
-    if (a->frames) swprintf(t, GR_COUNT(t), L"Frame %.2f ms", a->cpu_ms_last);
+    if (a->frames) swprintf(t, GR_COUNT(t), L"Frame %.2f ms \x00B7 %.0f%% redrawn", a->cpu_ms_last, a->redrawn_last * 100.0);
     else           swprintf(t, GR_COUNT(t), L"Frame \x2013");
     set_item(a, ITEM_FRAME, GR_STATUS_RIGHT, 1, 0, t);
 
@@ -273,29 +277,42 @@ static void render(App* a) {
     a->title.title = L"Greedy";
     a->title.maximized = gr_frame_maximized(a->hwnd);
     bool moving = false;
+    const GrRectI damage = a->damage;
     for (int pass = 0; pass < 2; ++pass) {     /* a second pass only if the atlas had to be emptied */
-        gr_canvas_begin(a->canvas, a->w, a->h);
+        gr_canvas_begin(a->canvas, a->w, a->h, damage, GR_C_BG);
+        GrCanvas* c = a->canvas;
         gr_titlebar_layout(&a->title, &ui, (float)a->w);
-        moving = gr_titlebar_draw(&a->title, &ui);
         const float sh = gr_statusbar_height(&ui);
-        GrRectF work = { 0.0f, a->title.height, (float)a->w, (float)a->h - a->title.height - sh };
-        gr_canvas_rect(a->canvas, work, GR_C_BG, 0.0f);
-        draw_empty_state(a, &ui, work);
-        gr_statusbar_draw(&a->status, &ui, (GrRectF){ 0.0f, (float)a->h - sh, (float)a->w, sh });
-        if (gr_canvas_end(a->canvas, &a->dev, a->swap.rtv, GR_C_BG)) break;
+        const GrRectF bar = { 0.0f, 0.0f, (float)a->w, a->title.height };
+        const GrRectF work = { 0.0f, a->title.height, (float)a->w, (float)a->h - a->title.height - sh };
+        const GrRectF status = { 0.0f, (float)a->h - sh, (float)a->w, sh };
+        /* Each part is built only if it is in the damaged area; the canvas drops whatever else is unseen */
+        if (gr_canvas_visible(c, bar))    moving = gr_titlebar_draw(&a->title, &ui);
+        if (gr_canvas_visible(c, work))   draw_empty_state(a, &ui, work);
+        if (gr_canvas_visible(c, status)) gr_statusbar_draw(&a->status, &ui, status);
+        if (gr_canvas_end(c, &a->dev)) break;
     }
+    /* The buffer being drawn last held the image of two frames ago: it lacks this frame's changes and
+       the previous frame's. Only those are copied; the compositor is told only about this frame's. */
+    const GrRectI all = { 0, 0, a->w, a->h };
+    const GrRectI drawn = gr_recti_empty(damage) || a->full_present ? all : damage;
+    const GrRectI copy = a->stale_buffers > 0 ? all : gr_recti_union(drawn, a->prev_damage);
+    gr_canvas_copy(a->canvas, &a->dev, a->swap.back, copy);
     const double cpu_ms = gr_clock_ticks_ms(gr_clock_ticks() - t0);
 
-    RECT dirty = { a->damage.x0, a->damage.y0, a->damage.x1, a->damage.y1 };
-    const bool partial = !a->full_present && !gr_recti_empty(a->damage);
+    RECT dirty = { drawn.x0, drawn.y0, drawn.x1, drawn.y1 };
+    const bool partial = !a->full_present;
     HRESULT hr = gr_swap_present(&a->swap, partial ? &dirty : NULL, partial ? 1 : 0);
     a->frame_token = false;
     a->full_present = false;
+    if (a->stale_buffers > 0) a->stale_buffers--;
+    a->prev_damage = drawn;
     a->damage = (GrRectI){ 0, 0, 0, 0 };
     a->animating = moving;
     a->anim_area = moving ? buttons_rect(a) : (GrRectI){ 0, 0, 0, 0 };
     if (moving) invalidate(a, a->anim_area);
-
+    a->redrawn_last = (double)(drawn.x1 - drawn.x0) * (double)(drawn.y1 - drawn.y0) / ((double)a->w * (double)a->h);
+    a->redrawn_sum += a->redrawn_last;
     a->frames++;
     a->cpu_ms_last = cpu_ms;
     a->cpu_ms_sum += cpu_ms;
@@ -597,7 +614,6 @@ int gr_app_run(HINSTANCE inst, int show) {
     a->w = rc.right;
     a->h = rc.bottom;
     gpu_up(a);
-    gr_hw_detect_media_async(&a->hw, a->hwnd, WM_GR_MEDIA);
     a->power[0] = RegisterPowerSettingNotification(a->hwnd, &kAcDc, DEVICE_NOTIFY_WINDOW_HANDLE);
     a->power[1] = RegisterPowerSettingNotification(a->hwnd, &kSaver, DEVICE_NOTIFY_WINDOW_HANDLE);
     a->power[2] = RegisterPowerSettingNotification(a->hwnd, &kBatt, DEVICE_NOTIFY_WINDOW_HANDLE);
@@ -628,8 +644,8 @@ int gr_app_run(HINSTANCE inst, int show) {
     }
 done:
     if (a->frames)
-        gr_log("Frames   %llu drawn, CPU %.3f ms on average, %.3f ms at most", (unsigned long long)a->frames,
-               a->cpu_ms_sum / (double)a->frames, a->cpu_ms_max);
+        gr_log("Frames   %llu drawn, CPU %.3f ms on average, %.3f ms at most; %.1f%% of the window redrawn on average",
+               (unsigned long long)a->frames, a->cpu_ms_sum / (double)a->frames, a->cpu_ms_max, a->redrawn_sum * 100.0 / (double)a->frames);
     for (int i = 0; i < 3; ++i) if (a->power[i]) UnregisterPowerSettingNotification(a->power[i]);
     gr_jobs_stop();
     gpu_down(a);

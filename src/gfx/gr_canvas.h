@@ -4,7 +4,11 @@
 /* The 2D renderer of the interface. Everything is an instanced quad shaded on the GPU: rounded
    rectangles with borders and lines are exact distance fields (sharp at any scale, no tessellation),
    glyphs and icons come from the atlas. A frame is one upload and one draw per clip change, so tens of
-   thousands of shapes cost about what a few do. Nothing has a fixed limit: the buffers grow. */
+   thousands of shapes cost about what a few do. Nothing has a fixed limit: the buffers grow.
+
+   Only what changed is drawn again. The canvas keeps the last image in its own surface; a frame names
+   the damaged area, shapes outside it (or outside the clip) are dropped before they reach the GPU, and
+   the GPU only touches pixels inside it. The finished area is then copied to the window's buffer. */
 
 #include "gfx/gr_atlas.h"
 #include "gfx/gr_device.h"
@@ -17,14 +21,19 @@ bool      gr_canvas_bind(GrCanvas* c, GrDevice* d);  /* its GPU objects on this 
 void      gr_canvas_unbind(GrCanvas* c);
 GrAtlas*  gr_canvas_atlas(GrCanvas* c);
 
-void gr_canvas_begin(GrCanvas* c, int w, int h);
+/* damage: the area to draw again (empty = all of it), filled with clear first */
+void gr_canvas_begin(GrCanvas* c, int w, int h, GrRectI damage, GrColor clear);
+bool gr_canvas_visible(const GrCanvas* c, GrRectF r);   /* would anything of r be drawn? skip building it if not */
 void gr_canvas_clip(GrCanvas* c, GrRectI clip);       /* until the next clip; an empty rect = all */
 void gr_canvas_rect(GrCanvas* c, GrRectF r, GrColor fill, float radius);
 void gr_canvas_frame(GrCanvas* c, GrRectF r, GrColor fill, float radius, float border, GrColor border_color);
 void gr_canvas_line(GrCanvas* c, float x0, float y0, float x1, float y1, float width, GrColor color);
 void gr_canvas_mask(GrCanvas* c, int x, int y, GrAtlasSlot s, GrColor color);   /* an atlas piece, pixel for pixel */
-/* Draws it all. False: the atlas was emptied during the frame, so draw the frame again. */
-bool gr_canvas_end(GrCanvas* c, GrDevice* d, ID3D11RenderTargetView* rtv, GrColor clear);
-size_t gr_canvas_shapes(const GrCanvas* c);           /* shapes of the last frame */
+/* Draws the frame into the canvas' surface. False: the atlas was emptied meanwhile: draw the frame again. */
+bool gr_canvas_end(GrCanvas* c, GrDevice* d);
+/* Copies an area of the surface into a texture of the same size (the window's back buffer) */
+void gr_canvas_copy(GrCanvas* c, GrDevice* d, ID3D11Texture2D* dst, GrRectI area);
+size_t gr_canvas_shapes(const GrCanvas* c);           /* shapes drawn in the last frame */
+size_t gr_canvas_culled(const GrCanvas* c);           /* shapes dropped in it as unseen */
 
 #endif

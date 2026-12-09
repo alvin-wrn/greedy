@@ -9,7 +9,7 @@
 typedef enum GrStatusSide { GR_STATUS_LEFT, GR_STATUS_RIGHT } GrStatusSide;
 
 typedef struct GrStatusItem {
-    wchar_t      text[160];
+    wchar_t      text[160];      /* empty: left out */
     GrStatusSide side;
     int          priority;      /* lower stays longer */
     GrColor      dot;           /* a coloured dot before the text; 0 = none */
