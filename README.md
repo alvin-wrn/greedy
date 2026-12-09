@@ -74,7 +74,7 @@ Everything below the interface is a set of services with no interface of their o
 | Tab | Sections |
 |---|---|
 | ASIO | Greedy's buses (made and edited here) and every ASIO driver installed, 64- and 32-bit |
-| Audio | Inputs, outputs, system loopbacks (what each output plays) and app loopbacks (what each application plays) |
+| Audio | Inputs, outputs, system loopbacks (what each output plays) and app loopbacks (what each application plays), with background apps (tray apps, helpers: no window on the taskbar) apart from open ones |
 | Video | Screens, windows, cameras |
 
 Sections fold, a search field filters every list, and the system's defaults are marked.

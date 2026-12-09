@@ -183,6 +183,25 @@ static bool process_path(DWORD pid, wchar_t* out, DWORD cap) {
     return ok != 0;
 }
 
+/* Which programs are open: the executables (as hashes of their lowercased paths) that have a window on
+   the taskbar. Audio sessions of any other program are background ones (tray apps, helpers). By path, not
+   process: a browser plays from a child process without windows, and it is still the open browser. */
+static uint64_t g_open[512], g_opening[512];
+static int      g_open_count, g_opening_count;
+static uint64_t g_open_sum;
+
+static uint64_t path_hash(const wchar_t* path) {
+    uint64_t h = 1469598103934665603ull;
+    for (; *path; ++path) { h ^= (uint64_t)towlower(*path); h *= 1099511628211ull; }
+    return h;
+}
+
+static bool is_open(const wchar_t* path) {
+    const uint64_t h = path_hash(path);
+    for (int i = 0; i < g_open_count; ++i) if (g_open[i] == h) return true;
+    return false;
+}
+
 /* ---- Audio endpoints ----------------------------------------------------------------------------- */
 
 static void release_sessions(void) {
@@ -337,6 +356,7 @@ static void sync_apps(void* arg) {
                     const wchar_t* b = wcsrchr(path, L'\\');
                     swprintf(r->detail, GR_COUNT(r->detail), L"%ls \x00B7 process %lu", b ? b + 1 : path, (unsigned long)pid);
                     if (!D.process_loopback) r->state |= GR_APP_NO_CAPTURE;
+                    if (!is_open(path)) r->state |= GR_APP_BACKGROUND;
                 }
                 if (k < count && st == AudioSessionStateActive) { apps[k].state |= GR_APP_PLAYING; apps[k].ext = pid; }
             }
@@ -474,7 +494,6 @@ static void sync_displays(void* arg) {
 /* The windows listed now: only news about these (or a new top-level window) means reading again */
 static HWND g_listed[2048], g_listing[2048];
 static int g_listed_count, g_listing_count;
-
 static bool listed(HWND h) {
     for (int i = 0; i < g_listed_count; ++i) if (g_listed[i] == h) return true;
     return false;
@@ -504,7 +523,13 @@ static BOOL CALLBACK each_window(HWND h, LPARAM lp) {
     swprintf(r.key, GR_COUNT(r.key), L"hwnd:%llX", (unsigned long long)(uintptr_t)h);
     if (g_listing_count < (int)GR_COUNT(g_listing)) g_listing[g_listing_count++] = h;
     wchar_t path[MAX_PATH];
-    if (process_path(pid, path, MAX_PATH)) app_name(path, r.detail, GR_COUNT(r.detail));
+    if (process_path(pid, path, MAX_PATH)) {
+        app_name(path, r.detail, GR_COUNT(r.detail));
+        const uint64_t ph = path_hash(path);
+        int k = 0;
+        while (k < g_opening_count && g_opening[k] != ph) ++k;
+        if (k == g_opening_count && g_opening_count < (int)GR_COUNT(g_opening)) g_opening[g_opening_count++] = ph;
+    }
     gr_res_publish(&r);
     return TRUE;
 }
@@ -512,11 +537,18 @@ static BOOL CALLBACK each_window(HWND h, LPARAM lp) {
 static void sync_windows(void* arg) {
     (void)arg;
     g_listing_count = 0;
+    g_opening_count = 0;
     gr_res_begin(GR_RES_WINDOW);
     EnumWindows(each_window, 0);
     gr_res_end(GR_RES_WINDOW);
     memcpy(g_listed, g_listing, (size_t)g_listing_count * sizeof(HWND));
     g_listed_count = g_listing_count;
+    /* The set of open programs changed (order aside): what the apps play is sorted again */
+    uint64_t sum = (uint64_t)g_opening_count * 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < g_opening_count; ++i) sum += g_opening[i] * 0xBF58476D1CE4E5B9ull ^ (g_opening[i] >> 31);
+    memcpy(g_open, g_opening, (size_t)g_opening_count * sizeof(uint64_t));
+    g_open_count = g_opening_count;
+    if (sum != g_open_sum) { g_open_sum = sum; request(GR_DEV_APPS); }
 }
 
 static void sync_cameras(void* arg) {

@@ -18,17 +18,19 @@ enum { HIT_SEARCH = 1, HIT_SCROLL, HIT_NEW_BUS, HIT_ED_SCROLL, HIT_ED_NAME, HIT_
 enum { KIND_TAB = 1, KIND_SECTION, KIND_ROW, KIND_PROGS, KIND_FMT, KIND_BUFMODE, KIND_NAMES, KIND_TIMING, KIND_PRIO, KIND_ACCESS, KIND_APP };
 enum { TAB_ASIO, TAB_AUDIO, TAB_VIDEO, TABS };
 
-typedef struct Section { GrResKind kind; const wchar_t* title; GrIconId icon; int tab; } Section;
+/* A section lists one kind of resource; need and refuse pick among them by state (all, if both are 0) */
+typedef struct Section { GrResKind kind; const wchar_t* title; GrIconId icon; int tab; uint32_t need, refuse; int id; } Section;
 static const Section kSections[] = {
-    { GR_RES_ASIO_BUS,       L"GREEDY BUSES",       GR_ICON_BUS,      TAB_ASIO },
-    { GR_RES_ASIO,           L"ASIO DRIVERS",       GR_ICON_BUS,      TAB_ASIO },
-    { GR_RES_AUDIO_IN,       L"INPUTS",             GR_ICON_MIC,      TAB_AUDIO },
-    { GR_RES_AUDIO_OUT,      L"OUTPUTS",            GR_ICON_SPEAKER,  TAB_AUDIO },
-    { GR_RES_AUDIO_LOOPBACK, L"SYSTEM LOOPBACKS",  GR_ICON_LOOPBACK, TAB_AUDIO },
-    { GR_RES_APP_LOOPBACK,   L"APP LOOPBACKS",      GR_ICON_LOOPBACK, TAB_AUDIO },
-    { GR_RES_DISPLAY,        L"SCREENS",            GR_ICON_MONITOR,  TAB_VIDEO },
-    { GR_RES_WINDOW,         L"WINDOWS",            GR_ICON_WINDOW,   TAB_VIDEO },
-    { GR_RES_CAMERA,         L"CAMERAS",            GR_ICON_CAMERA,   TAB_VIDEO },
+    { GR_RES_ASIO_BUS,       L"GREEDY BUSES",       GR_ICON_BUS,      TAB_ASIO,  0, 0, GR_RES_ASIO_BUS },
+    { GR_RES_ASIO,           L"ASIO DRIVERS",       GR_ICON_BUS,      TAB_ASIO,  0, 0, GR_RES_ASIO },
+    { GR_RES_AUDIO_IN,       L"INPUTS",             GR_ICON_MIC,      TAB_AUDIO, 0, 0, GR_RES_AUDIO_IN },
+    { GR_RES_AUDIO_OUT,      L"OUTPUTS",            GR_ICON_SPEAKER,  TAB_AUDIO, 0, 0, GR_RES_AUDIO_OUT },
+    { GR_RES_AUDIO_LOOPBACK, L"SYSTEM LOOPBACKS",   GR_ICON_LOOPBACK, TAB_AUDIO, 0, 0, GR_RES_AUDIO_LOOPBACK },
+    { GR_RES_APP_LOOPBACK,   L"APP LOOPBACKS",      GR_ICON_LOOPBACK, TAB_AUDIO, 0, GR_APP_BACKGROUND, GR_RES_APP_LOOPBACK },
+    { GR_RES_APP_LOOPBACK,   L"BACKGROUND APPS",    GR_ICON_LOOPBACK, TAB_AUDIO, GR_APP_BACKGROUND, 0, 100 },
+    { GR_RES_DISPLAY,        L"SCREENS",            GR_ICON_MONITOR,  TAB_VIDEO, 0, 0, GR_RES_DISPLAY },
+    { GR_RES_WINDOW,         L"WINDOWS",            GR_ICON_WINDOW,   TAB_VIDEO, 0, 0, GR_RES_WINDOW },
+    { GR_RES_CAMERA,         L"CAMERAS",            GR_ICON_CAMERA,   TAB_VIDEO, 0, 0, GR_RES_CAMERA },
 };
 #define SECTIONS ((int)GR_COUNT(kSections))
 
@@ -85,7 +87,16 @@ static void snapshot(View* v) {
             GrResInfo* x = (GrResInfo*)realloc(v->items[s], (size_t)cap * sizeof(GrResInfo));
             if (x) { v->items[s] = x; v->cap[s] = cap; n = gr_res_list(kSections[s].kind, v->items[s], v->cap[s], false); }
         }
-        v->count[s] = GR_MIN(n, v->cap[s]);
+        n = GR_MIN(n, v->cap[s]);
+        if (kSections[s].need | kSections[s].refuse) {           /* keep the ones of this section, in order */
+            int k = 0;
+            for (int i = 0; i < n; ++i) {
+                const uint32_t st = v->items[s][i].state;
+                if ((st & kSections[s].need) == kSections[s].need && !(st & kSections[s].refuse)) v->items[s][k++] = v->items[s][i];
+            }
+            n = k;
+        }
+        v->count[s] = n;
     }
     if (v->select_new)
         for (int i = 0; i < v->count[0]; ++i)
@@ -211,7 +222,7 @@ static void draw_rows(View* v, GrUi* ui) {
             gr_canvas_rect(c, (GrRectF){ nx, b1 - gr_font_cap(f) * 0.5f - d * 0.5f, d, d }, GR_C_ACCENT, d * 0.5f);
             nx += d + gr_px(ui, 6.0f);
         }
-        gr_text(c, f, nx, b1, it->name, GR_C_TEXT, right - nx - (rw ? rw + gr_px(ui, 8.0f) : 0.0f));
+        gr_text(c, f, nx, b1, it->name, s->need ? GR_C_TEXT_DIM : GR_C_TEXT, right - nx - (rw ? rw + gr_px(ui, 8.0f) : 0.0f));
         if (rt[0]) gr_text(c, small, right - rw, b1, rt, GR_C_TEXT_FAINT, 0.0f);
         wchar_t second[128];
         const wchar_t* tag = s->kind == GR_RES_ASIO && (it->state & GR_ASIO_GREEDY) ? L"Greedy \x00B7 "
@@ -546,7 +557,7 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
 static void save(View* v) {
     gr_put_int("io.tab", v->tab);
     char key[48];
-    for (int s = 0; s < SECTIONS; ++s) { snprintf(key, sizeof key, "io.folded.%d", (int)kSections[s].kind); gr_put_bool(key, v->folded[s]); }
+    for (int s = 0; s < SECTIONS; ++s) { snprintf(key, sizeof key, "io.folded.%d", kSections[s].id); gr_put_bool(key, v->folded[s]); }
     gr_event_post(GR_EV_LAYOUT, 0, 0, NULL);
 }
 
@@ -753,7 +764,7 @@ GrPanel* gr_io_panel_create(void) {
     if (!v) return NULL;
     v->tab = GR_CLAMP(gr_set_int("io.tab", TAB_AUDIO), 0, TABS - 1);
     char k[48];
-    for (int s = 0; s < SECTIONS; ++s) { snprintf(k, sizeof k, "io.folded.%d", (int)kSections[s].kind); v->folded[s] = gr_set_bool(k, kSections[s].kind == GR_RES_WINDOW); }
+    for (int s = 0; s < SECTIONS; ++s) { snprintf(k, sizeof k, "io.folded.%d", kSections[s].id); v->folded[s] = gr_set_bool(k, kSections[s].kind == GR_RES_WINDOW || kSections[s].need); }
     v->version = UINT32_MAX;
     v->rows_dirty = true;
     v->sub_res = gr_event_subscribe(GR_EV_RESOURCE, on_change, v);

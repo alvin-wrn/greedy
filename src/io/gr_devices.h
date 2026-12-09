@@ -41,6 +41,7 @@ enum {                                       /* GrResInfo.state of an ASIO drive
 enum {                                       /* GrResInfo.state of an application's audio */
     GR_APP_PLAYING  = 1 << 0,                /* a session of it is active now */
     GR_APP_NO_CAPTURE = 1 << 1,              /* this Windows can't capture one application (before 20348) */
+    GR_APP_BACKGROUND = 1 << 2,              /* no window of it on the taskbar: a tray app, a helper, a service */
 };
 
 typedef struct GrDevStats {
