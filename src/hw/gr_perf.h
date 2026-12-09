@@ -52,7 +52,8 @@ typedef struct GrPerfView {
 
 typedef struct GrPerf GrPerf;
 
-/* Starts sampling every `interval_ms`; after each sample `msg` is posted to `notify` */
+/* Starts sampling every `interval_ms`; after each sample `msg` is posted to `notify`, or (notify NULL)
+   the event GR_EV_PERF */
 GrPerf* gr_perf_start(const GrGpuList* gpus, HWND notify, UINT msg, int interval_ms);
 void    gr_perf_stop(GrPerf* p);
 /* Copies the latest sample and the history into `out`, reusing its memory. False: nothing yet. */

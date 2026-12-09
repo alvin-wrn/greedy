@@ -9,7 +9,7 @@ where gcc >nul 2>nul || (echo gcc not found & exit /b 1)
 set "DEFS=-D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DUNICODE -D_UNICODE -DCOBJMACROS -DWIN32_LEAN_AND_MEAN"
 rem x86-64-v2 (SSE4.2, POPCNT): Windows 11 24H2 itself does not start without it
 set "CFLAGS=-std=c99 -O2 -march=x86-64-v2 -Wall -Wextra -Isrc %DEFS%"
-set "LIBS=-luser32 -lgdi32 -ldwmapi -ld3d11 -ldxgi -ldxguid -ldwrite -lmfplat -lmfuuid -lole32 -luuid -lshell32 -lshcore -luxtheme -lpdh"
+set "LIBS=-luser32 -lgdi32 -ldwmapi -ld3d11 -ldxgi -ldxguid -ldwrite -lmfplat -lmfuuid -lole32 -luuid -lshell32 -lshcore -luxtheme -lpdh -ldbghelp -lversion"
 
 if not exist build mkdir build
 if not exist bin mkdir bin

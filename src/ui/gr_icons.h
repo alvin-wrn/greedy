@@ -15,7 +15,28 @@ typedef enum GrIconId {
     GR_ICON_CHECK,
     GR_ICON_UNDOCK,             /* a panel out into a window of its own */
     GR_ICON_DOCK,               /* and back to the side of the main window */
-    GR_ICON_COUNT
+    /* 12 × 12: panels, lists and trees */
+    GR_ICON_CHEVRON_RIGHT,
+    GR_ICON_CHEVRON_DOWN,
+    GR_ICON_FOLDER,
+    GR_ICON_FILE,
+    GR_ICON_FILE_VIDEO,
+    GR_ICON_FILE_AUDIO,
+    GR_ICON_FILE_IMAGE,
+    GR_ICON_DRIVE,
+    GR_ICON_REFRESH,
+    GR_ICON_SEARCH,
+    GR_ICON_PLUS,
+    GR_ICON_MINUS,
+    GR_ICON_MIC,
+    GR_ICON_SPEAKER,
+    GR_ICON_LOOPBACK,
+    GR_ICON_MONITOR,
+    GR_ICON_CAMERA,
+    GR_ICON_WINDOW,
+    GR_ICON_BUS,
+    GR_ICON_FILTER,
+    GR_ICON_SHIELD,    GR_ICON_COUNT
 } GrIconId;
 
 const GrSvg* gr_icon_svg(GrIconId id);

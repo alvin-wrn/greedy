@@ -215,6 +215,15 @@ void gr_canvas_clip(GrCanvas* c, GrRectI clip) {
     c->cut = intersect(c->clip, c->damage);
 }
 
+GrRectI gr_canvas_clip_push(GrCanvas* c, GrRectI clip) {
+    const GrRectI prev = c->clip;
+    GrRectI r = intersect(clip, c->clip);
+    if (gr_recti_empty(r)) r = (GrRectI){ c->clip.x0, c->clip.y0, c->clip.x0, c->clip.y0 };   /* nothing, not everything */
+    c->clip = r;
+    c->cut = intersect(c->clip, c->damage);
+    return prev;
+}
+
 bool gr_canvas_visible(const GrCanvas* c, GrRectF r) {
     GrRectI b = gr_recti_of(r);
     return !gr_recti_empty(intersect(b, c->cut));

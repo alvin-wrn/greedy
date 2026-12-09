@@ -36,6 +36,8 @@ void      gr_canvas_target_free(GrCanvasTarget* t);
 void gr_canvas_begin(GrCanvas* c, int w, int h, GrRectI damage, GrColor clear);
 bool gr_canvas_visible(const GrCanvas* c, GrRectF r);   /* would anything of r be drawn? skip building it if not */
 void gr_canvas_clip(GrCanvas* c, GrRectI clip);       /* until the next clip; an empty rect = all */
+/* A clip inside the current one; returns the current one, for gr_canvas_clip to put back */
+GrRectI gr_canvas_clip_push(GrCanvas* c, GrRectI clip);
 void gr_canvas_rect(GrCanvas* c, GrRectF r, GrColor fill, float radius);
 void gr_canvas_frame(GrCanvas* c, GrRectF r, GrColor fill, float radius, float border, GrColor border_color);
 void gr_canvas_line(GrCanvas* c, float x0, float y0, float x1, float y1, float width, GrColor color);

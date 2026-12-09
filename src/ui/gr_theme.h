@@ -20,6 +20,9 @@
 #define GR_C_GREEDY        GR_C_ACCENT
 #define GR_C_OTHERS        GR_RGBA(0x8A69F8, 0x50)
 #define GR_C_OTHERS_TOP    GR_RGBA(0x8A69F8, 0xA0)  /* the top edge of a graph's total */
+#define GR_C_FIELD         GR_RGB(0x1E1E25)    /* text fields, steppers, segmented controls */
+#define GR_C_FIELD_LINE    GR_RGB(0x2F2F39)
+#define GR_C_SELECTED      GR_RGBA(0x8A69F8, 0x2C)  /* a selected row */
 #define GR_C_TEXT          GR_RGB(0xE9E9EF)
 #define GR_C_TEXT_DIM      GR_RGB(0x9A9AA6)
 #define GR_C_TEXT_FAINT    GR_RGB(0x62626E)
@@ -48,6 +51,10 @@
 #define GR_SECTION_PX      10.5f               /* section titles in panels */
 #define GR_LABEL_PX        11.5f
 #define GR_VALUE_PX        17.0f               /* big numbers */
+#define GR_ROW_H           22.0f               /* rows of lists and trees */
+#define GR_CONTROL_H       24.0f               /* buttons, fields, steppers */
+#define GR_TAB_H           26.0f               /* tabs inside a panel */
+#define GR_PAD             12.0f               /* a panel's side margin */
 #define GR_HOVER_IN_S      0.08f               /* hover fades in quickly and out a little slower */
 #define GR_HOVER_OUT_S     0.16f
 

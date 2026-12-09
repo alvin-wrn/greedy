@@ -1,17 +1,27 @@
 #include "app/gr_app.h"
 #include "app/gr_frame.h"
-#include "app/gr_panelwin.h"
+#include "app/gr_workspace.h"
+#include "base/gr_budget.h"
 #include "base/gr_clock.h"
+#include "base/gr_cmd.h"
 #include "base/gr_cpuacct.h"
+#include "base/gr_events.h"
+#include "base/gr_fault.h"
+#include "base/gr_incident.h"
 #include "base/gr_jobs.h"
 #include "base/gr_log.h"
+#include "base/gr_mclock.h"
 #include "base/gr_path.h"
+#include "base/gr_res.h"
+#include "base/gr_settings.h"
 #include "gfx/gr_canvas.h"
 #include "gfx/gr_swapchain.h"
 #include "hw/gr_hw.h"
-#include "ui/gr_dock.h"
+#include "io/gr_devices.h"
+#include "ui/gr_io_panel.h"
+#include "ui/gr_media_panel.h"
 #include "ui/gr_menu.h"
-#include "ui/gr_perfmon.h"
+#include "ui/gr_perfmon_panel.h"
 #include "ui/gr_statusbar.h"
 #include "ui/gr_titlebar.h"
 #include <shellapi.h>
@@ -21,38 +31,28 @@
 #include <wchar.h>
 
 #define WM_GR_MEDIA      (WM_APP + 1)
-#define WM_GR_PERF       (WM_APP + 2)
-#define PERF_INTERVAL_MS 1000
+#define WM_GR_EVENTS     (WM_APP + 2)
 #define TIMER_OCCLUDED   1
+#define TIMER_SAVE       2
+#define SAVE_DELAY_MS    1500
 #define MIN_W_DIP        640
 #define MIN_H_DIP        400
+#define MAX_FLOATS       32
 
 static const GUID kAcDc  = { 0x5d3e9a59, 0xe9d5, 0x4b00, { 0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48 } };
 static const GUID kSaver = { 0xe00958c0, 0xc213, 0x4ace, { 0xac, 0x77, 0xfe, 0xcc, 0xed, 0x2e, 0xee, 0xa5 } };
 static const GUID kBatt  = { 0xa7ad8041, 0xb45a, 0x4cae, { 0x87, 0xa3, 0xee, 0xcb, 0xb4, 0x68, 0xa9, 0xe1 } };
 
-/* ---- Commands and menus -------------------------------------------------------------------------- */
-
-enum {
-    CMD_EXIT = 1,
-    CMD_STATUSBAR,
-    CMD_PERFMON,
-    CMD_LOG,
-    CMD_WEBSITE,
-};
-
-static const GrMenuItem kFile[]   = { { L"Exit", L"Alt+F4", CMD_EXIT } };
-static const GrMenuItem kView[]   = { { L"Status Bar", NULL, CMD_STATUSBAR } };
-static const GrMenuItem kWindow[] = { { L"Performance Monitor", L"Ctrl+Shift+M", CMD_PERFMON } };
-static const GrMenuItem kHelp[]   = { { L"Open Log File", NULL, CMD_LOG }, { NULL, NULL, 0 }, { L"Greedy on GitHub", NULL, CMD_WEBSITE } };
-static const GrMenu kMenus[] = {
-    { L"File",   L'f', kFile,   (int)GR_COUNT(kFile) },
-    { L"View",   L'v', kView,   (int)GR_COUNT(kView) },
-    { L"Window", L'w', kWindow, (int)GR_COUNT(kWindow) },
-    { L"Help",   L'h', kHelp,   (int)GR_COUNT(kHelp) },
-};
-
 enum { ITEM_GPU, ITEM_CPU, ITEM_WORKERS, ITEM_VIDEO, ITEM_RAM, ITEM_FRAME, ITEM_DISPLAY, ITEM_POWER, ITEM_COUNT };
+
+/* The menus name commands; what each shows (label, keys, check) comes from the command itself */
+typedef struct MenuDef { const wchar_t* title; wchar_t mnemonic; const char* cmds[12]; } MenuDef;
+static const MenuDef kMenuDefs[] = {
+    { L"File",   L'f', { "app.exit" } },
+    { L"View",   L'v', { "view.statusbar" } },
+    { L"Window", L'w', { "window.io_browser", "window.media_browser", "-", "window.perfmon" } },
+    { L"Help",   L'h', { "help.log", "help.incidents", "-", "help.website" } },
+};
 
 typedef struct App {
     HWND          hwnd;
@@ -73,18 +73,17 @@ typedef struct App {
     GrStatusbar   status;
     bool          status_visible;
     GrMenuBar     menubar;
-    GrDock        dock;
-    bool          perf_open;
-    bool          perf_floating;                 /* in a window of its own (remembered while closed) */
-    GrPanelWin    pw;
-    RECT          float_rect;                    /* where that window was last */
-    bool          header_down;                   /* the docked panel's header is held: a drag may take it out */
-    float         press_x, press_y;
-    int           dock_preview;                  /* a floating panel would dock here: 1 right, -1 left */    GrPerf*       perf;
-    GrPerfView    perf_view;
+    GrMenu        menus[GR_COUNT(kMenuDefs)];
+    GrMenuItem    menu_items[GR_COUNT(kMenuDefs)][12];
+    GrWorkspace   ws;
+    GrPanel*      perf_panel;
+    GrPanel*      io_panel;
+    GrPanel*      media_panel;
     GrRectF       work_r, status_r, dock_area;   /* layout, pixels */
     bool          mouse_tracking;
     GrCpuMark     cpu_mark;                      /* the window thread's share per processor */
+    int           comp_ui;                       /* the interface, as a component */
+    int           budget_frame;                  /* a frame's work against the screen's refresh */
     UINT          dpi;
     int           w, h;
     bool          active, minimized, occluded, shown;
@@ -108,11 +107,6 @@ typedef struct App {
 
 static App g_app;
 
-static bool menu_state(void* ctx, int cmd, bool* checked) {
-    const App* a = (const App*)ctx;
-    *checked = (cmd == CMD_STATUSBAR && a->status_visible) || (cmd == CMD_PERFMON && a->perf_open);
-    return true;
-}
 /* ---- Small helpers ------------------------------------------------------------------------------- */
 
 static void widen(const char* s, wchar_t* out, int cap) {
@@ -149,19 +143,14 @@ static GrUi ui_of(App* a, float dt) {
     return ui;
 }
 
-/* Where everything goes: title bar, menus, work area, docked panel, status bar */
-static void layout(App* a, const GrUi* ui) {
+/* Where everything goes: title bar, menus, docked panels, work area, status bar */
+static void layout(App* a, GrUi* ui) {
     gr_titlebar_layout(&a->title, ui, (float)a->w);
     gr_menubar_layout(&a->menubar, ui, a->title.menu_w - gr_px(ui, 4.0f), 0.0f, a->title.height);
     const float sh = a->status_visible ? gr_statusbar_height(ui) : 0.0f;
     a->status_r = (GrRectF){ 0.0f, (float)a->h - sh, (float)a->w, sh };
     a->dock_area = (GrRectF){ 0.0f, a->title.height, (float)a->w, fmaxf(0.0f, (float)a->h - a->title.height - sh) };
-    a->work_r = a->dock_area;
-    if (a->perf_open && !a->perf_floating) {
-        gr_dock_layout(&a->dock, ui, a->dock_area);
-        a->work_r.w = a->dock_area.w - a->dock.rect.w;
-        if (a->dock.left) a->work_r.x = a->dock.rect.x + a->dock.rect.w;
-    }
+    a->work_r = gr_ws_layout(&a->ws, ui, a->dock_area);
 }
 
 static void relayout(App* a) {
@@ -179,7 +168,7 @@ static void read_motion(App* a) {
     BOOL anim = TRUE;
     SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
     a->reduced_motion = !anim || a->hw.sys.saver;
-    gr_panelwin_set_motion(&a->pw, a->reduced_motion);
+    gr_ws_set_motion(&a->ws, a->reduced_motion);
 }
 
 /* ---- Status bar text ----------------------------------------------------------------------------- */
@@ -257,6 +246,8 @@ static void update_status(App* a) {
         swprintf(t, GR_COUNT(t), whole ? L"%ld \x00D7 %ld \x00B7 %.0f Hz%ls \x00B7 %u%%" : L"%ld \x00D7 %ld \x00B7 %.2f Hz%ls \x00B7 %u%%",
                  (long)(g->rect.right - g->rect.left), (long)(g->rect.bottom - g->rect.top), hz, g->hdr ? L" \x00B7 HDR" : L"",
                  (unsigned)(a->dpi * 100u / 96u));
+        /* The interface's frame budget follows the screen it is on */
+        if (hz > 1.0) gr_budget_set_period(a->budget_frame, (GrTime)(1e9 / hz), 0);
     } else {
         swprintf(t, GR_COUNT(t), L"Display ?");
     }
@@ -279,7 +270,7 @@ static int wanted_gpu(App* a) {
 }
 
 static void gpu_down(App* a) {
-    gr_panelwin_device_lost(&a->pw);           /* its swap chain and surface first: they are the device's */
+    gr_ws_device_lost(&a->ws);                 /* its windows' swap chains and surfaces first: they are the device's */
     if (a->canvas) gr_canvas_unbind(a->canvas);
     gr_swap_destroy(&a->swap);
     if (a->has_dev) gr_device_destroy(&a->dev);
@@ -291,11 +282,15 @@ static bool gpu_up(App* a) {
     const int64_t t0 = gr_clock_ticks();
     int g = wanted_gpu(a);
     const LUID* luid = g >= 0 ? &a->hw.gpus.gpu[g].luid : NULL;
-    if (!gr_device_create(&a->dev, luid)) { gr_log("Device   none could be made"); return false; }
+    if (!gr_device_create(&a->dev, luid)) {
+        gr_incident(GR_INC_ERROR, a->comp_ui, "gpu.device", "no graphics device could be made");
+        return false;
+    }
     a->has_dev = true;
     a->ui_gpu = a->dev.warp ? -1 : gr_gpu_find(&a->hw.gpus, a->dev.luid);
     if (!gr_swap_create(&a->swap, &a->dev, a->hwnd, a->w, a->h) || !gr_canvas_bind(a->canvas, &a->dev)) {
-        gr_log("Device   swap chain or canvas failed on %s", gr_utf8(a->dev.name, (char[160]){ 0 }, 160));
+        char n8[160];
+        gr_incident(GR_INC_ERROR, a->comp_ui, "gpu.swapchain", "swap chain or canvas failed on %s", gr_utf8(a->dev.name, n8, 160));
         gpu_down(a);
         return false;
     }
@@ -304,7 +299,7 @@ static bool gpu_up(App* a) {
            gr_gpu_level((uint32_t)a->dev.level), a->dev.warp ? ", WARP" : "", gr_clock_ticks_ms(gr_clock_ticks() - t0));
     invalidate_all(a);
     update_status(a);
-    if (a->pw.hwnd) gr_panelwin_device_new(&a->pw, &a->dev);
+    gr_ws_device_new(&a->ws, &a->dev);
     return true;
 }
 
@@ -319,7 +314,7 @@ static void follow_gpu(App* a, const char* why) {
 
 /* ---- Drawing ------------------------------------------------------------------------------------- */
 
-static void draw_empty_state(App* a, GrUi* ui, GrRectF area) {
+static void draw_empty_state(GrUi* ui, GrRectF area) {
     GrCanvas* c = ui->canvas;
     const float size = gr_px(ui, 72.0f);
     GrFont* big = gr_font_get(ui->fonts, GR_FONT_UI, 600, 22.0f * ui->scale);
@@ -340,7 +335,12 @@ static void draw_empty_state(App* a, GrUi* ui, GrRectF area) {
         const wchar_t* s = L"No project open";
         gr_text(c, small, roundf(area.x + (area.w - gr_font_width(small, s, -1)) * 0.5f), y, s, GR_C_TEXT_FAINT, 0.0f);
     }
-    (void)a;
+}
+
+static bool menu_state(void* ctx, int cmd, bool* checked) {
+    (void)ctx;
+    *checked = gr_cmd_checked(cmd);
+    return gr_cmd_enabled(cmd);
 }
 
 static bool acquire_frame(App* a, DWORD timeout_ms) {
@@ -349,9 +349,11 @@ static bool acquire_frame(App* a, DWORD timeout_ms) {
     return a->frame_token;
 }
 
+
 static void render(App* a) {
     if (!a->has_dev || a->minimized || !a->swap.sc || a->w <= 0 || a->h <= 0) return;
     const int64_t t0 = gr_clock_ticks();
+    const GrTime m0 = gr_mclock_at(t0);
     float dt = a->animating ? (float)(gr_clock_ticks_ms(t0 - a->last_frame) / 1000.0) : 1.0f / 60.0f;
     dt = GR_CLAMP(dt, 0.0f, 0.05f);
     a->last_frame = t0;
@@ -360,8 +362,6 @@ static void render(App* a) {
     a->title.maximized = gr_frame_maximized(a->hwnd);
     bool moving = false;
     const GrRectI damage = a->damage;
-    GrPerfmonExtra extra = { a->shown_ms, a->shown_redrawn, a->shown_shapes, a->shown_culled,
-                             gr_jobs_workers(), gr_jobs_busy(), gr_jobs_pending(), a->ui_gpu, gr_hw_gpu_for_compute(&a->hw) };
     for (int pass = 0; pass < 2; ++pass) {     /* a second pass only if the atlas had to be emptied */
         /* The damaged area starts as the work area's background, so the work area needs no fill of its own */
         gr_canvas_begin(a->canvas, a->w, a->h, damage, GR_C_BG);
@@ -374,38 +374,25 @@ static void render(App* a) {
             gr_menubar_draw(&a->menubar, &ui);
         }
         if (gr_canvas_visible(c, a->work_r)) {
-            gr_canvas_clip(c, gr_recti_of(a->work_r));
-            draw_empty_state(a, &ui, a->work_r);
-            gr_canvas_clip(c, (GrRectI){ 0, 0, 0, 0 });
+            const GrRectI outer = gr_canvas_clip_push(c, gr_recti_of(a->work_r));
+            draw_empty_state(&ui, a->work_r);
+            gr_canvas_clip(c, outer);
         }
-        if (a->perf_open && !a->perf_floating && gr_canvas_visible(c, a->dock.rect)) {
-            gr_dock_draw(&a->dock, &ui, L"Performance Monitor");
-            if (gr_canvas_visible(c, a->dock.body)) {
-                gr_canvas_clip(c, gr_recti_of(a->dock.body));
-                a->dock.content_h = gr_perfmon_draw(&ui, a->dock.body, a->dock.scroll, &a->perf_view, &a->hw.gpus, &extra);
-                gr_dock_draw_scrollbar(&a->dock, &ui);
-                gr_canvas_clip(c, (GrRectI){ 0, 0, 0, 0 });
-            }
-        }
+        /* Each panel draws inside its own guard: one that crashes is stopped, the rest goes on */
+        gr_ws_draw(&a->ws, &ui);
         if (a->status_visible && gr_canvas_visible(c, a->status_r)) gr_statusbar_draw(&a->status, &ui, a->status_r);
-        if (a->dock_preview) {
-            /* Where the floating panel will dock if it is dropped now */
-            GrDock d = a->dock;
-            d.floating = false;
-            d.left = a->dock_preview < 0;
-            gr_dock_layout(&d, &ui, a->dock_area);
-            if (gr_canvas_visible(c, d.rect))
-                gr_canvas_frame(c, d.rect, GR_C_ACCENT_SOFT, 0.0f, fmaxf(1.0f, gr_px(&ui, 2.0f)), GR_C_ACCENT);
-        }
         gr_menu_draw(&a->menubar, &ui, menu_state, a);
         if (gr_canvas_end(c, &a->dev)) break;
-    }    /* The buffer being drawn last held the image of two frames ago: it lacks this frame's changes and
+    }
+    /* The buffer being drawn last held the image of two frames ago: it lacks this frame's changes and
        the previous frame's. Only those are copied; the compositor is told only about this frame's. */
     const GrRectI all = { 0, 0, a->w, a->h };
     const GrRectI drawn = gr_recti_empty(damage) || a->full_present ? all : damage;
     const GrRectI copy = a->stale_buffers > 0 ? all : gr_recti_union(drawn, a->prev_damage);
     gr_canvas_copy(a->canvas, &a->dev, a->swap.back, copy);
-    const double cpu_ms = gr_clock_ticks_ms(gr_clock_ticks() - t0);
+    const int64_t t1 = gr_clock_ticks();
+    const double cpu_ms = gr_clock_ticks_ms(t1 - t0);
+    gr_budget_report(a->budget_frame, m0, gr_mclock_at(t1), 0);
 
     RECT dirty = { drawn.x0, drawn.y0, drawn.x1, drawn.y1 };
     const bool partial = !a->full_present;
@@ -448,7 +435,7 @@ static void render(App* a) {
     gr_cpuacct_note(&a->cpu_mark);
 
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || gr_device_lost(&a->dev)) {
-        gr_log("Device   lost (0x%08lX): making it again", (unsigned long)hr);
+        gr_incident(GR_INC_ERROR, a->comp_ui, "gpu.lost", "graphics device lost (0x%08lX): making it again", (unsigned long)hr);
         gpu_down(a);
         gpu_up(a);
     } else if (a->swap.occluded && !a->occluded) {
@@ -466,6 +453,109 @@ static void render_now(App* a) {
 
 static bool wants_frame(const App* a) {
     return a->has_dev && !a->minimized && !a->occluded && !gr_recti_empty(a->damage);
+}
+
+/* ---- Workspace host ------------------------------------------------------------------------------ */
+
+static void ws_invalidate(void* ctx, GrRectI r) { invalidate((App*)ctx, r); }
+static void ws_render_now(void* ctx) { App* a = (App*)ctx; if (!gr_recti_empty(a->damage)) render_now(a); }
+static void ws_relayout(void* ctx) { relayout((App*)ctx); }
+static GrUi ws_ui(void* ctx) { return ui_of((App*)ctx, 0.0f); }
+static GrDevice* ws_device(void* ctx) { App* a = (App*)ctx; return a->has_dev ? &a->dev : NULL; }
+
+static void ws_active(void* ctx, bool on) {
+    App* a = (App*)ctx;
+    a->active = on;
+    gr_ws_set_active(&a->ws, on);
+    invalidate(a, titlebar_rect(a));
+    invalidate(a, statusbar_rect(a));
+}
+
+static void ws_key(void* ctx, UINT vk) {
+    (void)ctx;
+    const int cmd = gr_cmd_for_key(vk, GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_SHIFT) < 0, GetKeyState(VK_MENU) < 0);
+    if (cmd) gr_cmd_run(cmd, 0);
+}
+
+static GrPerfmonExtra perf_extra(void* ctx) {
+    const App* a = (const App*)ctx;
+    GrPerfmonExtra e;
+    memset(&e, 0, sizeof e);
+    e.frame_ms = a->shown_ms;
+    e.redrawn = a->shown_redrawn;
+    e.shapes = a->shown_shapes;
+    e.culled = a->shown_culled;
+    e.workers = gr_jobs_workers();
+    e.busy = gr_jobs_busy();
+    e.pending = gr_jobs_pending();
+    e.ui_gpu = a->ui_gpu;
+    e.compute_gpu = gr_hw_gpu_for_compute(&a->hw);
+    return e;
+}
+
+/* ---- Commands ------------------------------------------------------------------------------------ */
+
+static void cmd_exit(void* ctx, int64_t arg) { (void)arg; PostMessageW(((App*)ctx)->hwnd, WM_CLOSE, 0, 0); }
+
+static void cmd_statusbar(void* ctx, int64_t arg) {
+    (void)arg;
+    App* a = (App*)ctx;
+    a->status_visible = !a->status_visible;
+    gr_put_bool("view.statusbar", a->status_visible);
+    gr_event_post(GR_EV_LAYOUT, 0, 0, NULL);
+    relayout(a);
+    invalidate_all(a);
+}
+static bool chk_statusbar(void* ctx) { return ((App*)ctx)->status_visible; }
+
+static void toggle_panel(App* a, GrPanel* p) { if (p) gr_ws_open(&a->ws, p, !gr_ws_is_open(&a->ws, p)); }
+static void cmd_perf(void* ctx, int64_t arg)  { (void)arg; toggle_panel((App*)ctx, ((App*)ctx)->perf_panel); }
+static void cmd_io(void* ctx, int64_t arg)    { (void)arg; toggle_panel((App*)ctx, ((App*)ctx)->io_panel); }
+static void cmd_media(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ctx, ((App*)ctx)->media_panel); }
+static bool chk_perf(void* ctx)  { App* a = (App*)ctx; return a->perf_panel && gr_ws_is_open(&a->ws, a->perf_panel); }
+static bool chk_io(void* ctx)    { App* a = (App*)ctx; return a->io_panel && gr_ws_is_open(&a->ws, a->io_panel); }
+static bool chk_media(void* ctx) { App* a = (App*)ctx; return a->media_panel && gr_ws_is_open(&a->ws, a->media_panel); }
+
+static void open_file(App* a, const wchar_t* name) {
+    wchar_t path[MAX_PATH * 2];
+    swprintf(path, GR_COUNT(path), L"%ls%ls", gr_exe_dir(), name);
+    ShellExecuteW(a->hwnd, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+}
+static void cmd_log(void* ctx, int64_t arg)       { (void)arg; open_file((App*)ctx, L"greedy.log"); }
+static void cmd_incidents(void* ctx, int64_t arg) { (void)arg; open_file((App*)ctx, L"incidents.jsonl"); }
+static void cmd_website(void* ctx, int64_t arg) {
+    (void)arg;
+    ShellExecuteW(((App*)ctx)->hwnd, L"open", L"https://github.com/alvin-wrn/greedy", NULL, NULL, SW_SHOWNORMAL);
+}
+
+static void register_commands(App* a) {
+    const GrCmdDef defs[] = {
+        { "app.exit",             L"Exit",                  L"Alt+F4",       0,   false, false, false, cmd_exit, NULL, NULL, a },
+        { "view.statusbar",       L"Status Bar",            NULL,            0,   false, false, false, cmd_statusbar, NULL, chk_statusbar, a },
+        { "window.io_browser",    L"I/O Browser",           L"Ctrl+Shift+I", 'I', true,  true,  false, cmd_io, NULL, chk_io, a },
+        { "window.media_browser", L"Media Browser",         L"Ctrl+Shift+E", 'E', true,  true,  false, cmd_media, NULL, chk_media, a },
+        { "window.perfmon",       L"Performance Monitor",   L"Ctrl+Shift+M", 'M', true,  true,  false, cmd_perf, NULL, chk_perf, a },
+        { "help.log",             L"Open Log File",         NULL,            0,   false, false, false, cmd_log, NULL, NULL, a },
+        { "help.incidents",       L"Open Incident Log",     NULL,            0,   false, false, false, cmd_incidents, NULL, NULL, a },
+        { "help.website",         L"Greedy on GitHub",      NULL,            0,   false, false, false, cmd_website, NULL, NULL, a },
+    };
+    for (size_t i = 0; i < GR_COUNT(defs); ++i) gr_cmd_add(&defs[i]);
+    /* The menus, from the commands they name */
+    for (size_t m = 0; m < GR_COUNT(kMenuDefs); ++m) {
+        int n = 0;
+        for (int k = 0; k < 12 && kMenuDefs[m].cmds[k]; ++k) {
+            GrMenuItem* it = &a->menu_items[m][n];
+            if (!strcmp(kMenuDefs[m].cmds[k], "-")) { it->label = NULL; it->shortcut = NULL; it->cmd = 0; n++; continue; }
+            const int id = gr_cmd_find(kMenuDefs[m].cmds[k]);
+            const GrCmdDef* c = gr_cmd_get(id);
+            if (!c) continue;
+            it->label = c->label;
+            it->shortcut = c->keys;
+            it->cmd = id;
+            n++;
+        }
+        a->menus[m] = (GrMenu){ kMenuDefs[m].title, kMenuDefs[m].mnemonic, a->menu_items[m], n };
+    }
 }
 
 /* ---- Title bar input ----------------------------------------------------------------------------- */
@@ -507,169 +597,7 @@ static LRESULT hit_test(App* a, LPARAM lp) {
     }
 }
 
-/* ---- Commands, menus and panels ------------------------------------------------------------------ */
-
-static bool docked(const App* a) { return a->perf_open && !a->perf_floating; }
-
-static GrPerfmonExtra perf_extra(const App* a) {
-    GrPerfmonExtra e = { a->shown_ms, a->shown_redrawn, a->shown_shapes, a->shown_culled,
-                         gr_jobs_workers(), gr_jobs_busy(), gr_jobs_pending(), a->ui_gpu, gr_hw_gpu_for_compute(&a->hw) };
-    return e;
-}
-
-static float perf_draw(void* ctx, GrUi* ui, GrRectF body, float scroll) {
-    App* a = (App*)ctx;
-    const GrPerfmonExtra e = perf_extra(a);
-    return gr_perfmon_draw(ui, body, scroll, &a->perf_view, &a->hw.gpus, &e);
-}
-
-static void perf_event(void* ctx, GrPanelEvent e, POINT pt);
-
-static GrPanelHost perf_host(App* a) {
-    GrPanelHost h = { a, perf_draw, perf_event, a->has_dev ? &a->dev : NULL, a->canvas, a->fonts, a->icons };
-    return h;
-}
-
-/* The panel out into a window of its own, at `outer` on the screen */
-static bool float_perf(App* a, RECT outer) {
-    const GrPanelHost host = perf_host(a);
-    a->pw.dock.width_dip = a->dock.width_dip;
-    if (!gr_panelwin_open(&a->pw, &host, a->hwnd, outer, L"Performance Monitor", a->dock.scroll)) return false;
-    a->perf_floating = true;
-    gr_panelwin_set_motion(&a->pw, a->reduced_motion);
-    relayout(a);
-    invalidate_all(a);
-    return true;
-}
-
-/* Where the floating panel would dock if dropped with the cursor here: 1 right, -1 left, 0 nowhere.
-   Near either edge of the work area, as in image editors. */
-static int dock_side_at(App* a, POINT screen) {
-    if (!IsWindowVisible(a->hwnd) || a->minimized) return 0;
-    POINT c = screen;
-    ScreenToClient(a->hwnd, &c);
-    relayout(a);
-    const GrRectF r = a->dock_area;
-    if ((float)c.y < r.y || (float)c.y >= r.y + r.h) return 0;
-    const float zone = 56.0f * scale_of(a);
-    if ((float)c.x >= r.x + r.w - zone && (float)c.x < r.x + r.w + 4.0f) return 1;
-    if ((float)c.x <= r.x + zone && (float)c.x > r.x - 4.0f) return -1;
-    return 0;
-}
-
-/* Where a docked panel would go on that side: the preview drawn while dragging */
-static GrRectF dock_preview_rect(App* a, int side) {
-    GrUi ui = ui_of(a, 0.0f);
-    GrDock d = a->dock;
-    d.floating = false;
-    d.left = side < 0;
-    gr_dock_layout(&d, &ui, a->dock_area);
-    return d.rect;
-}
-
-static void set_preview(App* a, int side) {
-    if (side == a->dock_preview) return;
-    if (a->dock_preview) invalidate(a, gr_recti_of(dock_preview_rect(a, a->dock_preview)));
-    a->dock_preview = side;
-    if (side) invalidate(a, gr_recti_of(dock_preview_rect(a, side)));
-    render_now(a);                     /* the panel is in the system's move loop: the main loop waits */
-}
-
-static void dock_perf(App* a, int side) {
-    a->dock.scroll = a->pw.dock.scroll;
-    if (side) a->dock.left = side < 0;
-    gr_panelwin_close(&a->pw);
-    a->perf_floating = false;
-    a->dock_preview = 0;
-    relayout(a);
-    invalidate_all(a);
-    SetForegroundWindow(a->hwnd);
-}
-
-static void set_perf(App* a, bool open) {
-    if (open == a->perf_open) return;
-    a->perf_open = open;
-    if (open) {
-        /* The sampler exists only while the panel is open: closed, it costs nothing */
-        a->perf = gr_perf_start(&a->hw.gpus, a->hwnd, WM_GR_PERF, PERF_INTERVAL_MS);
-        a->dock.scroll = 0.0f;
-        /* Back where it was: floating if it was closed floating */
-        if (a->perf_floating && !float_perf(a, a->float_rect)) a->perf_floating = false;
-    } else {
-        gr_perf_stop(a->perf);
-        a->perf = NULL;
-        gr_perf_view_free(&a->perf_view);
-        a->dock.hover = a->dock.press = GR_DOCK_NONE;
-        a->dock.dragging = false;
-        a->header_down = false;
-        if (gr_panelwin_is_open(&a->pw)) {
-            GetWindowRect(a->pw.hwnd, &a->float_rect);
-            gr_panelwin_close(&a->pw);           /* perf_floating stays: it opens floating next time */
-        }
-    }
-    relayout(a);
-    invalidate_all(a);
-}
-
-static void run_command(App* a, int cmd) {
-    switch (cmd) {
-        case CMD_EXIT:      PostMessageW(a->hwnd, WM_CLOSE, 0, 0); break;
-        case CMD_STATUSBAR: a->status_visible = !a->status_visible; relayout(a); invalidate_all(a); break;
-        case CMD_PERFMON:   set_perf(a, !a->perf_open); break;
-        case CMD_LOG: {
-            wchar_t path[MAX_PATH * 2];
-            swprintf(path, GR_COUNT(path), L"%lsgreedy.log", gr_exe_dir());
-            ShellExecuteW(a->hwnd, L"open", path, NULL, NULL, SW_SHOWNORMAL);
-            break;
-        }
-        case CMD_WEBSITE:
-            ShellExecuteW(a->hwnd, L"open", L"https://github.com/alvin-wrn/greedy", NULL, NULL, SW_SHOWNORMAL);
-            break;
-        default: break;
-    }
-}
-
-static void perf_event(void* ctx, GrPanelEvent e, POINT pt) {
-    App* a = (App*)ctx;
-    switch (e) {
-        case GR_PANEL_CLOSE:  set_perf(a, false); break;
-        case GR_PANEL_DOCK:   dock_perf(a, 0); break;
-        case GR_PANEL_MOVING: set_preview(a, dock_side_at(a, pt)); break;
-        case GR_PANEL_MOVED: {
-            const int side = dock_side_at(a, pt);
-            if (side) dock_perf(a, side);
-            else { set_preview(a, 0); GetWindowRect(a->pw.hwnd, &a->float_rect); }
-            break;
-        }
-        case GR_PANEL_ACTIVE:
-            a->active = pt.x != 0;
-            gr_panelwin_set_active(&a->pw, a->active);
-            invalidate(a, titlebar_rect(a));
-            invalidate(a, statusbar_rect(a));
-            break;
-        case GR_PANEL_KEY:
-            if (GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_SHIFT) < 0 && pt.x == 'M') run_command(a, CMD_PERFMON);
-            break;
-    }
-}
-
-/* Out of the docked panel by its header: once the mouse has moved a few pixels the panel becomes a window
-   under the cursor, held at the same spot of its header, and the drag goes on as the window's own move */
-static void undock_by_drag(App* a, float x, float y) {
-    a->header_down = false;
-    ReleaseCapture();
-    const float s = scale_of(a);
-    const int w = (int)a->dock.rect.w, h = (int)fminf(a->dock.rect.h, 640.0f * s);
-    int ow, oh, inset;
-    gr_panelwin_outer_for(a->dpi, w, h, &ow, &oh, &inset);
-    POINT at = { (LONG)a->dock.rect.x, (LONG)a->dock.rect.y };
-    ClientToScreen(a->hwnd, &at);
-    const LONG dx = (LONG)(x - a->press_x), dy = (LONG)(y - a->press_y);
-    RECT outer = { at.x - inset + dx, at.y + dy, at.x - inset + dx + ow, at.y + dy + oh };
-    if (!float_perf(a, outer)) return;
-    render_now(a);                                    /* the main window without its panel, before the move loop */
-    gr_panelwin_grab(&a->pw);
-}
+/* ---- Menus --------------------------------------------------------------------------------------- */
 
 static void invalidate_menus(App* a) {
     GrUi ui = ui_of(a, 0.0f);
@@ -694,14 +622,7 @@ static void open_menu(App* a, int index, bool keyboard) {
     invalidate_menus(a);                       /* where the new one is */
 }
 
-/* The parts of the panel that change with the mouse: header, edge and scroll bar, not the content */
-static void invalidate_dock_chrome(App* a) {
-    if (!docked(a)) return;
-    GrUi ui = ui_of(a, 0.0f);
-    GrRectF r[3];
-    gr_dock_chrome(&a->dock, &ui, r);
-    for (int i = 0; i < 3; ++i) invalidate(a, gr_recti_of(r[i]));
-}
+/* ---- Mouse --------------------------------------------------------------------------------------- */
 
 static void on_mouse_move(App* a, float x, float y) {
     relayout(a);
@@ -709,18 +630,7 @@ static void on_mouse_move(App* a, float x, float y) {
         TRACKMOUSEEVENT tme = { sizeof tme, TME_LEAVE, a->hwnd, 0 };
         a->mouse_tracking = TrackMouseEvent(&tme) != 0;
     }
-    if (a->header_down) {
-        const float slop = 6.0f * scale_of(a);
-        if (fabsf(x - a->press_x) >= slop || fabsf(y - a->press_y) >= slop) undock_by_drag(a, x, y);
-        return;
-    }
-    if (a->dock.dragging) {
-        GrUi ui = ui_of(a, 0.0f);
-        gr_dock_drag(&a->dock, &ui, x, a->dock_area);
-        layout(a, &ui);
-        invalidate(a, gr_recti_of(a->dock_area));     /* the work area and the panel both change */
-        return;
-    }
+    if (gr_ws_dragging(&a->ws)) { gr_ws_mouse_move(&a->ws, x, y); return; }
     GrMenuBar* m = &a->menubar;
     const int title = gr_menubar_hit(m, x, y);
     if (m->open >= 0) {
@@ -734,20 +644,17 @@ static void on_mouse_move(App* a, float x, float y) {
         return;
     }
     if (title != m->hover) { m->hover = title; invalidate(a, gr_recti_of(gr_menubar_rect(m))); }
-    if (docked(a)) {
-        const GrDockHit h = gr_dock_hit(&a->dock, x, y);
-        if (h != a->dock.hover) { a->dock.hover = h; invalidate_dock_chrome(a); }
-    }
+    gr_ws_mouse_move(&a->ws, x, y);
 }
 
 static void on_mouse_leave(App* a) {
     a->mouse_tracking = false;
     if (a->menubar.hover >= 0) { a->menubar.hover = -1; invalidate(a, gr_recti_of(gr_menubar_rect(&a->menubar))); }
     if (a->menubar.open >= 0 && !a->menubar.keyboard && a->menubar.hot >= 0) { a->menubar.hot = -1; invalidate_menus(a); }
-    if (docked(a) && a->dock.hover != GR_DOCK_NONE && !a->dock.dragging) { a->dock.hover = GR_DOCK_NONE; invalidate_dock_chrome(a); }
+    gr_ws_mouse_leave(&a->ws);
 }
 
-static void on_mouse_down(App* a, float x, float y) {
+static void on_mouse_down(App* a, float x, float y, int clicks) {
     relayout(a);
     GrMenuBar* m = &a->menubar;
     const int title = gr_menubar_hit(m, x, y);
@@ -758,29 +665,7 @@ static void on_mouse_down(App* a, float x, float y) {
         return;                                                  /* the click only closes the menu */
     }
     if (title >= 0) { open_menu(a, title, false); return; }
-    if (docked(a)) {
-        switch (gr_dock_hit(&a->dock, x, y)) {
-            case GR_DOCK_CLOSE:
-            case GR_DOCK_AUX:
-                a->dock.press = gr_dock_hit(&a->dock, x, y);
-                SetCapture(a->hwnd);
-                invalidate_dock_chrome(a);
-                break;
-            case GR_DOCK_HEADER:                                 /* maybe the start of a drag out */
-                a->header_down = true;
-                a->press_x = x;
-                a->press_y = y;
-                SetCapture(a->hwnd);
-                break;
-            case GR_DOCK_SPLITTER:
-                a->dock.dragging = true;
-                a->dock.drag_offset = x - (a->dock.left ? a->dock.rect.x + a->dock.rect.w : a->dock.rect.x);
-                SetCapture(a->hwnd);
-                invalidate_dock_chrome(a);
-                break;
-            default: break;
-        }
-    }
+    gr_ws_mouse_down(&a->ws, x, y, clicks);
 }
 
 static void on_mouse_up(App* a, float x, float y) {
@@ -789,50 +674,38 @@ static void on_mouse_up(App* a, float x, float y) {
     if (m->open >= 0) {
         const int it = gr_menu_hit(m, x, y);
         if (it >= 0) {
-            bool chk;
             const int cmd = m->menus[m->open].items[it].cmd;
-            const bool on = menu_state(a, cmd, &chk);
             open_menu(a, -1, false);
-            if (on) run_command(a, cmd);
+            gr_cmd_run(cmd, 0);
         }
         return;
     }
-    if (a->header_down) { a->header_down = false; ReleaseCapture(); }
-    if (a->dock.dragging) {
-        a->dock.dragging = false;
-        ReleaseCapture();
-        invalidate_dock_chrome(a);
-    }
-    if (a->dock.press != GR_DOCK_NONE) {
-        const GrDockHit pressed = a->dock.press;
-        a->dock.press = GR_DOCK_NONE;
-        ReleaseCapture();
-        invalidate_dock_chrome(a);
-        if (gr_dock_hit(&a->dock, x, y) == pressed) {
-            if (pressed == GR_DOCK_CLOSE) set_perf(a, false);
-            else {
-                /* Out into a window beside where it was docked, the size it had */
-                const float s = scale_of(a);
-                const int w = (int)a->dock.rect.w, h = (int)fminf(a->dock.rect.h, 640.0f * s);
-                int ow, oh, inset;
-                gr_panelwin_outer_for(a->dpi, w, h, &ow, &oh, &inset);
-                POINT at = { (LONG)(a->dock.left ? a->dock.rect.x + 24.0f * s : a->dock.rect.x - 24.0f * s), (LONG)(a->dock.rect.y + 24.0f * s) };
-                ClientToScreen(a->hwnd, &at);
-                RECT outer = { at.x - inset, at.y, at.x - inset + ow, at.y + oh };
-                float_perf(a, outer);
-            }
-        }
-    }
+    gr_ws_mouse_up(&a->ws, x, y);
 }
 
-static void on_wheel(App* a, POINT screen, int delta) {
-    if (!docked(a)) return;
-    ScreenToClient(a->hwnd, &screen);
-    relayout(a);
-    if (!gr_rectf_has(a->dock.body, (float)screen.x, (float)screen.y)) return;
-    if (gr_dock_scroll(&a->dock, -(float)delta / (float)WHEEL_DELTA * 48.0f * scale_of(a)))
-        invalidate(a, gr_recti_of(a->dock.body));               /* only the panel's content moves */
+/* ---- Events from the rest of Greedy -------------------------------------------------------------- */
+
+static void on_layout(void* ctx, const GrEvent* e) {
+    (void)e;
+    App* a = (App*)ctx;
+    SetTimer(a->hwnd, TIMER_SAVE, SAVE_DELAY_MS, NULL);      /* batched: one save after a burst of changes */
 }
+
+static void on_component(void* ctx, const GrEvent* e) {
+    App* a = (App*)ctx;
+    if (e->b == GR_COMP_FAULTED) invalidate_all(a);          /* the monitor and any panel that shows it */
+}
+
+static void save_window(App* a) {
+    WINDOWPLACEMENT wp = { sizeof wp, 0, 0, { 0, 0 }, { 0, 0 }, { 0, 0, 0, 0 } };
+    if (GetWindowPlacement(a->hwnd, &wp)) {
+        gr_put_rect("window.rect", &wp.rcNormalPosition);
+        gr_put_bool("window.maximized", wp.showCmd == SW_SHOWMAXIMIZED || (wp.showCmd == SW_SHOWMINIMIZED && (wp.flags & WPF_RESTORETOMAXIMIZED)));
+    }
+    gr_put_bool("view.statusbar", a->status_visible);
+    gr_ws_save(&a->ws);
+}
+
 /* ---- Window procedure ---------------------------------------------------------------------------- */
 
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -878,32 +751,27 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK:
-            on_mouse_down(a, (float)(short)LOWORD(lp), (float)(short)HIWORD(lp));
+            on_mouse_down(a, (float)(short)LOWORD(lp), (float)(short)HIWORD(lp), msg == WM_LBUTTONDBLCLK ? 2 : 1);
             return 0;
 
         case WM_MOUSEWHEEL: {
             POINT p = { (short)LOWORD(lp), (short)HIWORD(lp) };
-            on_wheel(a, p, GET_WHEEL_DELTA_WPARAM(wp));
+            ScreenToClient(h, &p);
+            relayout(a);
+            gr_ws_wheel(&a->ws, (float)p.x, (float)p.y, -(float)GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA * 48.0f * scale_of(a));
             return 0;
         }
         case WM_SETCURSOR:
-            if (LOWORD(lp) == HTCLIENT && a->perf_open && !a->perf_floating) {
+            if (LOWORD(lp) == HTCLIENT) {
                 POINT p;
                 GetCursorPos(&p);
                 ScreenToClient(h, &p);
-                if (a->dock.dragging || gr_dock_hit(&a->dock, (float)p.x, (float)p.y) == GR_DOCK_SPLITTER) {
-                    SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_SIZEWE));
-                    return TRUE;
-                }
+                if (a->menubar.open < 0 && gr_ws_set_cursor(&a->ws, (float)p.x, (float)p.y)) return TRUE;
             }
             break;
 
         case WM_CAPTURECHANGED:
-            if ((HWND)lp != h) {
-                a->header_down = false;
-                if (a->dock.press != GR_DOCK_NONE) { a->dock.press = GR_DOCK_NONE; invalidate_dock_chrome(a); }
-                if (a->dock.dragging) { a->dock.dragging = false; invalidate_dock_chrome(a); }
-            }
+            if ((HWND)lp != h) gr_ws_capture_lost(&a->ws);
             break;
 
         case WM_KEYDOWN: {
@@ -913,12 +781,18 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 invalidate_menus(a);
                 const int cmd = gr_menu_key(&a->menubar, &ui, (UINT)wp, menu_state, a);
                 invalidate_menus(a);
-                if (cmd) run_command(a, cmd);
+                if (cmd) gr_cmd_run(cmd, 0);
                 return 0;
             }
-            if (ctrl && shift && wp == 'M') { run_command(a, CMD_PERFMON); return 0; }
+            if (gr_ws_key(&a->ws, (UINT)wp, ctrl, shift)) return 0;
+            const int cmd = gr_cmd_for_key((UINT)wp, ctrl, shift, false);
+            if (cmd) { gr_cmd_run(cmd, 0); return 0; }
             break;
         }
+        case WM_CHAR:
+            if (a->menubar.open < 0 && gr_ws_char(&a->ws, (wchar_t)wp)) return 0;
+            break;
+
         case WM_SYSCOMMAND:
             /* Alt, F10 or Alt+letter: Greedy's own menus; Alt+Space stays the window menu */
             if ((wp & 0xFFF0) == SC_KEYMENU && lp != ' ') {
@@ -978,14 +852,18 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             a->h = HIWORD(lp);
             a->occluded = false;
             if (a->has_dev && !gr_swap_resize(&a->swap, &a->dev, a->w, a->h)) {
-                gr_log("Swap     resize to %dx%d failed: making the device again", a->w, a->h);
+                gr_incident(GR_INC_ERROR, a->comp_ui, "gpu.resize", "swap chain resize to %dx%d failed: making the device again", a->w, a->h);
                 gpu_down(a);
                 gpu_up(a);
             }
             a->frame_token = false;           /* a new buffer set: wait for it again */
             invalidate_all(a);
-            if (a->shown) render_now(a);
+            if (a->shown) { render_now(a); SetTimer(h, TIMER_SAVE, SAVE_DELAY_MS, NULL); }
             return 0;
+
+        case WM_MOVE:
+            if (a->shown) SetTimer(h, TIMER_SAVE, SAVE_DELAY_MS, NULL);
+            break;
 
         case WM_PAINT: {
             PAINTSTRUCT ps;
@@ -999,13 +877,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_ACTIVATE:
             a->occluded = false;
-            /* The focus going to its own floating panel leaves the app active */
-            if (LOWORD(wp) == WA_INACTIVE && a->pw.hwnd && (HWND)lp == a->pw.hwnd) {
+            /* The focus going to one of its own floating panels leaves the app active */
+            if (LOWORD(wp) == WA_INACTIVE && gr_ws_owns(&a->ws, (HWND)lp)) {
                 a->active = true;
                 invalidate(a, titlebar_rect(a));
                 invalidate(a, statusbar_rect(a));
             }
-            gr_panelwin_set_active(&a->pw, a->active);
+            gr_ws_set_active(&a->ws, a->active);
             if (LOWORD(wp) == WA_INACTIVE && a->menubar.open >= 0) open_menu(a, -1, false);
             break;
 
@@ -1014,6 +892,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(h, TIMER_OCCLUDED);
                 a->occluded = false;
                 invalidate_all(a);
+                return 0;
+            }
+            if (wp == TIMER_SAVE) {
+                KillTimer(h, TIMER_SAVE);
+                save_window(a);
+                if (gr_settings_dirty()) gr_settings_save();
                 return 0;
             }
             break;
@@ -1063,15 +947,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return TRUE;
 
-        case WM_GR_PERF:
-            /* A new sample: only the panel's content is drawn again */
-            if (a->perf_open && gr_perf_read(a->perf, &a->perf_view)) {
-                if (!a->perf_floating) invalidate(a, gr_recti_of(a->dock.body));
-                else {
-                    gr_panelwin_invalidate_body(&a->pw);
-                    if (a->pw.moving) gr_panelwin_render(&a->pw);   /* in its move loop the main loop waits */
-                }
-            }
+        case WM_DEVICECHANGE:
+            gr_devices_changed();                  /* cameras and other devices came or went */
+            break;
+
+        case WM_GR_EVENTS:
+            gr_events_dispatch();
             return 0;
 
         case WM_GR_MEDIA:
@@ -1080,6 +961,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             update_status(a);
             invalidate(a, statusbar_rect(a));
             return 0;
+
+        case WM_CLOSE:
+            save_window(a);
+            gr_settings_save();
+            break;
 
         case WM_DESTROY:
             PostQuitMessage(0);
@@ -1090,11 +976,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 /* ---- Start, loop, end ---------------------------------------------------------------------------- */
 
-static HWND make_window(HINSTANCE inst) {
+static HWND make_window(HINSTANCE inst, bool* maximized) {
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof wc);
     wc.cbSize = sizeof wc;
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = wndproc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
@@ -1103,7 +989,14 @@ static HWND make_window(HINSTANCE inst) {
     wc.lpszClassName = L"GreedyMain";
     if (!RegisterClassExW(&wc)) return NULL;
 
-    /* On the screen the mouse is on, 1280 × 800 DIPs or 90% of it, centred */
+    *maximized = gr_set_bool("window.maximized", false);
+    /* Where it was on this workstation, if that is still on one of its screens */
+    RECT saved;
+    if (gr_set_rect("window.rect", &saved) && MonitorFromRect(&saved, MONITOR_DEFAULTTONULL))
+        return CreateWindowExW(WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName, L"Greedy", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                               saved.left, saved.top, saved.right - saved.left, saved.bottom - saved.top, NULL, NULL, inst, NULL);
+
+    /* Otherwise on the screen the mouse is on, 1280 × 800 DIPs or 90% of it, centred */
     POINT cur;
     GetCursorPos(&cur);
     HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTOPRIMARY);
@@ -1121,20 +1014,22 @@ static HWND make_window(HINSTANCE inst) {
                            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, w, h, NULL, NULL, inst, NULL);
 }
 
-int gr_app_run(HINSTANCE inst, int show) {
+int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace) {
     App* a = &g_app;
     memset(a, 0, sizeof *a);
     a->active = true;
     a->ui_gpu = -1;
-    a->status_visible = true;
+    a->comp_ui = gr_comp_register("interface");
+    a->budget_frame = gr_budget_add("Interface frame", GR_TIME_SECOND / 60, 0, a->comp_ui);
     gr_cpuacct_begin(&a->cpu_mark);
-    gr_menubar_init(&a->menubar, kMenus, (int)GR_COUNT(kMenus));
-    gr_dock_init(&a->dock);
+    gr_settings_open(workspace);
+    gr_log("Settings workspace \"%s\"", gr_utf8(gr_settings_workspace(), (char[128]){ 0 }, 128));
+    a->status_visible = gr_set_bool("view.statusbar", true);
+    gr_res_init();
 
     gr_hw_detect(&a->hw);
     gr_hw_log(&a->hw);
     gr_jobs_start(gr_hw_workers(&a->hw));
-    read_motion(a);
     gr_frame_dark_menus();
 
     a->canvas = gr_canvas_create();
@@ -1142,8 +1037,26 @@ int gr_app_run(HINSTANCE inst, int show) {
     a->fonts = gr_fonts_create(gr_canvas_atlas(a->canvas));
     a->icons = gr_icons_create(gr_canvas_atlas(a->canvas));
 
-    a->hwnd = make_window(inst);
+    bool maximized = false;
+    a->hwnd = make_window(inst, &maximized);
     if (!a->hwnd) { gr_log("Window   could not be made (%lu)", GetLastError()); return 1; }
+    gr_events_start(a->hwnd, WM_GR_EVENTS);
+    gr_event_subscribe(GR_EV_LAYOUT, on_layout, a);
+    gr_event_subscribe(GR_EV_COMPONENT, on_component, a);
+
+    const GrWsHost host = { a, a->hwnd, ws_invalidate, ws_render_now, ws_relayout, ws_ui, ws_device, ws_active, ws_key };
+    gr_ws_init(&a->ws, &host);
+    read_motion(a);
+    register_commands(a);
+    gr_menubar_init(&a->menubar, a->menus, (int)GR_COUNT(kMenuDefs));
+    gr_devices_start();
+    a->perf_panel = gr_perfmon_panel_create(&a->hw.gpus, perf_extra, a);
+    a->io_panel = gr_io_panel_create();
+    a->media_panel = gr_media_panel_create();
+    if (a->io_panel) gr_ws_add(&a->ws, a->io_panel, GR_PLACE_LEFT);
+    if (a->media_panel) gr_ws_add(&a->ws, a->media_panel, GR_PLACE_LEFT);
+    if (a->perf_panel) gr_ws_add(&a->ws, a->perf_panel, GR_PLACE_RIGHT);
+
     a->dpi = GetDpiForWindow(a->hwnd);
     gr_frame_style(a->hwnd);
     SetWindowPos(a->hwnd, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1158,8 +1071,10 @@ int gr_app_run(HINSTANCE inst, int show) {
 
     /* Shown hidden from the compositor until the first frame is drawn: no white or empty flash */
     gr_frame_set_cloaked(a->hwnd, true);
-    ShowWindow(a->hwnd, show);
+    ShowWindow(a->hwnd, maximized && show != SW_SHOWMINIMIZED && show != SW_MINIMIZE ? SW_SHOWMAXIMIZED : show);
     a->shown = true;
+    gr_ws_restore(&a->ws);                     /* the panels where this workstation left them */
+    relayout(a);
     render_now(a);
     gr_frame_set_cloaked(a->hwnd, false);
     gr_log("Window   on screen %.1f ms after the process started", gr_clock_process_ms());
@@ -1174,18 +1089,17 @@ int gr_app_run(HINSTANCE inst, int show) {
         }
         /* Each window that has something to draw waits for its own swap chain to take a frame (its
            screen's pace); nothing to draw, or nothing ready: wait for a message */
-        const bool mw = wants_frame(a), pw = gr_panelwin_wants_frame(&a->pw);
+        const bool mw = wants_frame(a);
         if (mw && (a->frame_token || !a->swap.waitable)) { render(a); continue; }
-        if (pw && (a->pw.frame_token || !a->pw.swap.waitable)) { gr_panelwin_render(&a->pw); continue; }
-        HANDLE wait[2];
-        int who[2];
-        DWORD n = 0;
-        if (mw) { wait[n] = a->swap.waitable; who[n++] = 0; }
-        if (pw) { wait[n] = a->pw.swap.waitable; who[n++] = 1; }
+        HANDLE wait[MAX_FLOATS + 1];
+        GrPanelWin* who[MAX_FLOATS + 1];
+        DWORD n = (DWORD)gr_ws_frames(&a->ws, wait, who, MAX_FLOATS);
+        if (mw) { wait[n] = a->swap.waitable; who[n] = NULL; n++; }
         DWORD r = MsgWaitForMultipleObjectsEx(n, n ? wait : NULL, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE | MWMO_ALERTABLE);
         if (r - WAIT_OBJECT_0 < n) {           /* WAIT_OBJECT_0 is 0: one test covers both ends */
-            if (who[r - WAIT_OBJECT_0] == 0) { a->frame_token = true; render(a); }
-            else { a->pw.frame_token = true; gr_panelwin_render(&a->pw); }
+            GrPanelWin* w = who[r - WAIT_OBJECT_0];
+            if (!w) { a->frame_token = true; render(a); }
+            else { w->frame_token = true; gr_panelwin_render(w); }
         }
     }
 done:
@@ -1193,13 +1107,21 @@ done:
         gr_log("Frames   %llu drawn, CPU %.3f ms on average, %.3f ms at most; %.1f%% of the window redrawn on average",
                (unsigned long long)a->frames, a->cpu_ms_sum / (double)a->frames, a->cpu_ms_max, a->redrawn_sum * 100.0 / (double)a->frames);
     for (int i = 0; i < 3; ++i) if (a->power[i]) UnregisterPowerSettingNotification(a->power[i]);
-    set_perf(a, false);
+    gr_ws_free(&a->ws);
+    gr_perfmon_panel_destroy(a->perf_panel);
+    gr_io_panel_destroy(a->io_panel);
+    gr_media_panel_destroy(a->media_panel);
+    gr_devices_stop();
     gr_jobs_stop();
     gpu_down(a);
     gr_icons_destroy(a->icons);
     gr_fonts_destroy(a->fonts);
     gr_canvas_destroy(a->canvas);
     gr_menubar_free(&a->menubar);
+    gr_events_stop();
+    gr_cmd_free();
+    gr_res_free();
+    gr_settings_close();
     gr_hw_free(&a->hw);
     return (int)m.wParam;
 }

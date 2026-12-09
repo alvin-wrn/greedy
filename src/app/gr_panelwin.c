@@ -15,9 +15,12 @@ static GrUi ui_of(GrPanelWin* p) {
     return ui;
 }
 
+static GrDock* dock_of(GrPanelWin* p) { return &p->group->dock; }
+
 static void relayout(GrPanelWin* p) {
     GrUi ui = ui_of(p);
-    gr_dock_layout(&p->dock, &ui, (GrRectF){ 0.0f, 0.0f, (float)p->w, (float)p->h });
+    gr_group_sync(p->group);
+    gr_dock_layout(dock_of(p), &ui, (GrRectF){ 0.0f, 0.0f, (float)p->w, (float)p->h });
 }
 
 void gr_panelwin_invalidate(GrPanelWin* p, GrRectI r) {
@@ -32,14 +35,7 @@ void gr_panelwin_invalidate(GrPanelWin* p, GrRectI r) {
     if (!gr_recti_empty(r)) p->damage = gr_recti_union(p->damage, r);
 }
 
-void gr_panelwin_invalidate_body(GrPanelWin* p) { gr_panelwin_invalidate(p, gr_recti_of(p->dock.body)); }
-
-static void invalidate_chrome(GrPanelWin* p) {
-    GrUi ui = ui_of(p);
-    GrRectF r[3];
-    gr_dock_chrome(&p->dock, &ui, r);
-    for (int i = 0; i < 3; ++i) if (r[i].w > 0.0f) gr_panelwin_invalidate(p, gr_recti_of(r[i]));
-}
+static void invalidate_header(GrPanelWin* p) { gr_panelwin_invalidate(p, gr_recti_of(dock_of(p)->header)); }
 
 bool gr_panelwin_is_open(const GrPanelWin* p) { return p->hwnd != NULL; }
 
@@ -57,12 +53,13 @@ void gr_panelwin_render(GrPanelWin* p) {
     for (int pass = 0; pass < 2; ++pass) {
         gr_canvas_begin(c, p->w, p->h, damage, GR_C_PANEL);
         relayout(p);
-        gr_dock_draw(&p->dock, &ui, p->title);
-        if (gr_canvas_visible(c, p->dock.body)) {
-            gr_canvas_clip(c, gr_recti_of(p->dock.body));
-            p->dock.content_h = p->host.draw(p->host.ctx, &ui, p->dock.body, p->dock.scroll);
-            gr_dock_draw_scrollbar(&p->dock, &ui);
-            gr_canvas_clip(c, (GrRectI){ 0, 0, 0, 0 });
+        GrDock* dk = dock_of(p);
+        gr_dock_draw(dk, &ui);
+        GrPanel* panel = gr_group_panel(p->group);
+        if (panel && gr_canvas_visible(c, dk->body)) {
+            const GrRectI outer = gr_canvas_clip_push(c, gr_recti_of(dk->body));
+            gr_panel_draw(panel, &ui, dk->body);
+            gr_canvas_clip(c, outer);
         }
         if (gr_canvas_end(c, d)) break;
     }
@@ -83,7 +80,8 @@ void gr_panelwin_render(GrPanelWin* p) {
     p->damage = (GrRectI){ 0, 0, 0, 0 };
 }
 
-static void render_now(GrPanelWin* p) {
+void gr_panelwin_render_now(GrPanelWin* p) {
+    if (!p->hwnd || !p->swap.sc) return;
     if (gr_recti_empty(p->damage)) gr_panelwin_invalidate(p, (GrRectI){ 0, 0, 0, 0 });
     if (!p->frame_token && p->swap.waitable)
         p->frame_token = WaitForSingleObjectEx(p->swap.waitable, 40, TRUE) == WAIT_OBJECT_0;
@@ -93,15 +91,27 @@ static void render_now(GrPanelWin* p) {
 void gr_panelwin_set_active(GrPanelWin* p, bool active) {
     if (!p->hwnd || p->active == active) return;
     p->active = active;
-    gr_panelwin_invalidate(p, gr_recti_of(p->dock.header));
-    gr_panelwin_invalidate_body(p);
+    gr_panelwin_invalidate(p, (GrRectI){ 0, 0, 0, 0 });
 }
 
 void gr_panelwin_set_motion(GrPanelWin* p, bool reduced) { p->reduced_motion = reduced; }
 
 static void emit(GrPanelWin* p, GrPanelEvent e, LONG x, LONG y) {
     POINT pt = { x, y };
-    if (p->host.event) p->host.event(p->host.ctx, e, pt);
+    if (p->host.event) p->host.event(p->host.ctx, p, e, pt);
+}
+
+static void set_hover(GrPanelWin* p, GrDockHit h, int tab) {
+    GrDock* d = dock_of(p);
+    if (h == d->hover && tab == d->hover_tab) return;
+    d->hover = h;
+    d->hover_tab = tab;
+    invalidate_header(p);
+}
+
+static void cursor_for(GrCursor c) {
+    static const LPCWSTR ids[] = { IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE };
+    SetCursor(LoadCursorW(NULL, ids[(int)c < 4 ? (int)c : 0]));
 }
 
 static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -111,7 +121,9 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)p);
         p->hwnd = h;
     }
-    if (!p) return DefWindowProcW(h, msg, wp, lp);
+    if (!p || !p->group) return DefWindowProcW(h, msg, wp, lp);
+    GrDock* dk = dock_of(p);
+    const float mx = (float)(short)LOWORD(lp), my = (float)(short)HIWORD(lp);
     switch (msg) {
         case WM_NCCALCSIZE:
             return gr_frame_calcsize(h, wp, lp);
@@ -123,8 +135,8 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             ScreenToClient(h, &pt);
             LRESULT edge = gr_frame_edge(h, pt, p->dpi);
             if (edge != HTNOWHERE) return edge;
-            /* The header moves the window, except where its buttons are */
-            return gr_dock_hit(&p->dock, (float)pt.x, (float)pt.y) == GR_DOCK_HEADER ? HTCAPTION : HTCLIENT;
+            /* The empty part of the header moves the window; tabs and buttons are clicked */
+            return gr_dock_hit(dk, (float)pt.x, (float)pt.y, NULL) == GR_DOCK_HEADER ? HTCAPTION : HTCLIENT;
         }
         case WM_NCACTIVATE:
             return DefWindowProcW(h, msg, wp, -1);                /* no caption painted by Windows */
@@ -133,7 +145,7 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             /* Active or not, the app is, unless the focus went to another app */
             const bool on = LOWORD(wp) != WA_INACTIVE;
             const HWND other = (HWND)lp;
-            const bool ours = other && (other == GetWindow(h, GW_OWNER));
+            const bool ours = other && (other == GetWindow(h, GW_OWNER) || GetWindow(other, GW_OWNER) == GetWindow(h, GW_OWNER));
             if (on || !ours) emit(p, GR_PANEL_ACTIVE, on ? 1 : 0, 0);
             break;
         }
@@ -142,49 +154,109 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 TRACKMOUSEEVENT tme = { sizeof tme, TME_LEAVE, h, 0 };
                 p->tracking = TrackMouseEvent(&tme) != 0;
             }
-            const GrDockHit hit = gr_dock_hit(&p->dock, (float)(short)LOWORD(lp), (float)(short)HIWORD(lp));
-            if (hit != p->dock.hover) { p->dock.hover = hit; invalidate_chrome(p); }
+            GrPanel* panel = gr_group_panel(p->group);
+            if (p->body_down) { if (panel) gr_panel_mouse_move(panel, mx, my); return 0; }
+            if (p->tab_down >= 0) {
+                const float slop = 6.0f * scale_of(p);
+                if (fabsf(mx - (float)p->press.x) >= slop || fabsf(my - (float)p->press.y) >= slop) {
+                    const int tab = p->tab_down;
+                    p->tab_down = -1;
+                    ReleaseCapture();
+                    if (p->group->count > 1) emit(p, GR_PANEL_TEAR, tab, 0);    /* that panel into a window of its own */
+                    else gr_panelwin_grab(p);                                     /* the only one: the window moves */
+                }
+                return 0;
+            }
+            int tab;
+            const GrDockHit hit = gr_dock_hit(dk, mx, my, &tab);
+            set_hover(p, hit, tab);
+            if (panel) { if (hit == GR_DOCK_BODY) gr_panel_mouse_move(panel, mx, my); else gr_panel_mouse_leave(panel); }
             return 0;
         }
-        case WM_MOUSELEAVE:
+        case WM_MOUSELEAVE: {
             p->tracking = false;
-            if (p->dock.hover != GR_DOCK_NONE) { p->dock.hover = GR_DOCK_NONE; invalidate_chrome(p); }
+            set_hover(p, GR_DOCK_NONE, -1);
+            GrPanel* panel = gr_group_panel(p->group);
+            if (panel && !p->body_down) gr_panel_mouse_leave(panel);
             return 0;
-
+        }
         case WM_NCMOUSEMOVE:
-            /* Over the header (its caption part): the buttons and scroll bar lose their hover */
-            if (p->dock.hover != GR_DOCK_HEADER) { p->dock.hover = GR_DOCK_HEADER; invalidate_chrome(p); }
+            /* Over the header's caption part: buttons and tabs lose their hover */
+            set_hover(p, GR_DOCK_HEADER, -1);
             break;
 
-        case WM_LBUTTONDOWN: {
-            const GrDockHit hit = gr_dock_hit(&p->dock, (float)(short)LOWORD(lp), (float)(short)HIWORD(lp));
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            int tab;
+            const GrDockHit hit = gr_dock_hit(dk, mx, my, &tab);
             if (hit == GR_DOCK_CLOSE || hit == GR_DOCK_AUX) {
-                p->dock.press = hit;
+                dk->press = hit;
                 SetCapture(h);
-                invalidate_chrome(p);
+                invalidate_header(p);
+            } else if (hit == GR_DOCK_TAB) {
+                if (tab != p->group->active) emit(p, GR_PANEL_TAB, tab, 0);
+                p->tab_down = tab;
+                p->press = (POINT){ (LONG)mx, (LONG)my };
+                SetCapture(h);
+            } else if (hit == GR_DOCK_BODY) {
+                GrPanel* panel = gr_group_panel(p->group);
+                if (panel) {
+                    p->body_down = true;
+                    SetCapture(h);
+                    SetFocus(h);
+                    gr_panel_mouse_down(panel, mx, my, msg == WM_LBUTTONDBLCLK ? 2 : 1, GetKeyState(VK_SHIFT) < 0, GetKeyState(VK_CONTROL) < 0);
+                }
             }
             return 0;
         }
         case WM_LBUTTONUP: {
-            const GrDockHit pressed = p->dock.press;
+            if (p->body_down) {
+                p->body_down = false;
+                ReleaseCapture();
+                GrPanel* panel = gr_group_panel(p->group);
+                if (panel) gr_panel_mouse_up(panel, mx, my);
+                return 0;
+            }
+            if (p->tab_down >= 0) { p->tab_down = -1; ReleaseCapture(); return 0; }
+            const GrDockHit pressed = dk->press;
             if (pressed == GR_DOCK_NONE) return 0;
-            p->dock.press = GR_DOCK_NONE;
+            dk->press = GR_DOCK_NONE;
             ReleaseCapture();
-            invalidate_chrome(p);
-            const GrDockHit hit = gr_dock_hit(&p->dock, (float)(short)LOWORD(lp), (float)(short)HIWORD(lp));
-            if (hit == pressed) emit(p, pressed == GR_DOCK_CLOSE ? GR_PANEL_CLOSE : GR_PANEL_DOCK, 0, 0);
+            invalidate_header(p);
+            if (gr_dock_hit(dk, mx, my, NULL) == pressed) emit(p, pressed == GR_DOCK_CLOSE ? GR_PANEL_CLOSE : GR_PANEL_DOCK, 0, 0);
             return 0;
         }
         case WM_CAPTURECHANGED:
-            if (p->dock.press != GR_DOCK_NONE && (HWND)lp != h) { p->dock.press = GR_DOCK_NONE; invalidate_chrome(p); }
+            if ((HWND)lp != h) {
+                if (dk->press != GR_DOCK_NONE) { dk->press = GR_DOCK_NONE; invalidate_header(p); }
+                p->tab_down = -1;
+                if (p->body_down) {
+                    p->body_down = false;
+                    GrPanel* panel = gr_group_panel(p->group);
+                    if (panel && panel->active != GR_HIT_NONE) { gr_panel_damage_hit(panel, panel->active); panel->active = GR_HIT_NONE; }
+                }
+            }
+            break;
+
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) {
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(h, &pt);
+                GrPanel* panel = gr_group_panel(p->group);
+                if (panel && (p->body_down || gr_dock_hit(dk, (float)pt.x, (float)pt.y, NULL) == GR_DOCK_BODY)) {
+                    cursor_for(gr_panel_cursor(panel, (float)pt.x, (float)pt.y));
+                    return TRUE;
+                }
+            }
             break;
 
         case WM_MOUSEWHEEL: {
             POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
             ScreenToClient(h, &pt);
-            if (gr_rectf_has(p->dock.body, (float)pt.x, (float)pt.y) &&
-                gr_dock_scroll(&p->dock, -(float)GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA * 48.0f * scale_of(p)))
-                gr_panelwin_invalidate_body(p);
+            GrPanel* panel = gr_group_panel(p->group);
+            if (panel && gr_rectf_has(dk->body, (float)pt.x, (float)pt.y))
+                gr_panel_wheel(panel, (float)pt.x, (float)pt.y, -(float)GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA * 48.0f * scale_of(p));
             return 0;
         }
         case WM_NCLBUTTONDBLCLK:
@@ -195,10 +267,17 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == HTCAPTION) return 0;                         /* no window menu for a panel */
             break;
 
-        case WM_KEYDOWN:
+        case WM_KEYDOWN: {
+            GrPanel* panel = gr_group_panel(p->group);
+            if (panel && panel->focused && gr_panel_key(panel, (UINT)wp, GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_SHIFT) < 0)) return 0;
             emit(p, GR_PANEL_KEY, (LONG)wp, 0);
             return 0;
-
+        }
+        case WM_CHAR: {
+            GrPanel* panel = gr_group_panel(p->group);
+            if (panel && panel->focused) gr_panel_char(panel, (wchar_t)wp);
+            return 0;
+        }
         case WM_ENTERSIZEMOVE:
             p->moving = true;
             p->moved = false;
@@ -230,14 +309,15 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             p->frame_token = false;
             relayout(p);
             gr_panelwin_invalidate(p, (GrRectI){ 0, 0, 0, 0 });
-            if (p->swap.sc) render_now(p);
+            gr_panelwin_render_now(p);
             return 0;
 
         case WM_PAINT: {
             PAINTSTRUCT ps;
             BeginPaint(h, &ps);
             EndPaint(h, &ps);
-            if (p->swap.sc) { gr_panelwin_invalidate(p, (GrRectI){ 0, 0, 0, 0 }); render_now(p); }
+            gr_panelwin_invalidate(p, (GrRectI){ 0, 0, 0, 0 });
+            gr_panelwin_render_now(p);
             return 0;
         }
         case WM_ERASEBKGND:
@@ -260,7 +340,7 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CLOSE:
-            emit(p, GR_PANEL_CLOSE, 0, 0);
+            emit(p, GR_PANEL_CLOSE, 1, 0);
             return 0;
 
         case WM_DESTROY:
@@ -281,7 +361,7 @@ void gr_panelwin_outer_for(UINT dpi, int w, int h, int* outer_w, int* outer_h, i
     *left_inset = -x;
 }
 
-bool gr_panelwin_open(GrPanelWin* p, const GrPanelHost* host, HWND owner, RECT outer, const wchar_t* title, float scroll) {
+bool gr_panelwin_open(GrPanelWin* p, const GrPanelHost* host, GrGroup* g, HWND owner, RECT outer) {
     if (p->hwnd) return true;
     static bool registered;
     HINSTANCE inst = GetModuleHandleW(NULL);
@@ -297,18 +377,16 @@ bool gr_panelwin_open(GrPanelWin* p, const GrPanelHost* host, HWND owner, RECT o
         if (!RegisterClassExW(&wc)) return false;
         registered = true;
     }
-    const GrDock keep = p->dock;
     memset(p, 0, sizeof *p);
     p->host = *host;
-    p->title = title;
-    p->dock = keep;
-    p->dock.floating = true;
-    p->dock.scroll = scroll;
-    p->dock.hover = p->dock.press = GR_DOCK_NONE;
-    p->dock.dragging = false;
+    p->group = g;
     p->active = true;
+    p->tab_down = -1;
+    g->dock.hover = g->dock.press = GR_DOCK_NONE;
+    g->dock.dragging = false;
+    const GrPanel* first = gr_group_panel(g);
     /* A tool window owned by the main one: above it, minimised with it, not on the taskbar */
-    HWND h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, kClass, title,
+    HWND h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, kClass, first ? first->title : L"Panel",
                              WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_CLIPCHILDREN,
                              outer.left, outer.top, outer.right - outer.left, outer.bottom - outer.top, owner, NULL, inst, p);
     if (!h) { gr_log("Panel    window could not be made (%lu)", GetLastError()); return false; }
@@ -324,7 +402,7 @@ bool gr_panelwin_open(GrPanelWin* p, const GrPanelHost* host, HWND owner, RECT o
     /* Hidden from the compositor until its first frame: no flash */
     gr_frame_set_cloaked(h, true);
     ShowWindow(h, SW_SHOW);
-    render_now(p);
+    gr_panelwin_render_now(p);
     gr_frame_set_cloaked(h, false);
     return true;
 }

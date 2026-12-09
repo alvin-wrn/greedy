@@ -15,6 +15,8 @@ typedef struct GrPerfmonExtra {     /* what the app knows itself */
     int    workers, busy;
     size_t pending;
     int    ui_gpu, compute_gpu;     /* indices in the GrGpuList, -1 = none */
+    const struct GrBudgetStats* budgets;   /* read at the last sample */
+    int    budget_count;
 } GrPerfmonExtra;
 
 /* Draws the body scrolled by `scroll`; returns the height of everything it holds */

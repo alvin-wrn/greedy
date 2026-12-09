@@ -7,6 +7,6 @@
 
 #include <windows.h>
 
-int gr_app_run(HINSTANCE inst, int show);
+int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace);
 
 #endif

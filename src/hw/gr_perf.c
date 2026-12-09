@@ -4,6 +4,7 @@
 #include "base/gr_log.h"
 #include <pdh.h>
 #include <pdhmsg.h>
+#include "base/gr_events.h"
 #include <psapi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -265,7 +266,8 @@ static DWORD WINAPI sampler(LPVOID arg) {
     DWORD wait = 300;                                   /* the first numbers soon, then the steady pace */
     while (WaitForSingleObject(p->stop, wait) == WAIT_TIMEOUT) {
         sample(p);
-        PostMessageW(p->notify, p->msg, 0, 0);
+        if (p->notify) PostMessageW(p->notify, p->msg, 0, 0);
+        else gr_event_post(GR_EV_PERF, 0, 0, NULL);
         wait = (DWORD)p->interval_ms;
     }
     return 0;

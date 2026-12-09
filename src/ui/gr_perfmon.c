@@ -1,4 +1,8 @@
 #include "ui/gr_perfmon.h"
+#include "base/gr_budget.h"
+#include "base/gr_fault.h"
+#include "base/gr_incident.h"
+#include "base/gr_jobs.h"
 #include "ui/gr_widgets.h"
 #include <stdio.h>
 #include <wchar.h>
@@ -159,6 +163,76 @@ static float greedy(GrUi* ui, float x, float y, float w, const GrPerfView* v, co
     return y;
 }
 
+/* Work that must finish on time: load against its period, and the deadlines it missed. A miss is a
+   glitch someone hears or sees, so it shows in the warning colour, never averaged away. */
+static float deadlines(GrUi* ui, float x, float y, float w, const GrPerfmonExtra* e) {
+    wchar_t a[128];
+    y = gr_section(ui, x, y, w, L"DEADLINES");
+    if (!e->budget_count) return gr_row(ui, x, y, w, L"No timed work yet", L"");
+    for (int i = 0; i < e->budget_count; ++i) {
+        const GrBudgetStats* b = &e->budgets[i];
+        wchar_t name[48];
+        MultiByteToWideChar(CP_UTF8, 0, b->name, -1, name, GR_COUNT(name));
+        swprintf(a, GR_COUNT(a), L"%.0f%% avg \x00B7 %.0f%% p99 \x00B7 %llu missed", b->load_avg * 100.0, b->load_p99 * 100.0, (unsigned long long)b->misses);
+        y = gr_row(ui, x, y, w, name, a);
+        /* The load as a meter against the period; the part beyond the allowed share in the warning colour */
+        const GrRectF m = { x, y, w, gr_px(ui, 4.0f) };
+        if (gr_canvas_visible(ui->canvas, m)) {
+            gr_canvas_rect(ui->canvas, m, GR_C_TRACK, m.h * 0.5f);
+            const float lw = roundf(w * (float)GR_CLAMP(b->load_avg, 0.0, 1.0));
+            if (lw >= 1.0f) gr_canvas_rect(ui->canvas, (GrRectF){ x, y, lw, m.h }, b->misses_recent ? GR_C_WARN : GR_C_GREEDY, m.h * 0.5f);
+            const float p99 = roundf(w * (float)GR_CLAMP(b->load_p99, 0.0, 1.0));
+            if (p99 > lw) gr_canvas_rect(ui->canvas, (GrRectF){ x + lw, y, p99 - lw, m.h }, GR_C_OTHERS, 0.0f);
+        }
+        y += gr_px(ui, 8.0f);
+    }
+    return y;
+}
+
+static float scheduler(GrUi* ui, float x, float y, float w) {
+    static const wchar_t* const names[GR_PRIO_COUNT] = { L"Critical", L"Normal", L"Background" };
+    wchar_t a[128];
+    y = gr_section(ui, x, y, w, L"SCHEDULER");
+    for (int c = 0; c < GR_PRIO_COUNT; ++c) {
+        GrJobStats s;
+        gr_jobs_stats((GrPrio)c, &s);
+        swprintf(a, GR_COUNT(a), L"%d running \x00B7 %llu queued \x00B7 wait %.2f ms max", s.running, (unsigned long long)s.pending, s.wait_max_ms);
+        y = gr_row(ui, x, y, w, names[c], a);
+    }
+    return y;
+}
+
+static float incidents(GrUi* ui, float x, float y, float w) {
+    wchar_t a[128];
+    y = gr_section(ui, x, y, w, L"INCIDENTS");
+    swprintf(a, GR_COUNT(a), L"%llu faults \x00B7 %llu errors \x00B7 %llu warnings", (unsigned long long)gr_incident_total(GR_INC_FAULT),
+             (unsigned long long)gr_incident_total(GR_INC_ERROR), (unsigned long long)gr_incident_total(GR_INC_WARN));
+    y = gr_row(ui, x, y, w, L"This session", a);
+    /* Components stopped by a fault: the rest of Greedy goes on without them */
+    for (int c = 1; c < gr_comp_count(); ++c) {
+        const GrCompInfo ci = gr_comp_info(c);
+        if (ci.state != GR_COMP_FAULTED) continue;
+        wchar_t name[40];
+        MultiByteToWideChar(CP_UTF8, 0, ci.name, -1, name, GR_COUNT(name));
+        swprintf(a, GR_COUNT(a), L"stopped after %u fault%ls", ci.faults, ci.faults == 1 ? L"" : L"s");
+        y = gr_row(ui, x, y, w, name, a);
+    }
+    GrIncident last[3];
+    const int n = gr_incident_recent(last, 3);
+    GrFont* f = gr_font_get(ui->fonts, GR_FONT_UI, 400, GR_LABEL_PX * ui->scale);
+    for (int i = 0; i < n && f; ++i) {
+        if (last[i].level < GR_INC_WARN) continue;
+        const float lh = gr_px(ui, 18.0f);
+        if (gr_canvas_visible(ui->canvas, (GrRectF){ x, y, w, lh })) {
+            wchar_t t[440];
+            MultiByteToWideChar(CP_UTF8, 0, last[i].text, -1, t, GR_COUNT(t));
+            gr_text(ui->canvas, f, x, roundf(y + lh * 0.5f + gr_font_cap(f) * 0.5f), t, last[i].level >= GR_INC_ERROR ? GR_C_WARN : GR_C_TEXT_DIM, w);
+        }
+        y += lh;
+    }
+    return y;
+}
+
 float gr_perfmon_draw(GrUi* ui, GrRectF body, float scroll, const GrPerfView* v, const GrGpuList* gpus, const GrPerfmonExtra* e) {
     const float pad = gr_px(ui, 14.0f);
     const float x = body.x + pad, w = body.w - pad * 2.0f;
@@ -175,5 +249,8 @@ float gr_perfmon_draw(GrUi* ui, GrRectF body, float scroll, const GrPerfView* v,
     for (int g = 0; g < v->gpu_count; ++g) y = graphics(ui, x, y, w, v, gpus, g, e) + gap;
     y = disks(ui, x, y, w, v) + gap;
     y = greedy(ui, x, y, w, v, e) + gap;
+    y = deadlines(ui, x, y, w, e) + gap;
+    y = scheduler(ui, x, y, w) + gap;
+    y = incidents(ui, x, y, w) + gap;
     return y - top + gr_px(ui, 8.0f);
 }
