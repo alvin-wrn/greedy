@@ -6,6 +6,7 @@
 #include "scene/gr_gradeedit.h"
 #include "media/gr_colorscope.h"
 #include "base/gr_clock.h"
+#include "base/gr_hdr.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -473,8 +474,61 @@ static void color_scopes(void) {
     free(out);
 }
 
+/* HDR's sums against their standards' published values */
+static void hdr_math(void) {
+    CHECK(fabsf(gr_pq_encode(100.0f) - 0.5081f) < 0.0005f && fabsf(gr_pq_encode(1000.0f) - 0.7518f) < 0.0005f &&
+          fabsf(gr_pq_encode(10000.0f) - 1.0f) < 1e-5f && gr_pq_encode(0.0f) < 1e-5f, "PQ at 100, 1 000 and 10 000 nits (ST 2084)");
+    bool round = true;
+    for (float n = 0.01f; n <= 10000.0f; n *= 1.7f) round &= fabsf(gr_pq_decode(gr_pq_encode(n)) - n) <= n * 2e-3f + 1e-4f;
+    CHECK(round, "PQ decodes what it encodes");
+    CHECK(fabsf(gr_hlg_oetf(1.0f / 12.0f) - 0.5f) < 1e-5f && fabsf(gr_hlg_oetf(1.0f) - 1.0f) < 1e-3f &&
+          fabsf(gr_hlg_inverse(gr_hlg_oetf(0.3f)) - 0.3f) < 1e-5f, "HLG at its joint and its top (BT.2100), and back");
+    /* The tone map: untouched below the knee, never past the screen, never going back down */
+    const float lw = gr_pq_encode(4000.0f);
+    CHECK(fabsf(gr_eetf(gr_pq_encode(100.0f), 4000.0f, 400.0f) - gr_pq_encode(100.0f)) < 1e-6f, "the tone map leaves the shadows and mids alone");
+    float prev = 0.0f, top = 0.0f;
+    bool mono = true;
+    for (int i = 0; i <= 1000; ++i) {
+        const float e = gr_eetf(lw * i / 1000.0f, 4000.0f, 400.0f);
+        mono &= e >= prev - 1e-6f;
+        prev = e;
+        top = fmaxf(top, e);
+    }
+    CHECK(mono && fabsf(gr_pq_decode(top) - 400.0f) < 2.0f, "the tone map rises all the way and ends at the screen's peak");
+    CHECK(gr_eetf(0.6f, 400.0f, 1000.0f) == 0.6f, "a picture within the screen is not tone mapped");
+    float c[3] = { 3000.0f, 1500.0f, 300.0f };
+    gr_tonemap_rgb(c, 4000.0f, 400.0f);
+    CHECK(fabsf(c[1] / c[0] - 0.5f) < 1e-4f && fabsf(c[2] / c[0] - 0.1f) < 1e-4f && c[0] <= 400.5f, "tone mapping keeps a colour's ratios (its hue)");
+    float s[3];
+    const float ref[3] = { GR_HDR_REF_NITS, GR_HDR_REF_NITS, GR_HDR_REF_NITS };
+    gr_hdr_to_sdr(ref, 1000.0f, s);
+    CHECK(s[0] > 0.70f && s[0] < 0.78f, "HDR reference white lands near 75% on an SDR screen (BT.2408)");
+    const float p2020[3] = { 0.2f, 0.5f, 0.3f };
+    float a[3], b[3];
+    gr_bt2020_to_bt709(p2020, a);
+    gr_bt709_to_bt2020(a, b);
+    CHECK(fabsf(b[0] - p2020[0]) < 1e-4f && fabsf(b[1] - p2020[1]) < 1e-4f && fabsf(b[2] - p2020[2]) < 1e-4f, "BT.2020 and BT.709 there and back");
+    const float w[3] = { 1, 1, 1 };
+    gr_bt2020_to_bt709(w, a);
+    CHECK(fabsf(a[0] - 1) < 1e-4f && fabsf(a[1] - 1) < 1e-4f && fabsf(a[2] - 1) < 1e-4f, "white stays white between gamuts");
+    bool halves = true;
+    const float hv[] = { 0.0f, 1.0f, -2.5f, 0.333f, 65504.0f, 6.1e-5f, 3.0e-6f, 12.5f };
+    for (int i = 0; i < 8; ++i) halves &= fabsf(gr_half_to(gr_half_from(hv[i])) - hv[i]) <= fabsf(hv[i]) * 1e-3f + 6e-8f;
+    CHECK(halves, "half floats there and back, subnormals too");
+    /* HDR grading: the tables made for a PQ signal balance light, not codes */
+    GrGrade g;
+    gr_grade_default(&g);
+    g.lv.wb_r = 0.5f;
+    static float lut[GR_LUT_ROWS * GR_LUT_N];
+    gr_grade_luts_pq(&g, lut);
+    const int i100 = (int)(gr_pq_encode(1000.0f) * (GR_LUT_N - 1));
+    const float out = gr_pq_decode(lut[i100]), in = gr_pq_decode((float)i100 / (GR_LUT_N - 1));
+    CHECK(fabsf(out / in - 0.5f) < 0.01f, "on a PQ signal the white balance halves the light, as asked");
+}
+
 int main(void) {
     gr_clock_init();
+    hdr_math();
     studio();
     grading();
     grade_editing();

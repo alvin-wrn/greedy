@@ -26,6 +26,7 @@ float   gr_level_gamma_pos(float gamma);    /* and back */
    be neutral, false if it can't stand for neutral */
 void    gr_grade_set_balance(GrProduction* P, GrObjId src, const float gains[3]);
 bool    gr_grade_balance_pick(GrProduction* P, GrObjId src, const float rgb[3]);
+bool    gr_grade_balance_pick_light(GrProduction* P, GrObjId src, const float lin[3]);   /* from linear light (HDR) */
 void    gr_grade_set_bypass(GrProduction* P, GrObjId src, bool bypass);
 void    gr_grade_reset_levels(GrProduction* P, GrObjId src);           /* bypass is left as it is */
 void    gr_grade_reset_curve(GrProduction* P, GrObjId src, int curve);

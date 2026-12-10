@@ -1,4 +1,5 @@
 #include "scene/gr_grade.h"
+#include "base/gr_hdr.h"
 #include <math.h>
 #include <string.h>
 
@@ -178,7 +179,16 @@ void gr_curve_remove(GrCurve* c, bool periodic, int i) {
 
 /* ---- The tables ---------------------------------------------------------------------------------------- */
 
-void gr_grade_luts(const GrGrade* g, float* out) {
+static float pq_dec01(float v) { return gr_pq_decode(v) / 10000.0f; }
+static float pq_enc01(float v) { return gr_pq_encode(v * 10000.0f); }
+
+static void luts(const GrGrade* g, float* out, bool pq);
+void gr_grade_luts(const GrGrade* g, float* out) { luts(g, out, false); }
+void gr_grade_luts_pq(const GrGrade* g, float* out) { luts(g, out, true); }
+
+static void luts(const GrGrade* g, float* out, bool pq) {
+    float (*dec)(float) = pq ? pq_dec01 : gr_srgb_to_linear;
+    float (*enc)(float) = pq ? pq_enc01 : gr_linear_to_srgb;
     float master[GR_LUT_N], ch[GR_LUT_N];
     sample(&g->curve[GR_CURVE_MASTER], false, master, GR_LUT_N);
     const GrLevels* l = &g->lv;
@@ -192,7 +202,7 @@ void gr_grade_luts(const GrGrade* g, float* out) {
             /* white balance in linear light, then levels, then the master curve, then the channel's: each a
                lookup into the one before */
             float v = (float)i / (GR_LUT_N - 1);
-            if (wb[c] != 1.0f) v = gr_srgb_encode(GR_CLAMP(gr_srgb_decode(v) * wb[c], 0.0f, 1.0f));
+            if (wb[c] != 1.0f) v = enc(GR_CLAMP(dec(v) * wb[c], 0.0f, 1.0f));
             v = (v - l->in_black) / span;
             v = powf(GR_CLAMP(v, 0.0f, 1.0f), inv_gamma);
             v = l->out_black + v * (l->out_white - l->out_black);
@@ -212,16 +222,24 @@ void gr_grade_luts(const GrGrade* g, float* out) {
 
 /* ---- White balance ------------------------------------------------------------------------------------- */
 
-float gr_srgb_decode(float v) { return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f); }
-float gr_srgb_encode(float v) { return v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f; }
+float gr_srgb_decode(float v) { return gr_srgb_to_linear(v); }
+float gr_srgb_encode(float v) { return gr_linear_to_srgb(v); }
 
 bool gr_balance_from(const float rgb[3], float gains[3]) {
     float lin[3];
     for (int c = 0; c < 3; ++c) lin[c] = gr_srgb_decode(GR_CLAMP(rgb[c], 0.0f, 1.0f));
+    if (0.2126f * lin[0] + 0.7152f * lin[1] + 0.0722f * lin[2] < 0.002f) return false;     /* near black says nothing */
+    return gr_balance_from_light(lin, gains);
+}
+
+bool gr_balance_from_light(const float in[3], float gains[3]) {
+    const float m = fmaxf(in[0], fmaxf(in[1], in[2]));
+    if (!(m > 0.0f)) return false;
+    const float lin[3] = { in[0] / m, in[1] / m, in[2] / m };      /* the scale says nothing about the cast */
     const float y = 0.2126f * lin[0] + 0.7152f * lin[1] + 0.0722f * lin[2];
     const float lo = fminf(lin[0], fminf(lin[1], lin[2]));
     /* A reference must hold some of every channel: near black, or one channel all but gone, says nothing */
-    if (y < 0.002f || lo < y * 0.12f) return false;
+    if (m < 1e-5f || lo < y * 0.12f) return false;
     for (int c = 0; c < 3; ++c) gains[c] = GR_CLAMP(y / lin[c], 0.125f, 8.0f);
     return true;
 }

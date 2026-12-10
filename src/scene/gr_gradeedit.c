@@ -90,6 +90,13 @@ bool gr_grade_balance_pick(GrProduction* P, GrObjId src, const float rgb[3]) {
     return true;
 }
 
+bool gr_grade_balance_pick_light(GrProduction* P, GrObjId src, const float lin[3]) {
+    float g[3];
+    if (!gr_balance_from_light(lin, g)) return false;
+    gr_grade_set_balance(P, src, g);
+    return true;
+}
+
 void gr_grade_set_bypass(GrProduction* P, GrObjId src, bool bypass) {
     GrSource* s = edit(P, src);
     if (!s) return;

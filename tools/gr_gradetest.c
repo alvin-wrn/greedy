@@ -5,6 +5,7 @@
 #include "gfx/gr_gradepass.h"
 #include "scene/gr_grade.h"
 #include "base/gr_clock.h"
+#include "base/gr_hdr.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,6 +133,110 @@ int main(void) {
         printf("  the card against the reference in memory: at most %d of 255 apart\n", worst);
         CHECK(worst_b == 0, "the probe's before is the picture itself");
         CHECK(worst <= 2, "the card grades as the reference does (within 2 of 255)");
+    }
+
+    /* HDR: light in half floats, graded on its PQ signal and shown tone mapped, against base/gr_hdr */
+    {
+        enum { HW = 256, HH = 4 };
+        static uint16_t hx[HW * HH * 4];
+        static float nits[HW * HH][3];
+        for (int i = 0; i < HW * HH; ++i) {
+            const float t = (float)(i % HW) / (HW - 1), row = (float)(i / HW);
+            const float n = 4000.0f * t * t * t;                     /* 0 to 4 000 nits, dense in the shadows */
+            const float tint[4][3] = { { 1, 1, 1 }, { 1, 0.6f, 0.3f }, { 0.3f, 0.7f, 1 }, { 0.5f, 1, 0.4f } };
+            for (int k = 0; k < 3; ++k) {
+                nits[i][k] = n * tint[(int)row][k];
+                hx[i * 4 + k] = gr_half_from(nits[i][k] / GR_SCRGB_NITS);
+            }
+            hx[i * 4 + 3] = gr_half_from(1.0f);
+        }
+        D3D11_TEXTURE2D_DESC td;
+        memset(&td, 0, sizeof td);
+        td.Width = HW; td.Height = HH; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA sd = { hx, HW * 8, 0 };
+        ID3D11Texture2D* ht = NULL;
+        ID3D11ShaderResourceView* hin = NULL;
+        d.dev->lpVtbl->CreateTexture2D(d.dev, &td, &sd, &ht);
+        d.dev->lpVtbl->CreateShaderResourceView(d.dev, (ID3D11Resource*)ht, NULL, &hin);
+        const float peak = 4000.0f;
+        gr_gradepass_signal(gp, true, peak);
+        static float hl[GR_LUT_ROWS * GR_LUT_N];
+        gr_grade_luts_pq(&g, hl);
+        /* What the screen shows with no grade: read back */
+        ID3D11ShaderResourceView* pl = gr_gradepass_plain(gp, &d, hin, HW, HH, 0, 1);
+        CHECK(pl != NULL, "HDR shown with no grade");
+        int worst_plain = 99;
+        if (pl) {
+            ID3D11Resource* res = NULL;
+            pl->lpVtbl->GetResource(pl, &res);
+            D3D11_TEXTURE2D_DESC st;
+            memset(&st, 0, sizeof st);
+            st.Width = HW; st.Height = HH; st.MipLevels = 1; st.ArraySize = 1; st.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            st.SampleDesc.Count = 1; st.Usage = D3D11_USAGE_STAGING; st.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ID3D11Texture2D* stg = NULL;
+            d.dev->lpVtbl->CreateTexture2D(d.dev, &st, NULL, &stg);
+            d.ctx->lpVtbl->CopyResource(d.ctx, (ID3D11Resource*)stg, res);
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (SUCCEEDED(d.ctx->lpVtbl->Map(d.ctx, (ID3D11Resource*)stg, 0, D3D11_MAP_READ, 0, &m))) {
+                worst_plain = 0;
+                for (int i = 0; i < HW * HH; ++i) {
+                    const uint32_t v = ((const uint32_t*)((const char*)m.pData + (size_t)(i / HW) * m.RowPitch))[i % HW];
+                    float o[3];
+                    gr_hdr_to_sdr(nits[i], peak, o);
+                    const int got3[3] = { (int)((v >> 16) & 255), (int)((v >> 8) & 255), (int)(v & 255) };
+                    for (int k = 0; k < 3; ++k) worst_plain = GR_MAX(worst_plain, abs(got3[k] - (int)lrintf(o[k] * 255.0f)));
+                }
+                d.ctx->lpVtbl->Unmap(d.ctx, (ID3D11Resource*)stg, 0);
+            }
+            GR_RELEASE(stg);
+            GR_RELEASE(res);
+        }
+        printf("  HDR tone mapped to SDR, the card against base/gr_hdr: at most %d of 255 apart\n", worst_plain);
+        CHECK(worst_plain <= 2, "HDR is tone mapped as base/gr_hdr does (within 2 of 255)");
+        /* Graded: the probe holds the PQ signal before and after */
+        CHECK(gr_gradepass_run(gp, &d, hin, HW, HH, 0, 2, hl, 2, hue, g.lv.saturation) != NULL, "HDR is graded");
+        got = false;
+        for (int k = 0; k < 50 && !got; ++k) { got = gr_gradepass_probe(gp, &d, hin, HW, HH, &before, &after, &pw, &ph); if (!got) Sleep(2); }
+        int worst_sig = 99, worst_grade = 99;
+        if (got && pw == HW && ph == HH) {
+            worst_sig = worst_grade = 0;
+            for (int i = 0; i < HW * HH; ++i) {
+                float sig[3], o[3];
+                for (int k = 0; k < 3; ++k) sig[k] = gr_pq_encode(gr_half_to(hx[i * 4 + k]) * GR_SCRGB_NITS);
+                const int b3[3] = { (int)((before[i] >> 16) & 255), (int)((before[i] >> 8) & 255), (int)(before[i] & 255) };
+                for (int k = 0; k < 3; ++k) worst_sig = GR_MAX(worst_sig, abs(b3[k] - (int)lrintf(sig[k] * 255.0f)));
+                reference(hl, hue, g.lv.saturation, sig, o);
+                const int a3[3] = { (int)((after[i] >> 16) & 255), (int)((after[i] >> 8) & 255), (int)(after[i] & 255) };
+                for (int k = 0; k < 3; ++k) worst_grade = GR_MAX(worst_grade, abs(a3[k] - (int)lrintf(o[k] * 255.0f)));
+            }
+        }
+        printf("  HDR probe: PQ signal at most %d of 255 off, graded at most %d of 255 off\n", worst_sig, worst_grade);
+        CHECK(worst_sig <= 1, "the HDR probe holds the PQ signal");
+        CHECK(worst_grade <= 2, "HDR is graded on its PQ signal as the reference does");
+        /* Timed at UHD */
+        static uint16_t row[3840 * 4];
+        uint16_t* big = (uint16_t*)malloc((size_t)3840 * 2160 * 8);
+        for (int y = 0; big && y < 2160; ++y) {
+            for (int x = 0; x < 3840; ++x)
+                for (int k = 0; k < 4; ++k) row[x * 4 + k] = k == 3 ? gr_half_from(1.0f) : hx[((x % HW) + (y % HH) * HW) * 4 + k];
+            memcpy(big + (size_t)y * 3840 * 4, row, sizeof row);
+        }
+        td.Width = 3840; td.Height = 2160; td.MipLevels = 0;          /* with its mip levels, as the Preview holds it */
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET; td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        ID3D11Texture2D* bt = NULL;
+        ID3D11ShaderResourceView* bin = NULL;
+        if (big && SUCCEEDED(d.dev->lpVtbl->CreateTexture2D(d.dev, &td, NULL, &bt))) {
+            d.ctx->lpVtbl->UpdateSubresource(d.ctx, (ID3D11Resource*)bt, 0, NULL, big, 3840 * 8, 0);
+            d.dev->lpVtbl->CreateShaderResourceView(d.dev, (ID3D11Resource*)bt, NULL, &bin);
+            d.ctx->lpVtbl->GenerateMips(d.ctx, bin);
+            g_hue = hue;
+            printf("  HDR 3840x2160 full: %.2f ms, at 1920x1080: %.2f ms\n", gpu_ms(&d, gp, bin, 3840, 2160, 0, hl, 60), gpu_ms(&d, gp, bin, 3840, 2160, 1, hl, 60));
+        }
+        GR_RELEASE(bin); GR_RELEASE(bt);
+        free(big);
+        gr_gradepass_signal(gp, false, 0.0f);
+        GR_RELEASE(hin); GR_RELEASE(ht);
     }
 
     /* Timing on real sizes */

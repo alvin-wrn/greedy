@@ -1,5 +1,7 @@
 #include "ui/gr_gradeui.h"
+#include "base/gr_hdr.h"
 #include "gfx/gr_gradepass.h"
+#include "media/gr_preview.h"
 #include "media/gr_colorscope.h"
 #include "scene/gr_grade.h"
 #include "scene/gr_gradeedit.h"
@@ -42,6 +44,9 @@ struct GrGradeUi {
     bool have_grade, active, hue;
     GrPreviewSource src;
     ID3D11ShaderResourceView *raw, *graded;
+    ID3D11ShaderResourceView* plain;           /* the picture with no grade as shown: raw for SDR, tone mapped for HDR */
+    bool hdr;                                  /* the picture is HDR: graded on its PQ signal, scopes in nits */
+    float peak;
     int w, h;
     uint64_t frame;
     /* Editing */
@@ -102,21 +107,32 @@ static GrObjId target(const GrGradeUi* g, bool make) { return gr_grade_source(gr
 ID3D11ShaderResourceView* gr_gradeui_picture(GrGradeUi* g, GrUi* ui, const GrPreviewSource* s, ID3D11ShaderResourceView* in,
                                              int w, int h, uint64_t frame, float scale) {
     if (memcmp(&g->src, s, sizeof *s)) { g->src = *s; g->pt = -1; g->have_probe = false; g->probe_key = 0; }
+    float peak = 0.0f;
+    const bool hdr = gr_preview_hdr(&peak);
+    if (hdr != g->hdr || peak != g->peak) { g->hdr = hdr; g->peak = peak; g->have_grade = false; g->probe_key = 0; g->have_probe = false; }
     GrGrade gr;
     gr_grade_of(gr_studio(), target(g, false), &gr);
     if (!g->have_grade || memcmp(&gr, &g->grade, sizeof gr)) {
         g->grade = gr;
         g->have_grade = true;
-        gr_grade_luts(&gr, g->lut);
+        if (hdr) gr_grade_luts_pq(&gr, g->lut); else gr_grade_luts(&gr, g->lut);
         g->lut_ver++;
         g->active = !gr_grade_neutral(&gr);
         g->hue = gr_grade_hue_active(&gr);
     }
     if (!g->pass) g->pass = gr_gradepass_create();
+    gr_gradepass_signal(g->pass, hdr, peak);
     int level = 0;
     if (scale > 0.0f && scale < 1.0f) level = (int)floorf(log2f(1.0f / scale) + 1e-4f);
     ID3D11ShaderResourceView* out = gr_gradepass_run(g->pass, ui->dev, in, w, h, level, frame, g->active ? g->lut : NULL, g->lut_ver, g->hue,
                                                      g->grade.lv.saturation);
+    /* HDR can't be shown as it is: with no grade it is still tone mapped, and so is the split's original */
+    g->plain = in;
+    if (hdr && (!out || g->split)) {
+        ID3D11ShaderResourceView* pl = gr_gradepass_plain(g->pass, ui->dev, in, w, h, level, frame);
+        if (pl) g->plain = pl;
+        if (!out) out = pl;
+    }
     g->raw = in;
     g->graded = out ? out : in;
     g->w = w;
@@ -234,7 +250,8 @@ static uint32_t hue_rgb(float h, float chroma, float luma) {
 }
 
 static void readout(const GrGradeUi* g, wchar_t* t, int cap, float x, float y) {
-    if (g->tab == TAB_CURVES) swprintf(t, cap, L"In %d  \x2192  Out %d", (int)lrintf(x * 255.0f), (int)lrintf(y * 255.0f));
+    if (g->tab == TAB_CURVES && g->hdr) swprintf(t, cap, L"In %.4g nits  \x2192  Out %.4g nits", gr_pq_decode(x), gr_pq_decode(y));
+    else if (g->tab == TAB_CURVES) swprintf(t, cap, L"In %d  \x2192  Out %d", (int)lrintf(x * 255.0f), (int)lrintf(y * 255.0f));
     else if (g->huem == 0) swprintf(t, cap, L"Hue %.0f\x00B0  \x00B7  turn %+.0f\x00B0", x * 360.0f, (y - 0.5f) * 360.0f);
     else if (g->huem == 1) swprintf(t, cap, L"Hue %.0f\x00B0  \x00B7  saturation \x00D7%.2f", x * 360.0f, y * 2.0f);
     else swprintf(t, cap, L"Hue %.0f\x00B0  \x00B7  luma %+.3f", x * 360.0f, y - 0.5f);
@@ -325,6 +342,8 @@ static void draw_toolbar(GrGradeUi* g, GrUi* ui, GrPanel* p) {
             const float px = GR_CLAMP((g->mx - pl.x) / pl.w, 0.0f, 1.0f);
             readout(g, s, 112, px, gr_curve_eval(k, gr_curve_periodic(id), px));
         } else swprintf(s, 112, L"Click the curve: a point  \x00B7  Double-click: remove  \x00B7  Drag on the picture: bend it there");
+    } else if (g->tab == TAB_SCOPES && g->hdr) {
+        swprintf(s, 112, L"HDR \x00B7 PQ signal \x00B7 mastered to %.0f nits (violet line)", g->peak);
     } else if (g->tab == TAB_LEVELS) {
         const GrLevels* l = &g->grade.lv;
         const int n = swprintf(s, 112, L"Input %d \x00B7 %.2f \x00B7 %d    Output %d \x00B7 %d", (int)lrintf(l->in_black * 255.0f), l->gamma,
@@ -517,6 +536,23 @@ static void draw_scope(GrGradeUi* g, GrUi* ui) {
         gr_canvas_line(c, cx, cy, cx + cosf(a) * k * 0.55f, cy - sinf(a) * k * 0.55f, 1.0f, GR_RGBA(0xE5B454, 0x90));
         return;
     }
+    if (g->hdr && g->scope != GR_CSCOPE_HISTOGRAM) {
+        /* HDR: the PQ signal, marked in nits where they fall; reference white (203) stronger */
+        static const float kNits[] = { 1.0f, 10.0f, 100.0f, 203.0f, 1000.0f, 4000.0f, 10000.0f };
+        static const wchar_t* const kLab[] = { L"1", L"10", L"100", L"203", L"1k", L"4k", L"10k" };
+        for (int i = 0; i < 7; ++i) {
+            const float y = roundf(r.y + r.h * (1.0f - gr_pq_encode(kNits[i])));
+            gr_canvas_rect(c, (GrRectF){ r.x, y, r.w, 1.0f }, kNits[i] == 203.0f ? GR_RGBA(0xE5B454, 0xA0) : grat, 0.0f);
+            if (f) gr_text(c, f, r.x - gr_px(ui, 6.0f) - gr_font_width(f, kLab[i], -1), roundf(y + gr_font_cap(f) * 0.5f), kLab[i], GR_RGBA(0xE5B454, 0xC0), 0.0f);
+        }
+        if (g->peak > 0.0f) {
+            const float y = roundf(r.y + r.h * (1.0f - gr_pq_encode(g->peak)));
+            gr_canvas_rect(c, (GrRectF){ r.x, y, r.w, 1.0f }, GR_RGBA(0x8A69F8, 0xB0), 0.0f);
+        }
+        if (g->scope == GR_CSCOPE_PARADE)
+            for (int i = 1; i < 3; ++i) gr_canvas_rect(c, (GrRectF){ roundf(r.x + r.w * i / 3.0f), r.y, 1.0f, r.h }, grat, 0.0f);
+        return;
+    }
     for (int i = 0; i <= 4; ++i) {
         const float y = roundf(r.y + r.h * (1.0f - i / 4.0f));
         gr_canvas_rect(c, (GrRectF){ r.x, y, r.w, 1.0f }, grat, 0.0f);
@@ -534,7 +570,7 @@ static void draw_split_picture(GrGradeUi* g, GrUi* ui) {
     const GrRectF s = g->shown;
     if (!g->split || s.w <= 0.0f || !g->raw) return;
     const float x = roundf(s.x + s.w * GR_CLAMP(g->split_k, 0.0f, 1.0f));
-    if (x > s.x) gr_canvas_image(ui->canvas, (GrRectF){ s.x, s.y, x - s.x, s.h }, g->raw, (GrRectF){ 0, 0, (x - s.x) / s.w, 1 }, 1.0f);
+    if (x > s.x) gr_canvas_image(ui->canvas, (GrRectF){ s.x, s.y, x - s.x, s.h }, g->plain ? g->plain : g->raw, (GrRectF){ 0, 0, (x - s.x) / s.w, 1 }, 1.0f);
 }
 
 /* The line itself, over the tools, so it can be taken anywhere */
@@ -597,7 +633,7 @@ static bool picked(const GrGradeUi* g, float x, float y, float* value) {
     return true;
 }
 
-/* The colour of the picture as it came, averaged over 5 x 5 pixels of the copy read back (each already the
+/* The light of the picture as it came, averaged over 5 x 5 pixels of the copy read back (each already the
    mean of many of the picture's) around a point of the picture shown */
 static bool avg_under(const GrGradeUi* g, float x, float y, float rgb[3]) {
     if (!g->have_probe || g->shown.w <= 0.0f || !gr_rectf_has(g->shown, x, y)) return false;
@@ -610,11 +646,11 @@ static bool avg_under(const GrGradeUi* g, float x, float y, float rgb[3]) {
             if (px < 0 || py < 0 || px >= g->pw || py >= g->ph) continue;
             float c[3];
             gr_color_px(g->before[(size_t)py * g->pw + px], c);
-            for (int k = 0; k < 3; ++k) acc[k] += gr_srgb_decode(c[k]);     /* averaged as light, not as code values */
+            for (int k = 0; k < 3; ++k) acc[k] += g->hdr ? gr_pq_decode(c[k]) : gr_srgb_decode(c[k]);   /* averaged as light, not as code values */
             n++;
         }
     if (!n) return false;
-    for (int k = 0; k < 3; ++k) rgb[k] = gr_srgb_encode(acc[k] / n);
+    for (int k = 0; k < 3; ++k) rgb[k] = acc[k] / n;                 /* linear light (nits for HDR) */
     return true;
 }
 
@@ -676,7 +712,7 @@ void gr_gradeui_press(GrGradeUi* g, GrPanel* p, uint32_t id, float x, float y, i
             if (i == 1) {
                 /* White balance: what is under the pointer, a few pixels around, of the picture as it came */
                 float rgb[3];
-                if (avg_under(g, x, y, rgb)) gr_grade_balance_pick(P, target(g, true), rgb);
+                if (avg_under(g, x, y, rgb)) gr_grade_balance_pick_light(P, target(g, true), rgb);
                 g->wb_arm = false;
                 break;
             }

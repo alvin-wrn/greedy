@@ -60,11 +60,15 @@ void  gr_curve_remove(GrCurve* c, bool periodic, int i);
 /* The six tables: rows 0..2 red, green, blue output for each input; rows 3..5 hue shift (turns, + 0.5),
    saturation (x 2), luma (+ 0.5) for each hue */
 void  gr_grade_luts(const GrGrade* g, float* out);
+/* The same for a picture whose signal is PQ (HDR): the curves and levels act on the PQ signal, as HDR grading
+   does, and the white balance's gains are applied to its light */
+void  gr_grade_luts_pq(const GrGrade* g, float* out);
 
 /* White balance from a colour that should be neutral (a grey card, a white wall), as the picture has it
    (0..1, sRGB-encoded): the gains, in linear light, that make it grey of the same luminance. False when it
    is too dark or too saturated to stand for neutral (a channel near black). */
 bool  gr_balance_from(const float rgb[3], float gains[3]);
+bool  gr_balance_from_light(const float lin[3], float gains[3]);   /* from linear light (any scale) */
 /* The gains read as a colour temperature shift and a tint: how far toward blue (+) or amber (-), toward
    magenta (+) or green (-), in stops; for a readout */
 void  gr_balance_describe(const float gains[3], float* temp, float* tint);

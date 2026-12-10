@@ -88,7 +88,11 @@ void     gr_preview_seek(int64_t t);
 void     gr_preview_step(int frames);
 /* On the drawing thread: the colour (BGRA as stored, 8 bits each) of a pixel of the picture shown. Read back
    without waiting: false until it arrives, a frame or so later (an event then redraws the view) */
-bool     gr_preview_pixel(GrDevice* d, int x, int y, uint32_t* bgra);                     /* +1 / -1: a frame on or back, paused */
+bool     gr_preview_pixel(GrDevice* d, int x, int y, uint32_t* bgra);
+/* The picture shown is HDR (half floats, linear scRGB: 1.0 = 80 nits), mastered up to *peak_nits; and the
+   last pixel read, as light (gr_preview_pixel gives its colour as an SDR screen shows it) */
+bool     gr_preview_hdr(float* peak_nits);
+bool     gr_preview_pixel_nits(float nits[3]);                     /* +1 / -1: a frame on or back, paused */
 void     gr_preview_scope_unlock(void);
 
 #endif

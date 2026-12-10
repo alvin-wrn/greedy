@@ -136,7 +136,7 @@ static const struct { const wchar_t* ext; uint8_t type; } kKnown[] = {
     { L"wma", GR_MT_AUDIO }, { L"ac3", GR_MT_AUDIO }, { L"eac3", GR_MT_AUDIO }, { L"dts", GR_MT_AUDIO }, { L"caf", GR_MT_AUDIO },
     { L"w64", GR_MT_AUDIO }, { L"rf64", GR_MT_AUDIO }, { L"mka", GR_MT_AUDIO }, { L"amr", GR_MT_AUDIO }, { L"mid", GR_MT_AUDIO },
     { L"png", GR_MT_IMAGE }, { L"jpg", GR_MT_IMAGE }, { L"jpeg", GR_MT_IMAGE }, { L"tif", GR_MT_IMAGE }, { L"tiff", GR_MT_IMAGE },
-    { L"bmp", GR_MT_IMAGE }, { L"gif", GR_MT_IMAGE }, { L"webp", GR_MT_IMAGE }, { L"exr", GR_MT_IMAGE }, { L"dpx", GR_MT_IMAGE },
+    { L"bmp", GR_MT_IMAGE }, { L"gif", GR_MT_IMAGE }, { L"webp", GR_MT_IMAGE }, { L"exr", GR_MT_IMAGE }, { L"dpx", GR_MT_IMAGE }, { L"jxr", GR_MT_IMAGE }, { L"wdp", GR_MT_IMAGE },
     { L"tga", GR_MT_IMAGE }, { L"psd", GR_MT_IMAGE }, { L"heic", GR_MT_IMAGE }, { L"heif", GR_MT_IMAGE }, { L"avif", GR_MT_IMAGE },
     { L"cr2", GR_MT_IMAGE }, { L"cr3", GR_MT_IMAGE }, { L"nef", GR_MT_IMAGE }, { L"arw", GR_MT_IMAGE }, { L"dng", GR_MT_IMAGE },
     { L"hdr", GR_MT_IMAGE }, { L"svg", GR_MT_IMAGE }, { L"jxl", GR_MT_IMAGE }, { L"ico", GR_MT_IMAGE },

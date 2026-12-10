@@ -1,6 +1,7 @@
 #include "media/gr_preview.h"
 #include "base/gr_clock.h"
 #include "base/gr_events.h"
+#include "base/gr_hdr.h"
 #include "base/gr_jobs.h"
 #include "base/gr_log.h"
 #include "media/gr_audiopeek.h"
@@ -9,6 +10,7 @@
 #include "media/gr_wgc.h"
 #include <dxgi1_5.h>
 #include <wincodec.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -25,6 +27,9 @@ static const GUID kIidWic      = { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x5
 static const GUID kPbgra       = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x10 } };
 
 #define MAX_SIDE 8192
+#define HDR_MAX_SIDE 4096   /* HDR pictures are kept in half floats, twice the memory: 128 MB at most */
+static const GUID kPrgbaFloat  = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x1a } };
+static const GUID kIidFmtInfo2 = { 0xa9db33a2, 0xaf5f, 0x43c7, { 0xb6, 0x79, 0x74, 0xf5, 0x98, 0x4b, 0x5a, 0xa4 } };
 enum { MODE_NONE, MODE_CARD, MODE_MEMORY, MODE_TEXTURE };
 
 static struct {
@@ -49,6 +54,8 @@ static struct {
     ID3D11Texture2D* ready_tex;           /* MODE_TEXTURE: made whole by a worker, mips and all */
     ID3D11ShaderResourceView* ready_srv;
     int             rw, rh;
+    bool            ready_hdr;            /* the texture made is HDR: half floats, linear scRGB */
+    float           ready_peak;
     bool            have_luid;
     /* The view's side (drawing thread) */
     GrDevice*       dev;
@@ -58,6 +65,8 @@ static struct {
     ID3D11Texture2D* pic;
     ID3D11ShaderResourceView* srv;
     int             pw, ph;
+    bool            hdr;                  /* the picture shown is HDR, mastered up to peak nits */
+    float           peak;
     LONG            shown_gen;
     /* One pixel read back for the view's readout: two 1x1 copies in flight, never waited for */
     ID3D11Texture2D* probe[2];
@@ -66,6 +75,7 @@ static struct {
     bool            probe_busy[2];
     int             got_x, got_y;
     uint32_t        got;
+    float           got_nits[3];          /* an HDR picture's: the pixel's light */
     bool            got_ok;
     /* Stats */
     uint64_t        frames, skipped, fps_frames;
@@ -713,6 +723,116 @@ static bool make_texture(ID3D11Device* dev, const uint8_t* px, int w, int h, ID3
     return ok;
 }
 
+/* The same in half floats for an HDR picture (linear scRGB, premultiplied): levels averaged as light */
+static bool make_texture_half(ID3D11Device* dev, const uint16_t* px, int w, int h, ID3D11Texture2D** tex, ID3D11ShaderResourceView** srv) {
+    int levels = 1;
+    for (int m = w > h ? w : h; m > 1; m >>= 1) ++levels;
+    if (levels > 16) return false;
+    D3D11_SUBRESOURCE_DATA init[16];
+    size_t total = 0;
+    for (int l = 1, lw = w, lh = h; l < levels; ++l) { lw = lw > 1 ? lw / 2 : 1; lh = lh > 1 ? lh / 2 : 1; total += (size_t)lw * (size_t)lh * 4u; }
+    uint16_t* chain = total ? (uint16_t*)malloc(total * 2u) : NULL;
+    if (total && !chain) return false;
+    init[0].pSysMem = px;
+    init[0].SysMemPitch = (UINT)w * 8u;
+    init[0].SysMemSlicePitch = 0;
+    const uint16_t* src = px;
+    uint16_t* dst = chain;
+    int sw = w, sh = h;
+    for (int l = 1; l < levels; ++l) {
+        const int dw = sw > 1 ? sw / 2 : 1, dh = sh > 1 ? sh / 2 : 1;
+        for (int y = 0; y < dh; ++y) {
+            const uint16_t* r0 = src + (size_t)GR_MIN(2 * y, sh - 1) * (size_t)sw * 4u;
+            const uint16_t* r1 = src + (size_t)GR_MIN(2 * y + 1, sh - 1) * (size_t)sw * 4u;
+            uint16_t* o = dst + (size_t)y * (size_t)dw * 4u;
+            for (int x = 0; x < dw; ++x) {
+                const size_t a = (size_t)GR_MIN(2 * x, sw - 1) * 4u, b = (size_t)GR_MIN(2 * x + 1, sw - 1) * 4u;
+                for (int k = 0; k < 4; ++k)
+                    o[x * 4 + k] = gr_half_from(0.25f * (gr_half_to(r0[a + k]) + gr_half_to(r0[b + k]) + gr_half_to(r1[a + k]) + gr_half_to(r1[b + k])));
+            }
+        }
+        init[l].pSysMem = dst;
+        init[l].SysMemPitch = (UINT)dw * 8u;
+        init[l].SysMemSlicePitch = 0;
+        src = dst;
+        dst += (size_t)dw * (size_t)dh * 4u;
+        sw = dw;
+        sh = dh;
+    }
+    D3D11_TEXTURE2D_DESC td;
+    memset(&td, 0, sizeof td);
+    td.Width = (UINT)w;
+    td.Height = (UINT)h;
+    td.MipLevels = (UINT)levels;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    bool ok = SUCCEEDED(dev->lpVtbl->CreateTexture2D(dev, &td, init, tex)) &&
+              SUCCEEDED(dev->lpVtbl->CreateShaderResourceView(dev, (ID3D11Resource*)*tex, NULL, srv));
+    if (!ok) { GR_RELEASE(*srv); GR_RELEASE(*tex); }
+    free(chain);
+    return ok;
+}
+
+/* Whether a picture's pixels are light beyond white (floating or fixed point: JPEG XR, OpenEXR, Radiance
+   through their codecs) rather than 0..1 codes */
+static bool hdr_format(IWICImagingFactory* f, IWICBitmapSource* src) {
+    WICPixelFormatGUID pf;
+    if (FAILED(IWICBitmapSource_GetPixelFormat(src, &pf))) return false;
+    IWICComponentInfo* ci = NULL;
+    IWICPixelFormatInfo2* pi = NULL;
+    bool hdr = false;
+    if (SUCCEEDED(IWICImagingFactory_CreateComponentInfo(f, &pf, &ci)) && SUCCEEDED(ci->lpVtbl->QueryInterface(ci, &kIidFmtInfo2, (void**)&pi))) {
+        WICPixelFormatNumericRepresentation r;
+        if (SUCCEEDED(IWICPixelFormatInfo2_GetNumericRepresentation(pi, &r)))
+            hdr = r == WICPixelFormatNumericRepresentationFloat || r == WICPixelFormatNumericRepresentationFixed;
+    }
+    if (pi) IWICPixelFormatInfo2_Release(pi);
+    if (ci) IWICComponentInfo_Release(ci);
+    return hdr;
+}
+
+/* An HDR picture read as linear scRGB in half floats, a strip at a time (never all of it in 32-bit floats),
+   and the light it is mastered to: the brightest channel's 99.98th percentile, so a few hot pixels don't set it */
+static bool read_hdr(IWICImagingFactory* f, IWICBitmapSource* src, UINT w, UINT h, uint16_t** out, float* peak) {
+    IWICFormatConverter* cv = NULL;
+    enum { STRIP = 64, BINS = 1024 };
+    float* strip = (float*)malloc((size_t)w * STRIP * 16u);
+    uint16_t* hx = (uint16_t*)malloc((size_t)w * h * 8u);
+    uint32_t* hist = (uint32_t*)calloc(BINS, sizeof(uint32_t));
+    bool ok = strip && hx && hist && SUCCEEDED(IWICImagingFactory_CreateFormatConverter(f, &cv)) &&
+              SUCCEEDED(IWICFormatConverter_Initialize(cv, src, &kPrgbaFloat, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom));
+    for (UINT y0 = 0; ok && y0 < h; y0 += STRIP) {
+        const UINT n = GR_MIN((UINT)STRIP, h - y0);
+        const WICRect rc = { 0, (INT)y0, (INT)w, (INT)n };
+        if (FAILED(IWICFormatConverter_CopyPixels(cv, &rc, w * 16u, w * n * 16u, (BYTE*)strip))) { ok = false; break; }
+        for (size_t i = 0; i < (size_t)w * n; ++i) {
+            const float* p = strip + i * 4;
+            uint16_t* o = hx + ((size_t)y0 * w + i) * 4;
+            for (int k = 0; k < 4; ++k) o[k] = gr_half_from(isfinite(p[k]) ? GR_CLAMP(p[k], -65000.0f, 65000.0f) : 0.0f);
+            const float a = p[3] > 1e-6f ? p[3] : 1.0f;
+            const float m = fmaxf(p[0], fmaxf(p[1], p[2])) / a * GR_SCRGB_NITS;
+            hist[GR_CLAMP((int)(gr_pq_encode(m) * (BINS - 1) + 0.5f), 0, BINS - 1)]++;
+        }
+    }
+    if (ok) {
+        const uint64_t total = (uint64_t)w * h, keep = total - total / 5000u;
+        uint64_t run = 0;
+        int b = 0;
+        for (; b < BINS - 1 && run + hist[b] < keep; ++b) run += hist[b];
+        *peak = fmaxf(gr_pq_decode((float)b / (BINS - 1)), 100.0f);
+        *out = hx;
+        hx = NULL;
+    }
+    if (cv) IWICFormatConverter_Release(cv);
+    free(strip);
+    free(hx);
+    free(hist);
+    return ok;
+}
+
 static void load_image(void* arg) {
     ImageJob* j = (ImageJob*)arg;
     const HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -722,6 +842,9 @@ static void load_image(void* arg) {
     IWICBitmapScaler* sc = NULL;
     IWICFormatConverter* cv = NULL;
     uint8_t* px = NULL;
+    uint16_t* hx = NULL;                                   /* an HDR picture's half floats */
+    float peak = 0.0f;
+    bool hdr = false;
     UINT w = 0, h = 0;
     bool ok = false;
     if (SUCCEEDED(CoCreateInstance(&kClsidWic, NULL, CLSCTX_INPROC_SERVER, &kIidWic, (void**)&f)) &&
@@ -729,8 +852,10 @@ static void load_image(void* arg) {
         SUCCEEDED(IWICBitmapDecoder_GetFrame(dec, 0, &fr)) &&
         SUCCEEDED(IWICBitmapFrameDecode_GetSize(fr, &w, &h)) && w && h) {
         IWICBitmapSource* src = (IWICBitmapSource*)fr;
-        if (w > MAX_SIDE || h > MAX_SIDE) {            /* larger than any card shows at once: scaled down */
-            const double k = (double)MAX_SIDE / (double)(w > h ? w : h);
+        hdr = hdr_format(f, src);
+        const UINT side = hdr ? HDR_MAX_SIDE : MAX_SIDE;
+        if (w > side || h > side) {                    /* larger than any card shows at once: scaled down */
+            const double k = (double)side / (double)(w > h ? w : h);
             const UINT nw = (UINT)((double)w * k), nh = (UINT)((double)h * k);
             if (SUCCEEDED(IWICImagingFactory_CreateBitmapScaler(f, &sc)) && SUCCEEDED(IWICBitmapScaler_Initialize(sc, src, nw ? nw : 1, nh ? nh : 1, WICBitmapInterpolationModeFant))) {
                 src = (IWICBitmapSource*)sc;
@@ -738,7 +863,8 @@ static void load_image(void* arg) {
                 h = nh ? nh : 1;
             }
         }
-        if (SUCCEEDED(IWICImagingFactory_CreateFormatConverter(f, &cv)) &&
+        if (hdr) ok = read_hdr(f, src, w, h, &hx, &peak);
+        else if (SUCCEEDED(IWICImagingFactory_CreateFormatConverter(f, &cv)) &&
             SUCCEEDED(IWICFormatConverter_Initialize(cv, src, &kPbgra, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom)) &&
             (px = (uint8_t*)malloc((size_t)w * h * 4u)) != NULL &&
             SUCCEEDED(IWICFormatConverter_CopyPixels(cv, NULL, w * 4u, w * h * 4u, px)))
@@ -757,7 +883,24 @@ static void load_image(void* arg) {
     AcquireSRWLockShared(&P.lock);
     if (ok && P.made_dev && j->gen == P.gen) { dev = P.made_dev; dev->lpVtbl->AddRef(dev); }
     ReleaseSRWLockShared(&P.lock);
-    const bool made = dev && make_texture(dev, px, (int)w, (int)h, &tex, &srv);
+    const bool made = dev && (hdr ? make_texture_half(dev, hx, (int)w, (int)h, &tex, &srv) : make_texture(dev, px, (int)w, (int)h, &tex, &srv));
+    if (ok && hdr && !made) {
+        /* No card to take it: shown tone mapped into 8 bits instead */
+        px = (uint8_t*)malloc((size_t)w * h * 4u);
+        if (!px) ok = false;
+        for (size_t i = 0; px && i < (size_t)w * h; ++i) {
+            const float a = gr_half_to(hx[i * 4 + 3]), ia = a > 1e-6f ? 1.0f / a : 1.0f;
+            const float n[3] = { gr_half_to(hx[i * 4]) * ia * GR_SCRGB_NITS, gr_half_to(hx[i * 4 + 1]) * ia * GR_SCRGB_NITS, gr_half_to(hx[i * 4 + 2]) * ia * GR_SCRGB_NITS };
+            float s[3];
+            gr_hdr_to_sdr(n, peak, s);
+            const float aa = GR_CLAMP(a, 0.0f, 1.0f);
+            px[i * 4 + 0] = (uint8_t)(s[2] * aa * 255.0f + 0.5f);
+            px[i * 4 + 1] = (uint8_t)(s[1] * aa * 255.0f + 0.5f);
+            px[i * 4 + 2] = (uint8_t)(s[0] * aa * 255.0f + 0.5f);
+            px[i * 4 + 3] = (uint8_t)(aa * 255.0f + 0.5f);
+        }
+    }
+    free(hx);
     AcquireSRWLockExclusive(&P.lock);
     const bool current = j->gen == P.gen;
     if (current && made && dev == P.made_dev) {
@@ -769,6 +912,8 @@ static void load_image(void* arg) {
         srv = NULL;
         P.rw = (int)w;
         P.rh = (int)h;
+        P.ready_hdr = hdr;
+        P.ready_peak = peak;
         P.mode = MODE_TEXTURE;
         P.on_card = false;
     } else if (current && ok) {
@@ -934,7 +1079,15 @@ bool gr_preview_pixel(GrDevice* d, int x, int y, uint32_t* bgra) {
         if (!P.probe_busy[i]) continue;
         D3D11_MAPPED_SUBRESOURCE m;
         if (cx->lpVtbl->Map(cx, (ID3D11Resource*)P.probe[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) == S_OK) {
-            P.got = *(const uint32_t*)m.pData;
+            if (P.probe_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                /* HDR: the pixel's light, and the colour the screen shows for it */
+                const uint16_t* hp = (const uint16_t*)m.pData;
+                const float a = gr_half_to(hp[3]), ia = a > 1e-6f ? 1.0f / a : 1.0f;
+                for (int k = 0; k < 3; ++k) P.got_nits[k] = fmaxf(gr_half_to(hp[k]) * ia, 0.0f) * GR_SCRGB_NITS;
+                float s[3];
+                gr_hdr_to_sdr(P.got_nits, P.peak, s);
+                P.got = 0xFF000000u | ((uint32_t)(s[0] * 255.0f + 0.5f) << 16) | ((uint32_t)(s[1] * 255.0f + 0.5f) << 8) | (uint32_t)(s[2] * 255.0f + 0.5f);
+            } else P.got = *(const uint32_t*)m.pData;
             P.got_x = P.probe_x[i];
             P.got_y = P.probe_y[i];
             P.got_ok = true;
@@ -1056,6 +1209,7 @@ ID3D11ShaderResourceView* gr_preview_picture(GrDevice* d, int* w, int* h) {
     const LONG gen = P.gen;
     if (P.shown_gen != gen) {                           /* another source: the old picture is not shown */
         P.shown_gen = gen;
+        P.hdr = false;
         GR_RELEASE(P.srv);
         GR_RELEASE(P.pic);
         P.pw = P.ph = 0;
@@ -1077,6 +1231,7 @@ ID3D11ShaderResourceView* gr_preview_picture(GrDevice* d, int* w, int* h) {
                 else drop_opened();
             }
             if (P.keyed && P.keyed->lpVtbl->AcquireSync(P.keyed, 1, 0) == S_OK) {
+                P.hdr = false;
                 if (ensure_pic(d, sw, sh)) {
                     cx->lpVtbl->CopySubresourceRegion(cx, (ID3D11Resource*)P.pic, 0, 0, 0, 0, (ID3D11Resource*)P.opened, 0, NULL);
                     cx->lpVtbl->GenerateMips(cx, P.srv);
@@ -1084,6 +1239,7 @@ ID3D11ShaderResourceView* gr_preview_picture(GrDevice* d, int* w, int* h) {
                 P.keyed->lpVtbl->ReleaseSync(P.keyed, 0);
             }
         } else if (mode == MODE_TEXTURE) {
+            /* (HDR comes only this way: an image made by the worker) */
             AcquireSRWLockExclusive(&P.lock);           /* made already: only taken */
             if (P.ready_srv) {
                 GR_RELEASE(P.srv);
@@ -1094,10 +1250,13 @@ ID3D11ShaderResourceView* gr_preview_picture(GrDevice* d, int* w, int* h) {
                 P.ready_srv = NULL;
                 P.pw = P.rw;
                 P.ph = P.rh;
+                P.hdr = P.ready_hdr;
+                P.peak = P.ready_peak;
             }
             ReleaseSRWLockExclusive(&P.lock);
         } else if (mode == MODE_MEMORY) {
             AcquireSRWLockShared(&P.lock);
+            P.hdr = false;
             if (P.cpu && ensure_pic(d, P.cw, P.ch)) {
                 cx->lpVtbl->UpdateSubresource(cx, (ID3D11Resource*)P.pic, 0, NULL, P.cpu, (UINT)P.cw * 4u, 0);
                 cx->lpVtbl->GenerateMips(cx, P.srv);
@@ -1108,4 +1267,15 @@ ID3D11ShaderResourceView* gr_preview_picture(GrDevice* d, int* w, int* h) {
     if (w) *w = P.pw;
     if (h) *h = P.ph;
     return P.srv;
+}
+
+bool gr_preview_hdr(float* peak_nits) {
+    if (peak_nits) *peak_nits = P.peak;
+    return P.hdr && P.pic;
+}
+
+bool gr_preview_pixel_nits(float nits[3]) {
+    if (!P.hdr || !P.got_ok) return false;
+    for (int k = 0; k < 3; ++k) nits[k] = P.got_nits[k];
+    return true;
 }
