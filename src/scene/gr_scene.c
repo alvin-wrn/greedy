@@ -2108,8 +2108,9 @@ static void flatten_layer(Flat* f, const GrScene* sc, const Tree* tr, const GrLa
         in.opacity = apart ? 1.0f : it.opacity;
         in.state = state;
         const size_t gi = (size_t)(l - sc->layers.items);
-        const uint32_t* kids = tr->list + tr->start[gi];
-        const size_t n = tr->start[gi + 1] - tr->start[gi];
+        /* (a scene with no layer in a group is flattened without a tree: a group there holds nothing) */
+        const uint32_t* kids = tr->start ? tr->list + tr->start[gi] : NULL;
+        const size_t n = tr->start ? tr->start[gi + 1] - tr->start[gi] : 0;
         /* Copies top to bottom: the last drawn on top */
         for (int r = reps; r-- > 0 && n;) {
             if (f->items >= f->max) { f->cut = true; break; }

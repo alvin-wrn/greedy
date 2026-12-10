@@ -1109,6 +1109,14 @@ static void arrange(void) {
     gr_prop_set_num(&P, GR_OBJ_LAYER, cl, gr_prop_find(GR_OBJ_LAYER, "visible"), 0.0);
     gr_scene_plan(&P, scid, &L);
     CHECK(gr_arrange_pick(&L, cb.x + cb.w * 0.5f, cb.y + cb.h * 0.5f, 0.0f) != c, "a hidden layer can't be picked");
+    /* an empty group in a scene where nothing is in a group (flattened without a tree) */
+    GrScene* lone = gr_scene_add(&P, L"Lone", 1920, 1080, (GrRate){ 50, 1 });
+    const GrObjId lone_id = lone->id;
+    GrLayer* eg = gr_layer_add_kind(&P, lone, GR_LK_GROUP, 0, 10, 10, 100, 100);
+    eg->repeat = 3;
+    gr_layer_add_kind(&P, gr_scene_get(&P, lone_id), GR_LK_RECT, 0, 300, 300, 50, 50);
+    const size_t nf = gr_scene_flatten(&P, lone_id, &L), np = gr_scene_plan(&P, lone_id, &L);
+    CHECK(nf == 1 && np >= 2, "an empty group, even repeated, draws nothing and breaks nothing");
     gr_drawlist_free(&L);
     gr_prod_free(&P);
 }
