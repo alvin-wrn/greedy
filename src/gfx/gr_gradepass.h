@@ -11,7 +11,9 @@
 
 typedef struct GrGradePass GrGradePass;
 
-GrGradePass* gr_gradepass_create(void);              /* compiles the shaders */
+/* NULL until the shaders are compiled (started by gr_gradepass_warm, on a worker): ask again later */
+GrGradePass* gr_gradepass_create(void);
+void         gr_gradepass_warm(void);
 void         gr_gradepass_destroy(GrGradePass* g);
 void         gr_gradepass_lost(GrGradePass* g);      /* lets go of everything on the device */
 

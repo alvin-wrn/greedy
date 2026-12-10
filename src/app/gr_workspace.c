@@ -192,8 +192,7 @@ static void panel_damage(void* host, GrPanel* p, GrRectF r) {
     if (!G || tab != G->g.active) return;
     if (r.w <= 0.0f || r.h <= 0.0f) r = G->g.dock.body;
     if (floating(G)) {
-        gr_panelwin_invalidate(&G->win, gr_recti_of(r));
-        if (G->win.moving) gr_panelwin_render(&G->win);      /* in its move loop the main loop waits */
+        gr_panelwin_invalidate(&G->win, gr_recti_of(r));    /* drawn at its next frame, whatever loop runs */
     } else {
         inval_main(ws, r);
     }
@@ -562,7 +561,7 @@ static void set_drop(GrWorkspace* ws, GrWsDrop d, bool dragging) {
     ws->drop = d;
     ws->dragging = dragging;
     if (d.kind) inval_main(ws, d.show);
-    ws->host.render_now(ws->host.ctx);           /* the window is in the system's move loop */
+    ws->host.render_now(ws->host.ctx);           /* shown at the next frame */
 }
 
 /* ---- Floating and docking ------------------------------------------------------------------------ */
@@ -1115,7 +1114,6 @@ bool gr_ws_mouse_move(GrWorkspace* ws, float x, float y) {
         if (tab >= 0 && G->g.count > 1) moved = tear(ws, G, tab, outer);
         else if (float_group(ws, G, outer)) moved = G;
         if (moved) {
-            ws->host.render_now(ws->host.ctx);     /* the main window without it, before the move loop */
             gr_panelwin_grab(&moved->win);
         }
         return true;
@@ -1300,16 +1298,6 @@ bool gr_ws_set_cursor(GrWorkspace* ws, float x, float y) {
 
 /* ---- Floating windows ---------------------------------------------------------------------------- */
 
-int gr_ws_frames(GrWorkspace* ws, HANDLE* wait, GrPanelWin** who, int cap) {
-    int n = 0;
-    for (size_t k = 0; k < ws->floats.count; ++k) {
-        GrPanelWin* w = &ws->floats.items[k]->win;
-        if (!gr_panelwin_wants_frame(w)) continue;
-        if (w->frame_token || !w->swap.waitable) { gr_panelwin_render(w); continue; }
-        if (n < cap) { wait[n] = w->swap.waitable; who[n] = w; n++; }
-    }
-    return n;
-}
 
 void gr_ws_set_active(GrWorkspace* ws, bool active) {
     ws->active = active;
@@ -1328,6 +1316,18 @@ bool gr_ws_owns(const GrWorkspace* ws, HWND h) {
 
 void gr_ws_device_lost(GrWorkspace* ws) {
     for (size_t k = 0; k < ws->floats.count; ++k) gr_panelwin_device_lost(&ws->floats.items[k]->win);
+}
+
+void gr_ws_kick(GrWorkspace* ws) {
+    for (size_t k = 0; k < ws->floats.count; ++k) gr_panelwin_kick(&ws->floats.items[k]->win);
+}
+
+void gr_ws_unstarve(GrWorkspace* ws, int64_t now) {
+    for (size_t k = 0; k < ws->floats.count; ++k) gr_panelwin_unstarve(&ws->floats.items[k]->win, now);
+}
+
+void gr_ws_watch(GrWorkspace* ws, int64_t now) {
+    for (size_t k = 0; k < ws->floats.count; ++k) gr_panelwin_watch(&ws->floats.items[k]->win, now);
 }
 
 void gr_ws_device_new(GrWorkspace* ws, GrDevice* d) {

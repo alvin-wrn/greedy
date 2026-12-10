@@ -14,12 +14,21 @@ typedef struct GrSwap {
     HANDLE                  waitable;    /* signalled when a new frame can start without queueing */
     int                     w, h;
     bool                    occluded;    /* nothing of it can be seen */
+    /* A frame drawn whose present the card refused for now (busy): it is presented again, as it is,
+       when `retry` is set; nothing new is drawn into the buffer until then */
+    bool                    pending;
+    HANDLE                  retry;       /* auto-reset event, owned */
+    RECT                    dirty;
+    int                     ndirty;
 } GrSwap;
 
 bool    gr_swap_create(GrSwap* s, GrDevice* d, HWND hwnd, int w, int h);
 bool    gr_swap_resize(GrSwap* s, GrDevice* d, int w, int h);
-/* dirty: rectangles that changed since the last frame; NULL or n = 0: all of it */
-HRESULT gr_swap_present(GrSwap* s, const RECT* dirty, int n);
+/* dirty: the rectangle that changed since the last frame; NULL or n = 0: all of it.
+   Never waits for the card: when it is busy the frame stays pending (DXGI_ERROR_WAS_STILL_DRAWING is
+   returned) and `retry` is set once it has caught up; then gr_swap_retry. */
+HRESULT gr_swap_present(GrSwap* s, GrDevice* d, const RECT* dirty, int n);
+HRESULT gr_swap_retry(GrSwap* s, GrDevice* d);
 void    gr_swap_destroy(GrSwap* s);
 
 #endif

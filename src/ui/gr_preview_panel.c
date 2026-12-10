@@ -126,10 +126,11 @@ static void file_time(double secs, double step, wchar_t* out, int cap) {
     swprintf(out, cap, L"%d:%0*.*f", m, d ? d + 3 : 2, d, r);
 }
 
-/* An audio file's length in frames: as the file says while it decodes (at least what is decoded) */
+/* An audio file's length in frames: as the file says while it decodes (at least what is decoded).
+   Only under gr_preview_scope_lock, as everything given a scope here. */
 static double sound_len(const GrScope* sc) {
     GrPreviewStats st;
-    gr_preview_stats(&st);
+    gr_preview_stats_locked(&st);
     return fmax((double)st.length, (double)gr_scope_written(sc));
 }
 
@@ -163,7 +164,7 @@ static void draw_wave(View* v, GrUi* ui, GrRectF s, const GrScope* sc) {
     const double sp = v->span;
     if (file) {
         GrPreviewStats st;
-        gr_preview_stats(&st);
+        gr_preview_stats_locked(&st);
         wchar_t len[32];
         file_time(length / rate, 0.001, len, 32);
         swprintf(t, 160, L"%.*f %ls across  \x00B7  amplitude \x00D7%.*f (%+.0f dB)  \x00B7  %ls long",

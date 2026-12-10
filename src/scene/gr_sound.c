@@ -35,6 +35,9 @@ static struct {
     int        n;
     uint32_t   topic;
     int        sub;
+    uint32_t   later_topic;                 /* "tick once the events queued now are through" */
+    int        later_sub;
+    bool       later;                       /* such a tick is on its way */
     GrDrawList items;
     GrMixMaster master;
     bool       busy;                        /* in a tick: changes it makes don't call it again */
@@ -107,6 +110,19 @@ static void scene_air(GrProduction* P, GrObjId scene, float weight) {
 }
 
 static void compute_air(GrProduction* P) {
+    /* Flattening a large production is not free: done again only when it changed, a transition runs,
+       or the channels did (cached per channel by source) */
+    static uint32_t s_version;
+    static uint64_t s_chans;
+    uint64_t chans = (uint64_t)S.n;
+    for (int i = 0; i < S.n; ++i) chans = chans * 1000003u + S.ch[i].source;
+    const GrBank* b0 = P->banks.count ? &P->banks.items[0] : NULL;
+    const bool moving = b0 && b0->running;
+    static bool s_moved = true;                       /* the last one was during a transition (or there was none yet) */
+    if (!moving && !s_moved && s_version == P->version && s_chans == chans) return;
+    s_version = P->version;
+    s_chans = chans;
+    s_moved = moving;
     for (int i = 0; i < S.n; ++i) S.ch[i].air = 0.0f;
     if (!P->banks.count) return;
     const GrBank* b = &P->banks.items[0];
@@ -182,7 +198,14 @@ void gr_sound_tick(void) {
     S.busy = false;
 }
 
-static void on_studio(void* ctx, const GrEvent* e) { (void)ctx; (void)e; gr_sound_tick(); }
+/* The production changes in bursts (a drag of a fader, a pasted scene, a script): one tick after the
+   burst instead of one per change. The event comes after everything queued now. */
+static void on_studio(void* ctx, const GrEvent* e) {
+    (void)ctx; (void)e;
+    if (!S.later) S.later = gr_event_post(S.later_topic, 0, 0, NULL);
+    if (!S.later) gr_sound_tick();                    /* the queue is full: now, then */
+}
+static void on_later(void* ctx, const GrEvent* e) { (void)ctx; (void)e; S.later = false; gr_sound_tick(); }
 
 /* ---- Service ---------------------------------------------------------------------------------------- */
 
@@ -204,13 +227,16 @@ void gr_sound_start(void) {
     gr_mix_set_master(S.mix, &S.master);
     gr_mixio_set_output(S.io, gr_set_str("mixer.out", L""));
     gr_mixio_set_monitor(S.io, gr_set_str("mixer.monitor", L""));
+    S.later_topic = gr_event_topic("sound.later");
     S.sub = gr_event_subscribe(gr_studio_topic(), on_studio, NULL);
+    S.later_sub = gr_event_subscribe(S.later_topic, on_later, NULL);
     gr_sound_tick();
 }
 
 void gr_sound_stop(void) {
     if (!S.on) return;
     gr_event_unsubscribe(S.sub);
+    gr_event_unsubscribe(S.later_sub);
     gr_mixio_free(S.io);
     gr_mix_free(S.mix);
     gr_vec_free(&S.items);

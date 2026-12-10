@@ -1,6 +1,7 @@
 #include "base/gr_settings.h"
 #include "base/gr_incident.h"
 #include "base/gr_vec.h"
+#include "base/gr_writer.h"
 #include <shlobj.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -111,6 +112,10 @@ bool gr_settings_save(void) {
         n += (size_t)WideCharToMultiByte(CP_UTF8, 0, g_kv.items[i].val, -1, out + n, (int)(cap - n), NULL, NULL) - 1u;
         n += (size_t)snprintf(out + n, cap - n, "\r\n");
     }
+    /* Away from the interface when the writer runs (it reports a failure itself) */
+    if (gr_writer_put(g_path, out, n)) { g_dirty = false; return true; }
+    out = NULL;                                               /* the writer freed it */
+    return false;
     wchar_t tmp[MAX_PATH * 2 + 8];
     swprintf(tmp, GR_COUNT(tmp), L"%ls.tmp", g_path);
     HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);

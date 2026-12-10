@@ -3,6 +3,7 @@
 #include "base/gr_cmd.h"
 #include "base/gr_events.h"
 #include "base/gr_fault.h"
+#include "base/gr_fexist.h"
 #include "base/gr_res.h"
 #include "base/gr_select.h"
 #include "base/gr_settings.h"
@@ -56,7 +57,7 @@ typedef struct Props {
     WIN32_FILE_ATTRIBUTE_DATA fa;
     bool       have_file;
     bool       folded[PS_COUNT];
-    int        sub_sel, sub_res, sub_meter, sub_studio;
+    int        sub_sel, sub_res, sub_meter, sub_studio, sub_files;
     /* an object of the production */
     GrTextBox  ed;                                     /* the one text being typed */
     int        ed_kind;                                /* ED_*, -1: none */
@@ -156,8 +157,9 @@ static void resolve(Props* v) {
         memset(v->m_in, 0, sizeof v->m_in);
         memset(v->m_out, 0, sizeof v->m_out);
         v->nprogs = 0;
-        v->have_file = s.kind == GR_SEL_FILE && GetFileAttributesExW(s.path, GetFileExInfoStandard, &v->fa);
     }
+    /* A file's size and dates as last found by the presence thread (the disk may be a slow network or synced drive) */
+    v->have_file = v->sel.kind == GR_SEL_FILE && gr_fexist_attr(v->sel.path, fresh ? 0 : 3000, &v->fa) == GR_FEXIST_YES;
     /* the resource is read every time: it changes under us (a bus renamed, a device gone) */
     v->have_res = v->sel.kind == GR_SEL_RESOURCE && gr_res_get(v->sel.res, &v->res) && v->res.present;
     const int bus = v->have_res && v->res.kind == GR_RES_ASIO_BUS ? (int)v->res.ext : -1;
@@ -1342,6 +1344,7 @@ GrPanel* gr_props_panel_create(void) {
     v->sub_res = gr_event_subscribe(GR_EV_RESOURCE, on_change, v);
     v->sub_meter = gr_event_subscribe(gr_buses_topic(), on_meter, v);
     v->sub_studio = gr_event_subscribe(gr_studio_topic(), on_studio, v);
+    v->sub_files = gr_event_subscribe(gr_fexist_topic(), on_change, v);
     v->ed_kind = -1;
     GrPanel* p = &v->panel;
     p->id = "props";
@@ -1365,6 +1368,7 @@ void gr_props_panel_destroy(GrPanel* p) {
     gr_event_unsubscribe(v->sub_res);
     gr_event_unsubscribe(v->sub_meter);
     gr_event_unsubscribe(v->sub_studio);
+    gr_event_unsubscribe(v->sub_files);
     watch(v, false);
     gr_panel_free(p);
     free(v);

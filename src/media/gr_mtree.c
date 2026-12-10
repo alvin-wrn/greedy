@@ -6,6 +6,7 @@
 #include "base/gr_jobs.h"
 #include "base/gr_map.h"
 #include "base/gr_vec.h"
+#include "io/gr_devices.h"
 #include <windows.h>
 #include <shlobj.h>
 #include <stddef.h>
@@ -53,7 +54,7 @@ static void core_release(Core* c) {
 }
 
 typedef struct Ext { wchar_t name[EXT_MAX]; uint8_t type; uint32_t files; } Ext;
-typedef struct Root { uint32_t node; wchar_t* path; int drive; } Root;   /* drive: 0..25, -1 = a folder */
+typedef struct Root { uint32_t node; wchar_t* path; int drive; bool named; } Root;   /* drive: 0..25, -1 = a folder; named: its volume's own name shown */
 
 struct Msg;
 typedef struct Dir {
@@ -445,7 +446,7 @@ static void scan_job(void* arg) {
                 p->names = s->names; p->names_len = nl;
                 s->e = ne; s->names = nn; s->n = 0; nl = 0;
                 scan_prepare(p);
-                if (!gr_event_post(GR_EV_SCAN, 0, 0, p)) scan_free(p);
+                if (!gr_event_post_retry(GR_EV_SCAN, 0, 0, p, 10000)) scan_free(p);
                 posted = true;
                 last_post = gr_clock_ticks();
             } else { free(p); free(ne); free(nn); }
@@ -479,7 +480,7 @@ static void scan_job(void* arg) {
 done:
     s->ms = gr_clock_ticks_ms(gr_clock_ticks() - t0);
     s->core = NULL;
-    if (!gr_event_post(GR_EV_SCAN, 0, 0, s)) {
+    if (!gr_event_post_retry(GR_EV_SCAN, 0, 0, s, 10000)) {
         if (s->m.watch) PostQueuedCompletionStatus(core->port, 0, KEY_REMOVE, (LPOVERLAPPED)(uintptr_t)s->m.watch);
         scan_free(s);
     }
@@ -1394,7 +1395,7 @@ static uint32_t add_root(GrMtree* t, const wchar_t* path, const wchar_t* label, 
     n->type = (uint8_t)type;
     n->name = nm;
     n->name_len = (uint16_t)wcslen(label);
-    Root r = { id, _wcsdup(path), drive };
+    Root r = { id, _wcsdup(path), drive, false };
     /* Folders first, then drives by letter */
     size_t at = t->roots.count;
     if (drive >= 0) { for (size_t i = 0; i < t->roots.count; ++i) if (t->roots.items[i].drive > drive) { at = i; break; } }
@@ -1414,20 +1415,46 @@ uint32_t gr_mt_add_root(GrMtree* t, const wchar_t* path, const wchar_t* label, G
     return id;
 }
 
+/* Volume names, asked on a worker: even a "local" drive can be a synced folder (Google Drive, OneDrive)
+   that takes seconds to answer. 0 not asked, 1 asking, 2 known (g_vol, maybe empty). */
+static wchar_t       g_vol[26][64];
+static volatile LONG g_vol_state[26];
+static UINT          g_vol_kind[26];
+
+static void vol_job(void* arg) {
+    const int d = (int)(intptr_t)arg;
+    wchar_t root[4] = { (wchar_t)(L'A' + d), L':', L'\\', 0 }, vol[64] = L"";
+    const UINT old = SetErrorMode(SEM_FAILCRITICALERRORS);
+    GetVolumeInformationW(root, vol, GR_COUNT(vol), NULL, NULL, NULL, NULL, 0);
+    SetErrorMode(old);
+    wcscpy(g_vol[d], vol);
+    MemoryBarrier();
+    InterlockedExchange(&g_vol_state[d], 2);
+    gr_event_post(GR_EV_DEVICES, GR_DEV_DRIVES, 0, NULL);            /* the media tree takes the name */
+}
+static void vol_dropped(void* arg) { InterlockedExchange(&g_vol_state[(int)(intptr_t)arg], 0); }
+
+static void drive_label(int d, UINT kind, wchar_t* out, int cap) {
+    const bool known = g_vol_state[d] == 2;
+    if (known) MemoryBarrier();
+    const wchar_t* what = kind == DRIVE_REMOTE ? L"Network" : kind == DRIVE_CDROM ? L"Optical" : kind == DRIVE_REMOVABLE ? L"Removable" : L"Local Disk";
+    swprintf(out, (size_t)cap, L"%ls (%lc:)", known && g_vol[d][0] ? g_vol[d] : what, (wint_t)(L'A' + d));
+}
+
 static void add_drive(GrMtree* t, int d) {
     wchar_t root[4] = { (wchar_t)(L'A' + d), L':', L'\\', 0 };
     const UINT kind = GetDriveTypeW(root);
     if (kind == DRIVE_NO_ROOT_DIR || kind == DRIVE_UNKNOWN) return;
-    wchar_t label[80], vol[64] = L"";
-    /* Only local drives are asked for their name: a network drive may take seconds to answer */
-    if (kind == DRIVE_FIXED || kind == DRIVE_REMOVABLE) {
-        const UINT old = SetErrorMode(SEM_FAILCRITICALERRORS);
-        GetVolumeInformationW(root, vol, GR_COUNT(vol), NULL, NULL, NULL, NULL, 0);
-        SetErrorMode(old);
+    g_vol_kind[d] = kind;
+    /* Only local drives are asked for their name (a network drive may take seconds even on a worker) */
+    if ((kind == DRIVE_FIXED || kind == DRIVE_REMOVABLE) && InterlockedCompareExchange(&g_vol_state[d], 1, 0) == 0) {
+        const GrJob j = { vol_job, (void*)(intptr_t)d, GR_PRIO_BACKGROUND, 0, vol_dropped };
+        if (!gr_jobs_submit(&j)) InterlockedExchange(&g_vol_state[d], 0);
     }
-    const wchar_t* what = kind == DRIVE_REMOTE ? L"Network" : kind == DRIVE_CDROM ? L"Optical" : kind == DRIVE_REMOVABLE ? L"Removable" : L"Local Disk";
-    swprintf(label, GR_COUNT(label), L"%ls (%lc:)", vol[0] ? vol : what, (wint_t)(L'A' + d));
+    wchar_t label[80];
+    drive_label(d, kind, label, GR_COUNT(label));
     add_root(t, root, label, GR_MT_DRIVE, d);
+    for (size_t i = 0; i < t->roots.count; ++i) if (t->roots.items[i].drive == d) t->roots.items[i].named = g_vol_state[d] == 2 || !(kind == DRIVE_FIXED || kind == DRIVE_REMOVABLE);
 }
 
 void gr_mt_add_places(GrMtree* t) {
@@ -1457,6 +1484,17 @@ void gr_mt_sync_drives(GrMtree* t) {
         changed(t);
     }
     for (int d = 0; d < 26; ++d) if ((now & (1u << d)) && !(have & (1u << d))) add_drive(t, d);
+    /* Names that came since */
+    for (size_t i = 0; i < t->roots.count; ++i) {
+        Root* r = &t->roots.items[i];
+        if (r->drive < 0 || r->named || g_vol_state[r->drive] != 2) continue;
+        wchar_t label[80];
+        drive_label(r->drive, g_vol_kind[r->drive], label, GR_COUNT(label));
+        t->nodes.items[r->node].name = add_name(t, label, wcslen(label), NULL);
+        t->nodes.items[r->node].name_len = (uint16_t)wcslen(label);
+        r->named = true;
+        changed(t);
+    }
 }
 
 void gr_mt_remove_root(GrMtree* t, uint32_t node) {

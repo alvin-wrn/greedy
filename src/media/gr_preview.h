@@ -70,6 +70,8 @@ ID3D11ShaderResourceView* gr_preview_picture(GrDevice* d, int* w, int* h);
 void     gr_preview_use_device(GrDevice* d);             /* the drawing device: image files become textures on it as they load */
 void     gr_preview_device_lost(void);                    /* lets go of everything on the drawing device */
 void     gr_preview_stats(GrPreviewStats* out);
+/* The same, only while holding gr_preview_scope_lock (never call gr_preview_stats there: it locks again) */
+void     gr_preview_stats_locked(GrPreviewStats* out);
 /* An audio source's history (NULL if none): valid until the unlock, which must come soon (one frame) */
 /* The view got a picture event: the next one may come (call it on receipt, drawn or not, so a hidden or
    covered window doesn't stop the events for good) */

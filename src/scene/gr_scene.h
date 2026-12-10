@@ -179,6 +179,7 @@ typedef struct GrRun {
     GrTime   wake;
     GrTime   t0;                                /* its start: steps fire at t0 + at_ms */
     int      depth;                             /* tasks run by tasks */
+    GrObjId  callers[9];                        /* the tasks that ran it, outermost first (depth of them) */
     wchar_t  args[8][96];
     int      nargs;
 } GrRun;
@@ -221,6 +222,8 @@ typedef struct GrProduction {
 void      gr_prod_init(GrProduction* P);
 void      gr_prod_free(GrProduction* P);
 bool      gr_prod_save(GrProduction* P, const wchar_t* path);
+/* The file's contents, malloc'd (NULL: out of memory), to be written elsewhere; the caller clears dirty */
+char*     gr_prod_text(GrProduction* P, size_t* len);
 bool      gr_prod_load(GrProduction* P, const wchar_t* path);   /* replaces what it holds; false: error says why */
 /* Device sources found again (by kind and key) among the resources present, spares taken where allowed */
 void      gr_prod_resolve(GrProduction* P);
@@ -330,6 +333,10 @@ typedef GR_VEC(GrTime) GrTimeList;
 size_t    gr_scene_flatten(GrProduction* P, GrObjId scene, GrDrawList* out);
 /* The same for editing: hidden layers and missing sources are kept too, marked in state */
 size_t    gr_scene_plan(GrProduction* P, GrObjId scene, GrDrawList* out);
+/* Either, for a picture where min_px pixels of the scene's canvas are the least that can be seen (a scene
+   drawn small): what is smaller inside nested scenes is left out, and so is all they hold. max_items (0: the
+   general limit): at most that many, the topmost kept; *cut (may be NULL) tells if some were left out. */
+size_t    gr_scene_flatten_at(GrProduction* P, GrObjId scene, GrDrawList* out, bool plan, float min_px, size_t max_items, bool* cut);
 
 /* Latency compensation for a scene (engine/gr_latency): each visible layer's source as a node, the scene as
    their meeting point, sync groups held together. waits[i]: how long layer i of the scene is held. */

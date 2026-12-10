@@ -4,6 +4,7 @@
 #include "base/gr_events.h"
 #include "base/gr_settings.h"
 #include "media/gr_mtree.h"
+#include "io/gr_devices.h"
 #include "ui/gr_controls.h"
 #include <shobjidl.h>
 #include <math.h>
@@ -159,9 +160,9 @@ static void on_tree(void* ctx, const GrEvent* e) {
 }
 
 static void on_devices(void* ctx, const GrEvent* e) {
-    (void)e;
     View* v = (View*)ctx;
-    if (v->placed) gr_mt_sync_drives(v->tree);   /* a drive came or went */
+    /* A drive came or went, or its name arrived (window titles changing many times a second don't count) */
+    if (v->placed && (e->a & GR_DEV_DRIVES)) gr_mt_sync_drives(v->tree);
 }
 
 /* ---- Drawing ------------------------------------------------------------------------------------ */

@@ -1,5 +1,6 @@
 #include "scene/gr_scene.h"
 #include "engine/gr_latency.h"
+#include "base/gr_fexist.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -148,8 +149,21 @@ static void touch(GrProduction* P, GrObjType t, GrObjId id) {
 }
 void gr_prod_touch(GrProduction* P, GrObjType t, GrObjId id) { touch(P, t, id); }
 
+static bool nests_scenes(GrObjType t, const GrProp* p) {
+    return p->type == GR_P_ID && ((t == GR_OBJ_LAYER && !strcmp(p->name, "source")) || (t == GR_OBJ_SOURCE && !strcmp(p->name, "scene")));
+}
+static bool has_cycle(GrProduction* P);
+
 void gr_prop_set_num(GrProduction* P, GrObjType t, void* obj, const GrProp* p, double v) {
     if (p->lo < p->hi) v = GR_CLAMP(v, (double)p->lo, (double)p->hi);
+    if (nests_scenes(t, p)) {
+        /* A scene must never come to show itself, at any depth: refused, as gr_layer_add does */
+        const int32_t was = *ip(obj, p);
+        *ip(obj, p) = (int32_t)llround(v);
+        const bool loop = has_cycle(P);
+        *ip(obj, p) = was;
+        if (loop) { swprintf(P->error, 160, L"%hs: a scene would end up inside itself", p->name); return; }
+    }
     switch (p->type) {
         case GR_P_FLOAT: *fp(obj, p) = (float)v; break;
         case GR_P_BOOL:  *(bool*)((char*)obj + p->off) = v != 0.0; break;
@@ -228,7 +242,13 @@ bool gr_prop_set(GrProduction* P, GrObjType t, void* obj, const GrProp* p, const
         case GR_P_ID: {
             GrObjId v = iswdigit(text[0]) ? (GrObjId)wcstoul(text, NULL, 10) : id_by_name(P, text);
             if (!v && text[0] && !iswdigit(text[0])) { swprintf(P->error, 160, L"%hs: nothing called \"%ls\"", p->name, text); return false; }
+            const uint32_t was = *(uint32_t*)base;
             *(uint32_t*)base = v;
+            if (nests_scenes(t, p) && has_cycle(P)) {
+                *(uint32_t*)base = was;
+                swprintf(P->error, 160, L"%hs: a scene would end up inside itself", p->name);
+                return false;
+            }
             break;
         }
         default:
@@ -551,16 +571,57 @@ void gr_scene_remove(GrProduction* P, GrObjId id) {
     touch(P, GR_OBJ_SCENE, id);
 }
 
+/* The scene a layer of `sc` shows, or NULL */
+static const GrScene* nested(GrProduction* P, const GrScene* sc, size_t i) {
+    const GrSource* s = gr_src_get(P, sc->layers.items[i].source);
+    return s && s->kind == GR_SRC_SCENE ? gr_scene_get(P, s->scene) : NULL;
+}
+
+static size_t scene_index(const GrProduction* P, const GrScene* sc) { return (size_t)(sc - P->scenes.items); }
+
+/* Depth first over the scenes shown inside scenes, each scene once: linear in scenes and layers, whatever
+   the nesting. With `target`: does `from` show it at any depth. Without (from NULL): is there a loop. */
+static bool walk_scenes(GrProduction* P, const GrScene* from, const GrScene* target) {
+    const size_t n = P->scenes.count;
+    if (!n) return false;
+    uint8_t* mark = (uint8_t*)calloc(n, 1);                 /* 0 unseen, 1 on the path, 2 done */
+    typedef struct Frame { const GrScene* sc; size_t next; } Frame;
+    Frame* stack = (Frame*)malloc(n * sizeof(Frame));
+    bool found = false;
+    if (!mark || !stack) { free(mark); free(stack); return true; }   /* no memory: refuse, never risk a loop */
+    for (size_t root = 0; root < n && !found; ++root) {
+        const GrScene* start = from ? from : &P->scenes.items[root];
+        if (mark[scene_index(P, start)]) { if (from) break; continue; }
+        size_t top = 0;
+        stack[top++] = (Frame){ start, 0 };
+        mark[scene_index(P, start)] = 1;
+        while (top && !found) {
+            Frame* f = &stack[top - 1];
+            if (f->next >= f->sc->layers.count) { mark[scene_index(P, f->sc)] = 2; top--; continue; }
+            const GrScene* in = nested(P, f->sc, f->next++);
+            if (!in) continue;
+            if (target && in == target) { found = true; break; }
+            const uint8_t m = mark[scene_index(P, in)];
+            if (m == 1 && !target) { found = true; break; }  /* back on the path: a loop */
+            if (m) continue;
+            mark[scene_index(P, in)] = 1;
+            stack[top++] = (Frame){ in, 0 };
+        }
+        if (from) break;
+    }
+    free(mark);
+    free(stack);
+    return found;
+}
+
+static bool has_cycle(GrProduction* P) { return walk_scenes(P, NULL, NULL); }
+
 /* Does scene `outer` show scene `inner`, at any depth? */
 static bool contains(GrProduction* P, GrObjId outer, GrObjId inner, int depth) {
+    (void)depth;
     if (outer == inner) return true;
-    const GrScene* sc = gr_scene_get(P, outer);
-    if (!sc || depth > 64) return depth > 64;
-    for (size_t i = 0; i < sc->layers.count; ++i) {
-        const GrSource* s = gr_src_get(P, sc->layers.items[i].source);
-        if (s && s->kind == GR_SRC_SCENE && contains(P, s->scene, inner, depth + 1)) return true;
-    }
-    return false;
+    const GrScene* a = gr_scene_get(P, outer), *b = gr_scene_get(P, inner);
+    return a && b && walk_scenes(P, a, b);
 }
 
 GrLayer* gr_layer_add(GrProduction* P, GrScene* sc, GrObjId source) {
@@ -888,7 +949,7 @@ static void* object_named(GrProduction* P, const wchar_t* name, GrObjType* type)
     return NULL;
 }
 
-static bool start_run(GrProduction* P, GrObjId task, const wchar_t* const* args, int nargs, GrTime now, int depth);
+static bool start_run(GrProduction* P, GrObjId task, const wchar_t* const* args, int nargs, GrTime now, const GrRun* caller);
 
 /* One step; returns how long to wait before the next (0: go on), or -1 on an error (the run stops) */
 static GrTime do_step(GrProduction* P, const GrTask* t, const GrRun* r, const GrStep* st, GrTime now) {
@@ -996,7 +1057,7 @@ static GrTime do_step(GrProduction* P, const GrTask* t, const GrRun* r, const Gr
             int n = 0;
             wcscpy(buf, value);
             for (wchar_t* ctx = NULL, *tok = buf[0] ? wcstok(buf, L"|", &ctx) : NULL; tok && n < 8; tok = wcstok(NULL, L"|", &ctx)) args[n++] = tok;
-            return start_run(P, sub->id, args, n, now, r->depth + 1) ? 0 : -1;
+            return start_run(P, sub->id, args, n, now, r) ? 0 : -1;
         }
         default: return -1;
     }
@@ -1021,16 +1082,32 @@ static bool advance(GrProduction* P, size_t ri, GrTime now) {
     return false;
 }
 
-static bool start_run(GrProduction* P, GrObjId task, const wchar_t* const* args, int nargs, GrTime now, int depth) {
+/* Runs at once, all tasks together: a production that starts more is refused (the operator sees why),
+   so no mistake can bury the interface under work */
+#define RUNS_MAX 4096
+
+static bool start_run(GrProduction* P, GrObjId task, const wchar_t* const* args, int nargs, GrTime now, const GrRun* caller) {
+    const int depth = caller ? caller->depth + 1 : 0;
+    GrTask* tk = gr_task_get(P, task);
     if (depth > 8) { swprintf(P->error, 160, L"Tasks run each other too deep"); return false; }
+    /* A task running itself, directly or through others, would multiply without end */
+    if (caller) {
+        bool loop = caller->task == task;
+        for (int k = 0; k < caller->depth && k < 9 && !loop; ++k) loop = caller->callers[k] == task;
+        if (loop) { swprintf(P->error, 160, L"\"%ls\" would run itself", tk ? tk->name : L"?"); return false; }
+    }
+    if (P->runs.count >= RUNS_MAX) { swprintf(P->error, 160, L"Too many tasks running at once (%d)", RUNS_MAX); return false; }
     GrRun r;
     memset(&r, 0, sizeof r);
     r.task = task;
     r.wake = now;
     r.t0 = now;
-    GrTask* tk = gr_task_get(P, task);
     if (tk) gr_task_sort(tk);
     r.depth = depth;
+    if (caller) {
+        for (int k = 0; k < caller->depth && k < 9; ++k) r.callers[k] = caller->callers[k];
+        if (caller->depth < 9) r.callers[caller->depth] = caller->task;
+    }
     r.nargs = GR_MIN(nargs, 8);
     for (int i = 0; i < r.nargs; ++i) copy_name(r.args[i], GR_COUNT(r.args[i]), args[i]);
     if (!gr_vec_push(&P->runs, r)) return false;
@@ -1045,7 +1122,7 @@ static bool start_run(GrProduction* P, GrObjId task, const wchar_t* const* args,
 bool gr_task_run(GrProduction* P, GrObjId task, const wchar_t* const* args, int nargs, GrTime now) {
     if (!gr_task_get(P, task)) { swprintf(P->error, 160, L"No such task"); return false; }
     P->error[0] = 0;
-    return start_run(P, task, args, nargs, now, 0) && !P->error[0];
+    return start_run(P, task, args, nargs, now, NULL) && !P->error[0];
 }
 
 bool gr_prod_tick(GrProduction* P, GrTime now) {
@@ -1099,7 +1176,10 @@ void gr_prod_resolve(GrProduction* P) {
     for (size_t i = 0; i < P->sources.count; ++i) {
         GrSource* s = &P->sources.items[i];
         if (s->kind == GR_SRC_FILE) {
-            const GrResId there = s->path[0] && GetFileAttributesW(s->path) != INVALID_FILE_ATTRIBUTES ? 1u : 0u;
+            /* Never the disk itself here: what the presence thread last found (still unknown: as it was) */
+            const int known = gr_fexist(s->path, 2000);
+            if (known == GR_FEXIST_UNKNOWN) continue;
+            const GrResId there = known == GR_FEXIST_YES ? 1u : 0u;
             if (there != s->res) { s->res = there; touch(P, GR_OBJ_SOURCE, s->id); }
             continue;
         }
@@ -1132,10 +1212,49 @@ void gr_prod_resolve(GrProduction* P) {
 
 /* ---- Flattening ---------------------------------------------------------------------------------- */
 
-static void flatten(GrProduction* P, const GrScene* sc, GrDrawList* out, const GrDrawItem* parent, float sx, float sy, int depth, bool plan) {
+/* At most this many items from one scene however its scenes nest (a scene shown many times inside
+   scenes shown many times multiplies): past it the rest is left out, never the frame */
+#define FLATTEN_MAX 262144
+
+/* What can't be seen is left out, so scenes nested inside scenes shown many times stay cheap however
+   they multiply: inside nested scenes, anything smaller than a quarter of a pixel of the top canvas
+   (the output is never sharper than it), a nested scene whose clip misses the top canvas, and anything
+   that ends up less than 1/1024 opaque (not in a plan, which shows hidden things too). */
+#define FLATTEN_MIN_PX   0.25f
+#define FLATTEN_MIN_OPAC (1.0f / 1024.0f)
+
+typedef struct Flat {
+    GrProduction* P;
+    GrDrawList*   out;
+    bool          plan;
+    float         rw, rh, minpx;          /* the top canvas; the least size kept inside nested scenes */
+    size_t        max;                    /* items at most: the topmost are kept */
+    bool          cut;                    /* some were left out for it */
+} Flat;
+
+static bool unseen(const GrDrawItem* it, float rw, float rh, bool plan, float minpx) {
+    if (!plan && it->opacity < FLATTEN_MIN_OPAC) return true;
+    if (fmaxf(fabsf(it->w), fabsf(it->h)) < minpx) return true;
+    /* Off the top canvas: by a circle round its box, which any rotation stays inside */
+    const float r = 0.5f * sqrtf(it->w * it->w + it->h * it->h), cx = it->x + it->w * 0.5f, cy = it->y + it->h * 0.5f;
+    if (cx + r < 0.0f || cy + r < 0.0f || cx - r > rw || cy - r > rh) return !plan;
+    if (it->clip_w > 0.0f && (it->clip_x + it->clip_w < 0.0f || it->clip_y + it->clip_h < 0.0f || it->clip_x > rw || it->clip_y > rh)) return !plan;
+    return false;
+}
+
+/* `chain`: the scenes being flattened above this one. A scene on it is never entered again: a loop
+   made by a file edited by hand, or any way past the checks, can't recurse. rw x rh: the top canvas. */
+static void flatten(Flat* f, const GrScene* sc, const GrDrawItem* parent, float sx, float sy, int depth, const GrObjId* chain) {
+    GrProduction* P = f->P;
+    const bool plan = f->plan;
     if (depth > 16) return;
-    for (size_t i = 0; i < sc->layers.count; ++i) {
-        const GrLayer* l = &sc->layers.items[i];
+    GrObjId path[18];
+    for (int k = 0; k < depth; ++k) path[k] = chain[k];
+    path[depth] = sc->id;
+    /* Top to bottom (the list is turned round at the end): past the limit, what is left out is underneath */
+    for (size_t j = sc->layers.count; j-- > 0;) {
+        if (f->out->count >= f->max) { f->cut = true; return; }
+        const GrLayer* l = &sc->layers.items[j];
         uint8_t state = parent ? parent->state : 0;
         if (!l->visible || l->opacity <= 0.0f) { if (!plan) continue; state |= GR_ITEM_HIDDEN; }
         const GrSource* s = gr_src_live(P, l->source);
@@ -1169,10 +1288,14 @@ static void flatten(GrProduction* P, const GrScene* sc, GrDrawList* out, const G
             it.rot += parent->rot;
             it.opacity *= parent->opacity;
             it.clip_x = parent->clip_x; it.clip_y = parent->clip_y; it.clip_w = parent->clip_w; it.clip_h = parent->clip_h;
+            if (unseen(&it, f->rw, f->rh, plan, f->minpx)) continue;
         }
         if (s->kind == GR_SRC_SCENE) {
             const GrScene* in = gr_scene_get(P, s->scene);
-            if (!in || in == sc) continue;
+            if (!in) continue;
+            bool loop = false;
+            for (int k = 0; k <= depth && !loop; ++k) loop = path[k] == in->id;
+            if (loop) continue;
             /* The nested scene's canvas fills the layer, less its crop, which becomes a clip */
             GrDrawItem box = it;
             const float cw = fmaxf(1e-6f, 1.0f - it.crop_l - it.crop_r), ch = fmaxf(1e-6f, 1.0f - it.crop_t - it.crop_b);
@@ -1189,37 +1312,47 @@ static void flatten(GrProduction* P, const GrScene* sc, GrDrawList* out, const G
                 if (clw <= 0.0f || clh <= 0.0f) continue;
             }
             box.clip_x = clx; box.clip_y = cly; box.clip_w = clw; box.clip_h = clh;
-            flatten(P, in, out, &box, ksx, ksy, depth + 1, plan);
+            flatten(f, in, &box, ksx, ksy, depth + 1, path);
             continue;
         }
-        gr_vec_push(out, it);
+        gr_vec_push(f->out, it);
     }
 }
 
-size_t gr_scene_flatten(GrProduction* P, GrObjId scene, GrDrawList* out) {
+size_t gr_scene_flatten_at(GrProduction* P, GrObjId scene, GrDrawList* out, bool plan, float min_px, size_t max_items, bool* cut) {
     gr_vec_clear(out);
     const GrScene* sc = gr_scene_get(P, scene);
-    if (sc) flatten(P, sc, out, NULL, 1.0f, 1.0f, 0, false);
+    Flat f = { P, out, plan, sc ? (float)sc->w : 0.0f, sc ? (float)sc->h : 0.0f, fmaxf(min_px, FLATTEN_MIN_PX), max_items ? GR_MIN(max_items, (size_t)FLATTEN_MAX) : FLATTEN_MAX, false };
+    if (sc) flatten(&f, sc, NULL, 1.0f, 1.0f, 0, NULL);
+    for (size_t i = 0, k = out->count; i < k / 2; ++i) { const GrDrawItem x = out->items[i]; out->items[i] = out->items[k - 1 - i]; out->items[k - 1 - i] = x; }   /* bottom to top */
+    if (cut) *cut = f.cut;
     return out->count;
 }
 
-size_t gr_scene_plan(GrProduction* P, GrObjId scene, GrDrawList* out) {
-    gr_vec_clear(out);
-    const GrScene* sc = gr_scene_get(P, scene);
-    if (sc) flatten(P, sc, out, NULL, 1.0f, 1.0f, 0, true);
-    return out->count;
-}
+size_t gr_scene_flatten(GrProduction* P, GrObjId scene, GrDrawList* out) { return gr_scene_flatten_at(P, scene, out, false, FLATTEN_MIN_PX, 0, NULL); }
+size_t gr_scene_plan(GrProduction* P, GrObjId scene, GrDrawList* out)    { return gr_scene_flatten_at(P, scene, out, true, FLATTEN_MIN_PX, 0, NULL); }
 
 /* ---- Latency ------------------------------------------------------------------------------------- */
 
-static GrTime source_latency(GrProduction* P, const GrSource* s, GrTime compose, int depth) {
-    if (s->kind == GR_SRC_SCENE && depth < 16) {
-        GrTimeList w = { 0 };
-        const GrSceneLatency r = gr_scene_latency(P, s->scene, compose, &w);
-        gr_vec_free(&w);
-        return r.ok ? r.worst : 0;
-    }
-    return s->latency;
+/* Each nested scene's latency once per question, however many times it is shown (memo, by scene
+   index: 0 not yet, 1 being worked out (a loop: counts as nothing), 2 known) */
+typedef struct LatMemo { uint8_t* state; GrTime* worst; } LatMemo;
+static GrSceneLatency latency_of(GrProduction* P, const GrScene* sc, GrTime compose, GrTimeList* waits, LatMemo* m, int depth);
+
+static GrTime source_latency(GrProduction* P, const GrSource* s, GrTime compose, LatMemo* m, int depth) {
+    if (s->kind != GR_SRC_SCENE) return s->latency;
+    const GrScene* in = gr_scene_get(P, s->scene);
+    if (!in || depth >= 16 || !m->state) return 0;
+    const size_t k = scene_index(P, in);
+    if (m->state[k] == 2) return m->worst[k];
+    if (m->state[k] == 1) return 0;
+    m->state[k] = 1;
+    GrTimeList w = { 0 };
+    const GrSceneLatency r = latency_of(P, in, compose, &w, m, depth + 1);
+    gr_vec_free(&w);
+    m->worst[k] = r.ok ? r.worst : 0;
+    m->state[k] = 2;
+    return m->worst[k];
 }
 
 GrSceneLatency gr_scene_latency(GrProduction* P, GrObjId scene, GrTime compose, GrTimeList* waits) {
@@ -1227,6 +1360,17 @@ GrSceneLatency gr_scene_latency(GrProduction* P, GrObjId scene, GrTime compose, 
     const GrScene* sc = gr_scene_get(P, scene);
     gr_vec_clear(waits);
     if (!sc) return res;
+    LatMemo m = { (uint8_t*)calloc(P->scenes.count + 1, 1), (GrTime*)calloc(P->scenes.count + 1, sizeof(GrTime)) };
+    if (m.state) m.state[scene_index(P, sc)] = 1;
+    res = latency_of(P, sc, compose, waits, &m, 0);
+    free(m.state);
+    free(m.worst);
+    return res;
+}
+
+static GrSceneLatency latency_of(GrProduction* P, const GrScene* sc, GrTime compose, GrTimeList* waits, LatMemo* lm, int depth) {
+    GrSceneLatency res = { false, 0, 0 };
+    gr_vec_clear(waits);
     const size_t n = sc->layers.count;
     /* Nodes: each layer's picture and sound; the compositor; the mix; the picture and the sound out (lip sync) */
     GrLatNode* nodes = (GrLatNode*)calloc(2 * n + 4, sizeof(GrLatNode));
@@ -1239,7 +1383,7 @@ GrSceneLatency gr_scene_latency(GrProduction* P, GrObjId scene, GrTime compose, 
     for (size_t i = 0; i < n; ++i) {
         const GrLayer* l = &sc->layers.items[i];
         const GrSource* s = gr_src_live(P, l->source);
-        const GrTime lat = s ? source_latency(P, s, compose, 0) : 0;
+        const GrTime lat = s ? source_latency(P, s, compose, lm, depth) : 0;
         GrLatNode* pic = &nodes[2 * i];
         GrLatNode* snd = &nodes[2 * i + 1];
         pic->self = snd->self = lat;
@@ -1362,7 +1506,7 @@ static void out_head(Out* o, const char* indent, const char* what, GrObjId id) {
     out_str(o, indent); out_str(o, what); out_chr(o, ' '); out_u64(o, id); out_chr(o, '\n');
 }
 
-bool gr_prod_save(GrProduction* P, const wchar_t* path) {
+char* gr_prod_text(GrProduction* P, size_t* len) {
     Out o = { 0 };
     out_str(&o, "greedy production 1\n");
     for (size_t i = 0; i < P->sources.count; ++i) {
@@ -1419,7 +1563,15 @@ bool gr_prod_save(GrProduction* P, const wchar_t* path) {
         }
         out_str(&o, "end\n");
     }
-    if (o.bad) { free(o.p); swprintf(P->error, 160, L"Out of memory saving %ls", path); return false; }
+    if (o.bad) { free(o.p); swprintf(P->error, 160, L"Out of memory saving"); return NULL; }
+    *len = o.n;
+    return o.p;
+}
+
+bool gr_prod_save(GrProduction* P, const wchar_t* path) {
+    Out o = { 0 };
+    o.p = gr_prod_text(P, &o.n);
+    if (!o.p) return false;
     wchar_t tmp[MAX_PATH + 8];
     swprintf(tmp, GR_COUNT(tmp), L"%ls.tmp", path);
     HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);

@@ -65,11 +65,15 @@ bool gr_fxmon_run(GrFxMon* m, const GrScope* sc, const GrStripParams* p) {
     }
     gr_strip_set(m->strip, p);
     const int64_t w = gr_scope_written(sc);
-    /* Far behind (the window was hidden, or a file arrived whole): from half a second ago */
+    /* It runs on the window's thread while the scope is held: never more than a few milliseconds of work.
+       Far behind (the window was hidden, a file arrived whole, frames were slow): from half a second ago
+       (what momentary loudness needs, under a millisecond of work); and past the time budget the rest
+       waits for the next frame (the meters only watch). */
     if (w - m->pos > (int64_t)rate) m->pos = w - (int64_t)(rate * 0.5);
     if (m->pos > w) m->pos = w;
     bool any = false;
-    while (m->pos < w) {
+    const double t0 = gr_clock_ms();
+    while (m->pos < w && gr_clock_ms() - t0 < 3.0) {
         const int n = (int)GR_MIN((int64_t)BLOCK, w - m->pos);
         int got = n;
         for (int c = 0; c < ch; ++c) got = GR_MIN(got, gr_scope_read(sc, c, m->pos, m->in[c], n));

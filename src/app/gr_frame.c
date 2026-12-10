@@ -60,18 +60,30 @@ LRESULT gr_frame_calcsize(HWND h, WPARAM wp, LPARAM lp) {
     if (gr_frame_maximized(h)) {
         /* Maximised, the window hangs out of the screen by its border thickness on every side */
         rc->top += gr_frame_border(GetDpiForWindow(h));
-        /* An auto-hidden taskbar must keep a pixel of screen to appear when the mouse touches it */
+        /* An auto-hidden taskbar must keep a pixel of screen to appear when the mouse touches it. Asking
+           is a message to Explorer (which may be busy): the answer is kept a few seconds per screen. */
         HMONITOR m = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi = { sizeof mi, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0 };
-        APPBARDATA ab;
-        memset(&ab, 0, sizeof ab);
-        ab.cbSize = sizeof ab;
-        if (GetMonitorInfoW(m, &mi) && (SHAppBarMessage(ABM_GETSTATE, &ab) & ABS_AUTOHIDE)) {
-            if (autohide_on(ABE_BOTTOM, mi.rcMonitor)) rc->bottom -= 1;
-            else if (autohide_on(ABE_TOP, mi.rcMonitor)) rc->top += 1;
-            else if (autohide_on(ABE_LEFT, mi.rcMonitor)) rc->left += 1;
-            else if (autohide_on(ABE_RIGHT, mi.rcMonitor)) rc->right -= 1;
+        static HMONITOR   cached_mon;
+        static ULONGLONG  cached_at;
+        static int        cached_edge = -1;                   /* -1: none auto-hidden there */
+        const ULONGLONG now = GetTickCount64();
+        if (m != cached_mon || now - cached_at > 5000) {
+            MONITORINFO mi = { sizeof mi, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0 };
+            APPBARDATA ab;
+            memset(&ab, 0, sizeof ab);
+            ab.cbSize = sizeof ab;
+            cached_edge = -1;
+            if (GetMonitorInfoW(m, &mi) && (SHAppBarMessage(ABM_GETSTATE, &ab) & ABS_AUTOHIDE)) {
+                static const UINT kEdges[] = { ABE_BOTTOM, ABE_TOP, ABE_LEFT, ABE_RIGHT };
+                for (int i = 0; i < 4 && cached_edge < 0; ++i) if (autohide_on(kEdges[i], mi.rcMonitor)) cached_edge = (int)kEdges[i];
+            }
+            cached_mon = m;
+            cached_at = now;
         }
+        if (cached_edge == (int)ABE_BOTTOM) rc->bottom -= 1;
+        else if (cached_edge == (int)ABE_TOP) rc->top += 1;
+        else if (cached_edge == (int)ABE_LEFT) rc->left += 1;
+        else if (cached_edge == (int)ABE_RIGHT) rc->right -= 1;
     }
     return 0;
 }

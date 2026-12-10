@@ -6,6 +6,7 @@
 
 #define MIN_W_DIP 240
 #define MIN_H_DIP 180
+#define TIMER_LOOK 1                /* occluded: looked at again */
 
 static const wchar_t kClass[] = L"GreedyPanel";
 
@@ -24,16 +25,69 @@ static void relayout(GrPanelWin* p) {
     gr_dock_layout(dock_of(p), &ui, (GrRectF){ 0.0f, 0.0f, (float)p->w, (float)p->h });
 }
 
+/* Something to draw: a frame is asked for, and drawn when its message comes (see gr_pace.h) */
+static void frame_kick(GrPanelWin* p) {
+    if (!gr_recti_empty(p->damage) && !p->damage_since) p->damage_since = gr_clock_ticks();
+    if (!p->hwnd || !p->swap.sc || p->minimized || p->occluded || p->swap.pending || gr_recti_empty(p->damage)) return;
+    gr_framestat_damage(&p->fstat);
+    if (p->frame_token || !p->swap.waitable) {
+        /* A full queue refuses it: then nothing is on its way, and the next kick (or the watchdog) tries again */
+        if (!p->draw_posted) p->draw_posted = PostMessageW(p->hwnd, WM_GR_DRAW, 0, 0) != 0;
+        return;
+    }
+    gr_pace_arm(&p->pace);
+}
+
+void gr_panelwin_kick(GrPanelWin* p) { frame_kick(p); }
+
+/* Inside a flood of sent messages (gr_pace_sent): drawn now if it has waited more than a few frames */
+void gr_panelwin_unstarve(GrPanelWin* p, int64_t now) {
+    if (!gr_panelwin_wants_frame(p) || !p->damage_since || gr_clock_ticks_ms(now - p->damage_since) < 40.0) return;
+    if (p->pace.armed && p->pace.took && gr_pace_cancel(&p->pace)) p->frame_token = true;
+    if (p->frame_token || !p->swap.waitable) gr_panelwin_render(p);
+}
+
+/* The watchdog (the main window's timer): something has waited too long to be drawn. Every message this
+   relies on can be lost to a full queue or a missed signal; whatever it was, the window starts over. */
+void gr_panelwin_watch(GrPanelWin* p, int64_t now) {
+    if (!p->hwnd || gr_recti_empty(p->damage)) { p->damage_since = 0; p->healed = false; return; }
+    if (!p->damage_since) { p->damage_since = now; return; }
+    if (!p->swap.sc || p->minimized || p->occluded || !p->host.dev) return;   /* not meant to draw now */
+    const double age = gr_clock_ticks_ms(now - p->damage_since);
+    if (age < 250.0) return;
+    p->draw_posted = false;
+    if (p->pace.armed && p->pace.took && gr_pace_cancel(&p->pace)) p->frame_token = true;   /* signalled, message lost */
+    if (p->swap.pending && (!p->pace.retry_armed || p->pace.retry_lost)) {
+        /* Its retry message was lost: tried here and now (refused again, the swap chain signals anew) */
+        InterlockedExchange(&p->pace.retry_lost, 0);
+        p->pace.retry_armed = false;
+        if (gr_swap_retry(&p->swap, p->host.dev) == DXGI_ERROR_WAS_STILL_DRAWING) gr_pace_retry_on(&p->pace, p->swap.retry);
+        else p->frame_token = false;
+    }
+    InterlockedExchange(&p->pace.lost, 0);
+    if (age >= 1000.0) {
+        /* Still nothing: a frame drawn now, without waiting for anything (the present never blocks) */
+        gr_pace_retry_off(&p->pace);
+        gr_pace_cancel(&p->pace);
+        p->swap.pending = false;
+        p->frame_token = true;
+    }
+    if (!p->healed) { p->healed = true; gr_log("Frames   %s waited %.0f ms to draw: started over", p->fstat.name ? p->fstat.name : "panel", age); }
+    frame_kick(p);
+}
+
 void gr_panelwin_invalidate(GrPanelWin* p, GrRectI r) {
     if (!p->hwnd) return;
     if (gr_recti_empty(r)) {
         p->damage = (GrRectI){ 0, 0, p->w, p->h };
         p->full_present = true;
         p->stale_buffers = 2;
-        return;
+    } else {
+        r.x0 = GR_MAX(r.x0, 0); r.y0 = GR_MAX(r.y0, 0); r.x1 = GR_MIN(r.x1, p->w); r.y1 = GR_MIN(r.y1, p->h);
+        if (gr_recti_empty(r)) return;
+        p->damage = gr_recti_union(p->damage, r);
     }
-    r.x0 = GR_MAX(r.x0, 0); r.y0 = GR_MAX(r.y0, 0); r.x1 = GR_MIN(r.x1, p->w); r.y1 = GR_MIN(r.y1, p->h);
-    if (!gr_recti_empty(r)) p->damage = gr_recti_union(p->damage, r);
+    frame_kick(p);
 }
 
 static void invalidate_header(GrPanelWin* p) { gr_panelwin_invalidate(p, gr_recti_of(dock_of(p)->header)); }
@@ -41,15 +95,18 @@ static void invalidate_header(GrPanelWin* p) { gr_panelwin_invalidate(p, gr_rect
 bool gr_panelwin_is_open(const GrPanelWin* p) { return p->hwnd != NULL; }
 
 bool gr_panelwin_wants_frame(const GrPanelWin* p) {
-    return p->hwnd && p->swap.sc && !p->minimized && !gr_recti_empty(p->damage);
+    return p->hwnd && p->swap.sc && !p->minimized && !p->occluded && !p->swap.pending && !gr_recti_empty(p->damage);
 }
 
 void gr_panelwin_render(GrPanelWin* p) {
     if (!gr_panelwin_wants_frame(p) || !p->host.dev || p->w <= 0 || p->h <= 0) return;
     GrCanvas* c = p->host.canvas;
     GrDevice* d = p->host.dev;
+    if (gr_device_behind(d)) return;                          /* the card is busy: drawn when it catches up */
     GrUi ui = ui_of(p);
     const GrRectI damage = p->damage;
+    const int64_t t0 = gr_clock_ticks();
+    g_gr_drawing++;
     gr_canvas_target(c, &p->target);
     for (int pass = 0; pass < 2; ++pass) {
         gr_canvas_begin(c, p->w, p->h, damage, GR_C_PANEL);
@@ -70,21 +127,38 @@ void gr_panelwin_render(GrPanelWin* p) {
     const GrRectI all = { 0, 0, p->w, p->h };
     const GrRectI drawn = gr_recti_empty(damage) || p->full_present ? all : damage;
     const GrRectI copy = p->stale_buffers > 0 ? all : gr_recti_union(drawn, p->prev_damage);
+    const int64_t t1 = gr_clock_ticks();
     gr_canvas_copy(c, d, p->swap.back, copy);
     gr_canvas_target(c, NULL);
     RECT dirty = { drawn.x0, drawn.y0, drawn.x1, drawn.y1 };
     const bool partial = !p->full_present;
-    gr_swap_present(&p->swap, partial ? &dirty : NULL, partial ? 1 : 0);
-    p->frame_token = false;
+    const int64_t t2 = gr_clock_ticks();
+    const HRESULT hr = gr_swap_present(&p->swap, d, partial ? &dirty : NULL, partial ? 1 : 0);
+    gr_device_frame_sent(d);
+    const int64_t t3 = gr_clock_ticks();
+    gr_framestat_frame(&p->fstat, gr_clock_ticks_ms(t3 - t0));
+    if (g_framestat_on && gr_clock_ticks_ms(t3 - t0) > 8.0)
+        gr_log("Stats    slow frame %s: draw %.1f, copy %.1f, present %.1f ms", p->fstat.name, gr_clock_ticks_ms(t1 - t0), gr_clock_ticks_ms(t2 - t1), gr_clock_ticks_ms(t3 - t2));
+    /* The card busy: this frame goes out when it has caught up (the frame signal is still this one's) */
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) gr_pace_retry_on(&p->pace, p->swap.retry);
+    else p->frame_token = false;
+    if (p->swap.occluded && !p->occluded) {
+        p->occluded = true;                                   /* covered or off every screen: drawing stops */
+        SetTimer(p->hwnd, TIMER_LOOK, 500, NULL);
+    }
     p->full_present = false;
     if (p->stale_buffers > 0) p->stale_buffers--;
     p->prev_damage = drawn;
     p->damage = (GrRectI){ 0, 0, 0, 0 };
+    p->damage_since = 0;
+    p->healed = false;
+    g_gr_drawing--;
 }
 
 void gr_panelwin_render_now(GrPanelWin* p) {
     if (!p->hwnd || !p->swap.sc) return;
     if (gr_recti_empty(p->damage)) gr_panelwin_invalidate(p, (GrRectI){ 0, 0, 0, 0 });
+    if (gr_pace_cancel(&p->pace)) p->frame_token = true;       /* never two waits for the same frame */
     if (!p->frame_token && p->swap.waitable)
         p->frame_token = WaitForSingleObjectEx(p->swap.waitable, 40, TRUE) == WAIT_OBJECT_0;
     gr_panelwin_render(p);
@@ -111,12 +185,68 @@ static void set_hover(GrPanelWin* p, GrDockHit h, int tab) {
     invalidate_header(p);
 }
 
+/* ---- Moving it by its header ---------------------------------------------------------------------- */
+
+static void drag_begin(GrPanelWin* p, POINT screen) {
+    RECT wr;
+    GetWindowRect(p->hwnd, &wr);
+    p->dragging = true;
+    p->moved = false;
+    p->drag_from = wr;
+    p->grab = (POINT){ screen.x - wr.left, screen.y - wr.top };
+    SetCapture(p->hwnd);
+}
+
+static void drag_to(GrPanelWin* p, POINT screen) {
+    RECT wr;
+    GetWindowRect(p->hwnd, &wr);
+    const int x = screen.x - p->grab.x, y = screen.y - p->grab.y;
+    if (!p->moved) {
+        /* A click on the header moves nothing: only past a few pixels does it start */
+        const int slop = (int)(4.0f * scale_of(p));
+        if (abs(x - wr.left) < slop && abs(y - wr.top) < slop) return;
+        p->moved = true;
+    }
+    if (x != wr.left || y != wr.top) SetWindowPos(p->hwnd, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    emit(p, GR_PANEL_MOVING, screen.x, screen.y);
+}
+
+/* The drag ends (cancel: back where it was). The host may close this window: nothing after it. */
+static void drag_end(GrPanelWin* p, bool cancel) {
+    if (!p->dragging) return;
+    p->dragging = false;
+    const bool moved = p->moved;
+    p->moved = false;
+    if (GetCapture() == p->hwnd) ReleaseCapture();
+    if (cancel && moved) {
+        SetWindowPos(p->hwnd, NULL, p->drag_from.left, p->drag_from.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        emit(p, GR_PANEL_MOVING, -100000, -100000);              /* nowhere: no dock target */
+    }
+    if (!moved) return;
+    POINT c;
+    GetCursorPos(&c);
+    if (cancel) c = (POINT){ -100000, -100000 };
+    emit(p, GR_PANEL_MOVED, c.x, c.y);
+}
+
 static void cursor_for(GrCursor c) {
     static const LPCWSTR ids[] = { IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDC_CROSS, IDC_SIZENS };
     SetCursor(LoadCursorW(NULL, ids[(int)c < 6 ? (int)c : 0]));
 }
 
+static LRESULT proc_body(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+
+/* Every message: timed when measuring (sent ones never pass the loop), and a flood of sent ones
+   doesn't hold frames back (gr_pace_sent) */
 static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    const int64_t t0 = g_framestat_on ? gr_clock_ticks() : 0;
+    const LRESULT r = proc_body(h, msg, wp, lp);
+    if (g_framestat_on && (InSendMessage() || g_framestat_fetching)) gr_framestat_busy(gr_clock_ticks_ms(gr_clock_ticks() - t0), msg | (g_framestat_fetching ? 0x10000u : 0u));
+    gr_pace_sent();
+    return r;
+}
+
+static LRESULT proc_body(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     GrPanelWin* p = (GrPanelWin*)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (msg == WM_NCCREATE) {
         p = (GrPanelWin*)((CREATESTRUCTW*)lp)->lpCreateParams;
@@ -137,8 +267,8 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             ScreenToClient(h, &pt);
             LRESULT edge = gr_frame_edge(h, pt, p->dpi);
             if (edge != HTNOWHERE) return edge;
-            /* The empty part of the header moves the window; tabs and buttons are clicked */
-            return gr_dock_hit(dk, (float)pt.x, (float)pt.y, NULL) == GR_DOCK_HEADER ? HTCAPTION : HTCLIENT;
+            /* The empty part of the header moves the window too, by the window's own code (drag_begin) */
+            return HTCLIENT;
         }
         case WM_NCACTIVATE:
             return DefWindowProcW(h, msg, wp, -1);                /* no caption painted by Windows */
@@ -157,6 +287,13 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 p->tracking = TrackMouseEvent(&tme) != 0;
             }
             GrPanel* panel = gr_group_panel(p->group);
+            if (p->dragging) {
+                if (!(wp & MK_LBUTTON)) { drag_end(p, false); return 0; }    /* the button went up unseen; may close it */
+                POINT s = { (LONG)mx, (LONG)my };
+                ClientToScreen(h, &s);
+                drag_to(p, s);
+                return 0;
+            }
             if (p->body_down) { if (panel) gr_panel_mouse_move(panel, mx, my); return 0; }
             if (p->tab_down >= 0) {
                 const float slop = 6.0f * scale_of(p);
@@ -185,16 +322,17 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (panel && !p->body_down) gr_panel_mouse_leave(panel);
             return 0;
         }
-        case WM_NCMOUSEMOVE:
-            /* Over the header's caption part: buttons and tabs lose their hover */
-            set_hover(p, GR_DOCK_HEADER, -1);
-            break;
-
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK: {
+            if (p->dragging) { drag_end(p, false); return 0; }                /* may close it */
             int tab;
             const GrDockHit hit = gr_dock_hit(dk, mx, my, &tab);
-            if (hit == GR_DOCK_CLOSE || hit == GR_DOCK_AUX) {
+            if (hit == GR_DOCK_HEADER) {
+                if (msg == WM_LBUTTONDBLCLK) { emit(p, GR_PANEL_DOCK, 0, 0); return 0; }   /* may close it */
+                POINT s = { (LONG)mx, (LONG)my };
+                ClientToScreen(h, &s);
+                drag_begin(p, s);
+            } else if (hit == GR_DOCK_CLOSE || hit == GR_DOCK_AUX) {
                 dk->press = hit;
                 SetCapture(h);
                 invalidate_header(p);
@@ -215,6 +353,7 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_LBUTTONUP: {
+            if (p->dragging) { drag_end(p, false); return 0; }               /* may close it */
             if (p->body_down) {
                 p->body_down = false;
                 ReleaseCapture();
@@ -232,6 +371,7 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CAPTURECHANGED:
+            if ((HWND)lp != h && p->dragging) { drag_end(p, false); return 0; }   /* may close it */
             if ((HWND)lp != h) {
                 if (dk->press != GR_DOCK_NONE) { dk->press = GR_DOCK_NONE; invalidate_header(p); }
                 p->tab_down = -1;
@@ -264,15 +404,13 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 gr_panel_wheel(panel, (float)pt.x, (float)pt.y, -(float)GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA * 48.0f * scale_of(p));
             return 0;
         }
-        case WM_NCLBUTTONDBLCLK:
-            if (wp == HTCAPTION) { emit(p, GR_PANEL_DOCK, 0, 0); return 0; }
-            break;
 
         case WM_NCRBUTTONUP:
             if (wp == HTCAPTION) return 0;                         /* no window menu for a panel */
             break;
 
         case WM_KEYDOWN: {
+            if (p->dragging && wp == VK_ESCAPE) { drag_end(p, true); return 0; }
             GrPanel* panel = gr_group_panel(p->group);
             if (panel && panel->focused && gr_panel_key(panel, (UINT)wp, GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_SHIFT) < 0)) return 0;
             emit(p, GR_PANEL_KEY, (LONG)wp, 0);
@@ -283,41 +421,34 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (panel && panel->focused) gr_panel_char(panel, (wchar_t)wp);
             return 0;
         }
-        case WM_ENTERSIZEMOVE:
-            p->moving = true;
-            p->moved = false;
+
+        case WM_TIMER:
+            if (wp == TIMER_LOOK) {
+                KillTimer(h, TIMER_LOOK);
+                p->occluded = false;
+                gr_panelwin_invalidate(p, (GrRectI){ 0, 0, 0, 0 });
+                return 0;
+            }
             break;
 
-        case WM_MOVING: {
-            if (!p->moved) {
-                /* Seen through while it is dragged, so what lies under it (where it would dock) shows */
-                SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) | WS_EX_LAYERED);
-                SetLayeredWindowAttributes(h, 0, 150, LWA_ALPHA);
-            }
-            p->moved = true;
-            POINT c;
-            GetCursorPos(&c);
-            emit(p, GR_PANEL_MOVING, c.x, c.y);
-            break;
-        }
-        case WM_EXITSIZEMOVE: {
-            p->moving = false;
-            if (p->moved) {
-                SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & ~(LONG_PTR)WS_EX_LAYERED);
-                p->moved = false;
-                POINT c;
-                GetCursorPos(&c);
-                emit(p, GR_PANEL_MOVED, c.x, c.y);                 /* may close this window */
-            }
-            return 0;
-        }
         case WM_SIZE:
             p->minimized = wp == SIZE_MINIMIZED;
+            p->occluded = false;
             if (p->minimized) return 0;
             p->w = LOWORD(lp);
             p->h = HIWORD(lp);
+            /* The same size: buffers, frame signal and a present to try again all stay as they are */
+            if (p->swap.sc && p->swap.w == p->w && p->swap.h == p->h) {
+                relayout(p);
+                gr_panelwin_invalidate(p, (GrRectI){ 0, 0, 0, 0 });
+                return 0;
+            }
             if (p->swap.sc && !gr_swap_resize(&p->swap, p->host.dev, p->w, p->h)) gr_log("Panel    swap chain resize failed");
-            p->frame_token = false;
+            /* New buffers, none queued: drawn at once without waiting (as the main window) */
+            gr_pace_retry_off(&p->pace);
+            gr_pace_cancel(&p->pace);
+            if (p->swap.waitable) WaitForSingleObject(p->swap.waitable, 0);
+            p->frame_token = true;
             relayout(p);
             gr_panelwin_invalidate(p, (GrRectI){ 0, 0, 0, 0 });
             gr_panelwin_render_now(p);
@@ -327,10 +458,27 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             PAINTSTRUCT ps;
             BeginPaint(h, &ps);
             EndPaint(h, &ps);
-            gr_panelwin_invalidate(p, (GrRectI){ 0, 0, 0, 0 });
-            gr_panelwin_render_now(p);
+            gr_panelwin_invalidate(p, (GrRectI){ 0, 0, 0, 0 });       /* drawn at its next frame: never waits */
             return 0;
         }
+        case WM_GR_FRAME:
+            if (gr_pace_take(&p->pace, lp)) p->frame_token = true;
+            if (p->frame_token) gr_panelwin_render(p);
+            return 0;
+
+        case WM_GR_RETRY:
+            p->pace.retry_armed = false;
+            if (!p->swap.pending || !p->host.dev) return 0;
+            if (gr_swap_retry(&p->swap, p->host.dev) == DXGI_ERROR_WAS_STILL_DRAWING) { gr_pace_retry_on(&p->pace, p->swap.retry); return 0; }
+            p->frame_token = false;
+            frame_kick(p);                                        /* what changed meanwhile */
+            return 0;
+
+        case WM_GR_DRAW:
+            p->draw_posted = false;
+            if (p->frame_token || !p->swap.waitable) gr_panelwin_render(p);
+            else frame_kick(p);
+            return 0;
         case WM_ERASEBKGND:
             return 1;
 
@@ -355,7 +503,10 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_DESTROY:
-            /* Gone with its owner, or closed: its swap chain goes with it */
+            /* Gone with its owner, or closed: its swap chain goes with it, its pacer first */
+            gr_pace_free(&p->pace);
+            gr_framestat_remove(&p->fstat);
+            KillTimer(h, TIMER_LOOK);
             gr_canvas_target_free(&p->target);
             gr_swap_destroy(&p->swap);
             p->hwnd = NULL;
@@ -395,11 +546,13 @@ bool gr_panelwin_open(GrPanelWin* p, const GrPanelHost* host, GrGroup* g, HWND o
     p->tab_down = -1;
     g->dock.hover = g->dock.press = GR_DOCK_NONE;
     const GrPanel* first = gr_group_panel(g);
+    gr_framestat_add(&p->fstat, first && first->id ? first->id : "float");
     /* A tool window owned by the main one: above it, minimised with it, not on the taskbar */
     HWND h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, kClass, first ? first->title : L"Panel",
                              WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_CLIPCHILDREN,
                              outer.left, outer.top, outer.right - outer.left, outer.bottom - outer.top, owner, NULL, inst, p);
-    if (!h) { gr_log("Panel    window could not be made (%lu)", GetLastError()); return false; }
+    if (!h) { gr_framestat_remove(&p->fstat); gr_log("Panel    window could not be made (%lu)", GetLastError()); return false; }
+    if (!gr_pace_init(&p->pace, h, 0)) { gr_log("Panel    no frame pacer (%lu)", GetLastError()); DestroyWindow(h); return false; }
     p->dpi = GetDpiForWindow(h);
     gr_frame_style(h);
     SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -424,11 +577,16 @@ void gr_panelwin_close(GrPanelWin* p) {
 
 void gr_panelwin_grab(GrPanelWin* p) {
     if (!p->hwnd) return;
-    /* SC_MOVE with HTCAPTION: the system's move loop, following the button that is already down */
-    PostMessageW(p->hwnd, WM_SYSCOMMAND, SC_MOVE | HTCAPTION, 0);
+    /* The button is already down (a header or tab dragged out of a group): the window follows it now */
+    POINT c;
+    GetCursorPos(&c);
+    drag_begin(p, c);
+    p->moved = true;
 }
 
 void gr_panelwin_device_lost(GrPanelWin* p) {
+    gr_pace_bind(&p->pace, NULL);
+    gr_pace_retry_off(&p->pace);
     gr_canvas_target_free(&p->target);
     gr_swap_destroy(&p->swap);
     p->frame_token = false;
@@ -441,6 +599,9 @@ bool gr_panelwin_device_new(GrPanelWin* p, GrDevice* d) {
         gr_log("Panel    swap chain could not be made");
         return false;
     }
+    gr_pace_bind(&p->pace, p->swap.waitable);
+    if (p->swap.waitable) WaitForSingleObject(p->swap.waitable, 0);
+    p->frame_token = true;                                    /* a new swap chain: nothing queued */
     gr_panelwin_invalidate(p, (GrRectI){ 0, 0, 0, 0 });
     return true;
 }

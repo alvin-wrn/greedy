@@ -63,6 +63,10 @@ typedef struct Comp {
     GrPopup    pop;
     GrBarGroup bar_groups[8];
     GrDrawList scratch;
+    GrSceneLatency lat;                 /* the stage's latency line, kept until the production changes */
+    GrObjId    lat_scene;
+    uint32_t   lat_version;
+    bool       lat_known;
 } Comp;
 
 static Comp* comp_of(GrPanel* p) { return (Comp*)p->ctx; }
@@ -549,9 +553,16 @@ static void draw_stage(Comp* v, GrUi* ui, GrRectF r) {
     gr_canvas_clip(c, ov);
     draw_rulers(v, ui, sc);
     /* What the scene costs in time, or what went wrong */
-    GrTimeList waits = { 0 };
-    const GrSceneLatency lat = gr_scene_latency(P, sc->id, gr_frames_to_time(1, sc->fps), &waits);
-    gr_vec_free(&waits);
+    /* Worked out again only when the production changed (it walks every layer of every nested scene) */
+    if (v->lat_scene != sc->id || v->lat_version != P->version || !v->lat_known) {
+        GrTimeList waits = { 0 };
+        v->lat = gr_scene_latency(P, sc->id, gr_frames_to_time(1, sc->fps), &waits);
+        gr_vec_free(&waits);
+        v->lat_scene = sc->id;
+        v->lat_version = P->version;
+        v->lat_known = true;
+    }
+    const GrSceneLatency lat = v->lat;
     wchar_t info[200];
     if (l) swprintf(info, 200, L"%ls \x00B7 %.0f, %.0f \x00B7 %.0f \x00D7 %.0f", l->name, l->x, l->y, l->w, l->h);
     else if (lat.ok && sc->layers.count) swprintf(info, 200, L"Out %.1f ms after capture \x00B7 %.1f ms held to line sources up", (double)lat.worst / 1e6, (double)lat.induced / 1e6);

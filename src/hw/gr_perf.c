@@ -256,20 +256,55 @@ static void sample(GrPerf* p) {
     gr_cpuacct_note(&p->mark);                /* the sampler's own share, like every Greedy thread */
 }
 
+static void free_perf(GrPerf* p) {
+    if (p->stop) CloseHandle(p->stop);
+    if (p->q) PdhCloseQuery(p->q);
+    gr_perf_view_free(&p->cur);
+    free(p->buf);
+    free(p->engine_sum);
+    free(p->engine_self);
+    free(p->luids);
+    free(p->cyc_now);
+    free(p->cyc_last);
+    free(p);
+}
+
+/* Opening the query and adding counters (wildcards over every process's card engines) takes from a tenth
+   of a second to seconds: done here, never on the caller's thread */
+static bool open_query(GrPerf* p) {
+    if (PdhOpenQueryW(NULL, 0, &p->q) != ERROR_SUCCESS) { p->q = NULL; return false; }
+    /* "% Processor Utility" is Task Manager's measure (it counts boost clocks); older systems lack it */
+    p->c_cpu = add(p, L"\\Processor Information(*)\\% Processor Utility");
+    if (!p->c_cpu) p->c_cpu = add(p, L"\\Processor Information(*)\\% Processor Time");
+    p->c_engine = add(p, L"\\GPU Engine(*)\\Utilization Percentage");
+    p->c_mem_ded = add(p, L"\\GPU Adapter Memory(*)\\Dedicated Usage");
+    p->c_mem_shared = add(p, L"\\GPU Adapter Memory(*)\\Shared Usage");
+    p->c_proc_mem = add(p, L"\\GPU Process Memory(*)\\Dedicated Usage");
+    p->c_disk_r = add(p, L"\\PhysicalDisk(_Total)\\Disk Read Bytes/sec");
+    p->c_disk_w = add(p, L"\\PhysicalDisk(_Total)\\Disk Write Bytes/sec");
+    gr_log("Perf     sampling every %d ms (processor %s, cards %s)", p->interval_ms, p->c_cpu ? "yes" : "no", p->c_engine ? "yes" : "no");
+    return true;
+}
+
+/* The sampler owns everything: told to stop, it frees it all itself (nobody waits for it) */
 static DWORD WINAPI sampler(LPVOID arg) {
     GrPerf* p = (GrPerf*)arg;
     SetThreadDescription(GetCurrentThread(), L"greedy perf");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     gr_cpuacct_begin(&p->mark);
-    PdhCollectQueryData(p->q);                          /* the base the first rates are measured from */
-    sample(p);                                          /* Greedy's own counters get their base too */
-    DWORD wait = 300;                                   /* the first numbers soon, then the steady pace */
-    while (WaitForSingleObject(p->stop, wait) == WAIT_TIMEOUT) {
-        sample(p);
-        if (p->notify) PostMessageW(p->notify, p->msg, 0, 0);
-        else gr_event_post(GR_EV_PERF, 0, 0, NULL);
-        wait = (DWORD)p->interval_ms;
+    if (open_query(p) && WaitForSingleObject(p->stop, 0) == WAIT_TIMEOUT) {
+        PdhCollectQueryData(p->q);                      /* the base the first rates are measured from */
+        sample(p);                                      /* Greedy's own counters get their base too */
+        DWORD wait = 300;                               /* the first numbers soon, then the steady pace */
+        while (WaitForSingleObject(p->stop, wait) == WAIT_TIMEOUT) {
+            sample(p);
+            if (WaitForSingleObject(p->stop, 0) != WAIT_TIMEOUT) break;
+            if (p->notify) PostMessageW(p->notify, p->msg, 0, 0);
+            else gr_event_post(GR_EV_PERF, 0, 0, NULL);
+            wait = (DWORD)p->interval_ms;
+        }
     }
+    free_perf(p);
     return 0;
 }
 
@@ -291,44 +326,20 @@ GrPerf* gr_perf_start(const GrGpuList* gpus, HWND notify, UINT msg, int interval
     p->cyc_now = (uint64_t*)calloc((size_t)(p->logical ? p->logical : 1), sizeof(uint64_t));
     p->cyc_last = (uint64_t*)calloc((size_t)(p->logical ? p->logical : 1), sizeof(uint64_t));
     p->cur.hist = (float*)calloc((size_t)p->cur.series * GR_PERF_HISTORY, sizeof(float));
-    if (!p->cyc_now || !p->cyc_last || !p->luids || !p->engine_sum || !p->engine_self || !p->cur.hist || PdhOpenQueryW(NULL, 0, &p->q) != ERROR_SUCCESS) {
-        gr_perf_stop(p);
-        return NULL;
-    }
+    if (!p->cyc_now || !p->cyc_last || !p->luids || !p->engine_sum || !p->engine_self || !p->cur.hist) { free_perf(p); return NULL; }
     for (int k = 0; k < gpus->count; ++k) p->luids[k] = gpus->gpu[k].luid;
-    /* "% Processor Utility" is Task Manager's measure (it counts boost clocks); older systems lack it */
-    p->c_cpu = add(p, L"\\Processor Information(*)\\% Processor Utility");
-    if (!p->c_cpu) p->c_cpu = add(p, L"\\Processor Information(*)\\% Processor Time");
-    p->c_engine = add(p, L"\\GPU Engine(*)\\Utilization Percentage");
-    p->c_mem_ded = add(p, L"\\GPU Adapter Memory(*)\\Dedicated Usage");
-    p->c_mem_shared = add(p, L"\\GPU Adapter Memory(*)\\Shared Usage");
-    p->c_proc_mem = add(p, L"\\GPU Process Memory(*)\\Dedicated Usage");
-    p->c_disk_r = add(p, L"\\PhysicalDisk(_Total)\\Disk Read Bytes/sec");
-    p->c_disk_w = add(p, L"\\PhysicalDisk(_Total)\\Disk Write Bytes/sec");
     p->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     p->thread = p->stop ? CreateThread(NULL, 0, sampler, p, 0, NULL) : NULL;
-    if (!p->thread) { gr_perf_stop(p); return NULL; }
-    gr_log("Perf     sampling every %d ms (processor %s, cards %s)", p->interval_ms, p->c_cpu ? "yes" : "no", p->c_engine ? "yes" : "no");
+    if (!p->thread) { free_perf(p); return NULL; }
     return p;
 }
 
+/* Never waits: the sampler may be inside a counter query for a while; it frees everything when it sees this */
 void gr_perf_stop(GrPerf* p) {
     if (!p) return;
-    if (p->thread) {
-        SetEvent(p->stop);
-        WaitForSingleObject(p->thread, 5000);
-        CloseHandle(p->thread);
-    }
-    if (p->stop) CloseHandle(p->stop);
-    if (p->q) PdhCloseQuery(p->q);
-    gr_perf_view_free(&p->cur);
-    free(p->buf);
-    free(p->engine_sum);
-    free(p->engine_self);
-    free(p->luids);
-    free(p->cyc_now);
-    free(p->cyc_last);
-    free(p);
+    HANDLE t = p->thread;
+    SetEvent(p->stop);                                   /* from here on p belongs to the sampler alone */
+    CloseHandle(t);
 }
 
 bool gr_perf_read(GrPerf* p, GrPerfView* out) {

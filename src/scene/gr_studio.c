@@ -2,6 +2,8 @@
 #include "base/gr_events.h"
 #include "base/gr_log.h"
 #include "base/gr_settings.h"
+#include "base/gr_writer.h"
+#include "base/gr_fexist.h"
 #include <shlobj.h>
 #include <stdio.h>
 #include <wchar.h>
@@ -11,7 +13,10 @@ static uint32_t g_topic;
 static bool g_posted;               /* a change event is on its way: the next changes ride on it */
 static GrTime g_changed_at;
 static wchar_t g_path[MAX_PATH];
-static int g_sub;
+static int g_sub, g_files_sub;
+
+/* The presence thread found a file come or go: sources follow */
+static void files_changed(void* ctx, const GrEvent* e) { (void)ctx; (void)e; gr_prod_resolve(&g_prod); }
 static GrObjId g_rec;               /* the task being recorded */
 static GrTime  g_rec_t0;            /* when recording began: steps land at their moment from it */
 static uint32_t g_seen;             /* the version last told */
@@ -38,6 +43,8 @@ void gr_studio_start(void) {
     gr_prod_init(&g_prod);
     g_topic = gr_event_topic("studio");
     g_sub = gr_event_subscribe(g_topic, delivered, NULL);
+    gr_fexist_start();
+    g_files_sub = gr_event_subscribe(gr_fexist_topic(), files_changed, NULL);
     wchar_t* appdata = NULL;
     if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_RoamingAppData, 0, NULL, &appdata))) {
         wchar_t dir[MAX_PATH];
@@ -57,8 +64,16 @@ void gr_studio_start(void) {
 }
 
 void gr_studio_stop(void) {
-    if (g_prod.dirty && g_path[0] && !gr_prod_save(&g_prod, g_path)) gr_log("Studio   %ls", g_prod.error);
+    /* Through the writer too, so an older autosave still queued can't land after this one */
+    if (g_prod.dirty && g_path[0]) {
+        size_t n = 0;
+        char* text = gr_prod_text(&g_prod, &n);
+        if (!text || !gr_writer_put(g_path, text, n)) { if (!gr_prod_save(&g_prod, g_path)) gr_log("Studio   %ls", g_prod.error); }
+        else g_prod.dirty = false;
+    }
     gr_event_unsubscribe(g_sub);
+    gr_event_unsubscribe(g_files_sub);
+    gr_fexist_stop();
     g_prod.changed = NULL;
     gr_prod_free(&g_prod);
 }
@@ -81,7 +96,11 @@ bool gr_studio_tick(void) {
         g_posted = gr_event_post(g_topic, GR_OBJ_TASK, 0, NULL);
     }
     if (g_prod.dirty && g_path[0] && now - g_changed_at > GR_TIME_SECOND) {
-        if (!gr_prod_save(&g_prod, g_path)) { gr_log("Studio   %ls", g_prod.error); g_changed_at = now; }
+        /* Written out by the file writer: the disk never holds the interface (a failure is logged there) */
+        size_t n = 0;
+        char* text = gr_prod_text(&g_prod, &n);
+        if (text && gr_writer_put(g_path, text, n)) g_prod.dirty = false;
+        else { gr_log("Studio   cannot save %ls", g_path); g_changed_at = now; }
     }
     return gr_studio_busy();
 }

@@ -168,6 +168,7 @@ static DWORD WINAPI write_dump(LPVOID p) {
     CloseHandle(f);
     char p8[MAX_PATH * 2];
     gr_log("Fault    dump written: %s", gr_utf8(path, p8, sizeof p8));
+    gr_log_flush();
     return 0;
 }
 
@@ -190,6 +191,7 @@ static LONG WINAPI top_filter(EXCEPTION_POINTERS* ep) {
     gr_incident(GR_INC_FAULT, GR_COMP_CORE, "process.crash", "%s (0x%08lX) at %s outside any guard: the process ends",
                 code_name(code), (unsigned long)code, at);
     gr_log("Fault    %s (0x%08lX) at %s: the process ends", code_name(code), (unsigned long)code, at);
+    gr_log_flush();
     DumpJob j = { ep, GetCurrentThreadId() };
     HANDLE t = CreateThread(NULL, 0, write_dump, &j, 0, NULL);
     if (t) { WaitForSingleObject(t, 15000); CloseHandle(t); }

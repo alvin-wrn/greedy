@@ -12,6 +12,10 @@
 /* Where a canvas of w × h lands inside box, kept to its shape */
 GrRectF gr_scene_fit(GrRectF box, int w, int h);
 /* stage: where the scene's canvas is on screen (from gr_scene_fit) */
+/* Items a view draws of one scene at most (a frame's worth on the window's thread): the topmost */
+#define GR_SCENE_DRAW_MAX 3000
+/* Of those, the topmost this many get their name written on them (text costs more than shapes) */
+#define GR_SCENE_LABEL_MAX 160
 void    gr_scene_draw(GrUi* ui, GrProduction* P, GrObjId scene, GrRectF stage, bool layout, float alpha, GrDrawList* scratch);
 /* A bank's program as it is on air now, transition included */
 void    gr_bank_draw(GrUi* ui, GrProduction* P, const GrBank* b, GrRectF box, GrDrawList* scratch);

@@ -26,7 +26,7 @@ typedef struct GrWsHost {
     void*     ctx;
     HWND      hwnd;                                       /* the main window */
     void      (*invalidate)(void* ctx, GrRectI r);         /* in the main window */
-    void      (*render_now)(void* ctx);                    /* draw the main window now (move loops) */
+    void      (*render_now)(void* ctx);                    /* draw the main window at its next frame */
     void      (*relayout)(void* ctx);                      /* the work area changed */
     GrUi      (*ui)(void* ctx);                            /* the main window's */
     GrDevice* (*device)(void* ctx);
@@ -124,11 +124,14 @@ void     gr_ws_capture_lost(GrWorkspace* ws);
 bool     gr_ws_dragging(const GrWorkspace* ws);  /* a splitter or a press is held */
 
 /* Floating windows */
-int      gr_ws_frames(GrWorkspace* ws, HANDLE* wait, GrPanelWin** who, int cap);   /* those with something to draw */
 void     gr_ws_set_active(GrWorkspace* ws, bool active);
 void     gr_ws_set_motion(GrWorkspace* ws, bool reduced);
 bool     gr_ws_owns(const GrWorkspace* ws, HWND h);
 void     gr_ws_device_lost(GrWorkspace* ws);
 void     gr_ws_device_new(GrWorkspace* ws, GrDevice* d);
+/* The card caught up: floating windows holding a frame back draw it now */
+void     gr_ws_kick(GrWorkspace* ws);
+void     gr_ws_watch(GrWorkspace* ws, int64_t now);     /* every float's watchdog */
+void     gr_ws_unstarve(GrWorkspace* ws, int64_t now);
 
 #endif

@@ -10,16 +10,20 @@ typedef HRESULT (WINAPI* D3DCompileFn)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER
 
 #define COMPILE_OPT3 (1u << 15)                  /* D3DCOMPILE_OPTIMIZATION_LEVEL3 */
 
+/* Loaded once, whichever thread asks first (shaders compile on workers and the window's thread at once) */
+static D3DCompileFn g_fn;
+static BOOL CALLBACK load_compiler(PINIT_ONCE once, PVOID arg, PVOID* ctx) {
+    (void)once; (void)arg; (void)ctx;
+    HMODULE m = LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (m) g_fn = (D3DCompileFn)(void*)GetProcAddress(m, "D3DCompile");
+    if (!g_fn) gr_log("Shaders  d3dcompiler_47.dll is missing");
+    return TRUE;
+}
+
 static D3DCompileFn compiler(void) {
-    static D3DCompileFn fn;
-    static bool tried;
-    if (!tried) {
-        tried = true;
-        HMODULE m = LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (m) fn = (D3DCompileFn)(void*)GetProcAddress(m, "D3DCompile");
-        if (!fn) gr_log("Shaders  d3dcompiler_47.dll is missing");
-    }
-    return fn;
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, load_compiler, NULL, NULL);
+    return g_fn;
 }
 
 bool gr_shader_compile(const char* src, const char* entry, const char* target, GrBytecode* out) {

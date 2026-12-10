@@ -1,6 +1,7 @@
 #include "gfx/gr_gradepass.h"
 #include "gfx/gr_shader.h"
 #include "base/gr_hdr.h"
+#include "base/gr_jobs.h"
 #include "scene/gr_grade.h"
 #include <math.h>
 #include <stdlib.h>
@@ -141,22 +142,42 @@ struct GrGradePass {
     Image img[IMAGES];
 };
 
-GrGradePass* gr_gradepass_create(void) {
-    GrGradePass* g = (GrGradePass*)calloc(1, sizeof *g);
-    if (!g) return NULL;
+/* The shaders, compiled once for the process on a worker (tens of milliseconds: never on the window's
+   thread), shared by every pass. 0 not started, 1 compiling, 2 ready, 3 failed. */
+static GrBytecode    s_vs, s_ps[2], s_copy[2];
+static volatile LONG s_state;
+
+static void compile_all(void* arg) {
+    (void)arg;
     static const char kSdr[] = "#define HDR 0\n", kHdr[] = "#define HDR 1\n";
     char* src[2] = { (char*)malloc(sizeof kSdr + sizeof kHlsl), (char*)malloc(sizeof kHdr + sizeof kHlsl) };
     bool ok = src[0] && src[1];
     if (ok) {
         memcpy(src[0], kSdr, sizeof kSdr - 1); memcpy(src[0] + sizeof kSdr - 1, kHlsl, sizeof kHlsl);
         memcpy(src[1], kHdr, sizeof kHdr - 1); memcpy(src[1] + sizeof kHdr - 1, kHlsl, sizeof kHlsl);
-        ok = gr_shader_compile(src[0], "vs", "vs_5_0", &g->vs_code);
+        ok = gr_shader_compile(src[0], "vs", "vs_5_0", &s_vs);
         for (int k = 0; ok && k < 2; ++k)
-            ok = gr_shader_compile(src[k], "ps", "ps_5_0", &g->ps_code[k]) && gr_shader_compile(src[k], "copy", "ps_5_0", &g->copy_code[k]);
+            ok = gr_shader_compile(src[k], "ps", "ps_5_0", &s_ps[k]) && gr_shader_compile(src[k], "copy", "ps_5_0", &s_copy[k]);
     }
     free(src[0]);
     free(src[1]);
-    if (!ok) { gr_gradepass_destroy(g); return NULL; }
+    MemoryBarrier();
+    InterlockedExchange(&s_state, ok ? 2 : 3);
+}
+
+void gr_gradepass_warm(void) {
+    if (InterlockedCompareExchange(&s_state, 1, 0) != 0) return;
+    if (!gr_jobs_run(compile_all, NULL)) compile_all(NULL);      /* no workers (a test): here */
+}
+
+GrGradePass* gr_gradepass_create(void) {
+    gr_gradepass_warm();
+    if (s_state != 2) return NULL;                            /* not yet: the caller shows the picture as it is */
+    MemoryBarrier();
+    GrGradePass* g = (GrGradePass*)calloc(1, sizeof *g);
+    if (!g) return NULL;
+    g->vs_code = s_vs;                                        /* shared: never freed by a pass */
+    for (int k = 0; k < 2; ++k) { g->ps_code[k] = s_ps[k]; g->copy_code[k] = s_copy[k]; }
     return g;
 }
 
@@ -199,8 +220,6 @@ void gr_gradepass_lost(GrGradePass* g) {
 void gr_gradepass_destroy(GrGradePass* g) {
     if (!g) return;
     gr_gradepass_lost(g);
-    gr_bytecode_free(&g->vs_code);
-    for (int k = 0; k < 2; ++k) { gr_bytecode_free(&g->ps_code[k]); gr_bytecode_free(&g->copy_code[k]); }
     free(g->cpu);
     free(g);
 }

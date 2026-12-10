@@ -8,6 +8,8 @@
    own, and like the main window draws again only what changed. Input in the body goes to the panel
    shown; what the window can't decide (close, dock, tear a tab out) goes to its host. */
 
+#include "app/gr_pace.h"
+#include "app/gr_framestat.h"
 #include "gfx/gr_swapchain.h"
 #include "ui/gr_group.h"
 
@@ -44,11 +46,21 @@ struct GrPanelWin {
     GrRectI        damage, prev_damage;
     int            stale_buffers;
     bool           full_present, frame_token;
+    GrPace         pace;            /* its frames, told by message (see gr_pace.h) */
+    bool           draw_posted;
+    int64_t        damage_since;                 /* ticks: when what is waiting to be drawn first came (0: nothing) */
+    bool           healed;                       /* the watchdog stepped in for this wait (logged once) */
     bool           active, reduced_motion, minimized;
-    bool           tracking, moving, moved;
+    bool           tracking;
     bool           body_down;       /* a press in the body goes on */
     int            tab_down;        /* a tab pressed: it may be dragged; -1 */
     POINT          press;
+    /* Moved by its header with the window's own code, not Windows' move loop: the thread keeps running */
+    bool           dragging, moved;
+    bool           occluded;        /* nothing of it to see: it looks again now and then */
+    GrFrameStat    fstat;
+    POINT          grab;            /* the cursor's offset from the window's top left corner */
+    RECT           drag_from;       /* where it was: Escape puts it back */
 };
 
 /* outer: the whole window on the screen. False: it couldn't be made. */
@@ -61,6 +73,11 @@ void gr_panelwin_outer_for(UINT dpi, int w, int h, int* outer_w, int* outer_h, i
 void gr_panelwin_invalidate(GrPanelWin* p, GrRectI r);      /* empty: all of it */
 bool gr_panelwin_wants_frame(const GrPanelWin* p);
 void gr_panelwin_render(GrPanelWin* p);
+/* Asks for its next frame if it has something to draw (after the card caught up) */
+void gr_panelwin_kick(GrPanelWin* p);
+/* The watchdog: a window that has waited too long to draw starts over (now: gr_clock_ticks) */
+void gr_panelwin_watch(GrPanelWin* p, int64_t now);
+void gr_panelwin_unstarve(GrPanelWin* p, int64_t now);   /* see gr_pace_sent */
 void gr_panelwin_render_now(GrPanelWin* p);
 void gr_panelwin_set_active(GrPanelWin* p, bool active);    /* the app is active: the header shows it */
 void gr_panelwin_set_motion(GrPanelWin* p, bool reduced);

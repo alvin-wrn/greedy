@@ -200,7 +200,8 @@ Everything below the interface is a set of services with no interface of their o
 | Master clock | One timeline in nanoseconds for every medium; it can be steered by a device's clock. Sample and frame conversions, SMPTE timecode |
 | Scheduler | A worker pool with priorities, sized to the performance cores |
 | Events | Topics any thread can post to; views subscribe and are woken on the window's thread |
-| Incidents | A structured log (`bin\incidents.jsonl`) written by its own thread, never blocking the caller |
+| Incidents | A structured log (`bin\incidents.jsonl`) written by its own thread, never blocking the caller. `greedy.log` is written the same way |
+| Files | Productions and settings are saved by a writer thread (a temporary file, then a replace): a slow or synced disk never holds the interface. Whether a source's file is there is asked on another thread too, and the answer arrives as an event |
 | Fault isolation | Each part is a component: a crash in one leaves a dump and an incident, and stops only that part |
 | Latency compensation | When every signal of a live graph arrives and how long each must wait so that what meets lines up, adding no more delay than the meeting needs. Policies as for the buses (coordinated, fast: never waits nor makes others wait, delayed by a set time) and sync groups (a scene's picture and sound delivered together). One pass, linear: 0.04 ms for 1 000 nodes, 0.8 ms for 10 000, 27 ms for 100 000 (`build\gr_latbench.exe`, which also checks a production worked by hand) |
 | Budgets | Deadlines per task (a frame, a pass), with misses counted and reported |
@@ -292,6 +293,10 @@ Windows reports a process's processor time only as a whole, so Greedy counts its
 
 ## Rendering
 - **On demand.** Idle means idle: 0 ms of CPU over 10 seconds. Frames run only while something moves, paced by the screen through a waitable swap chain with one frame of latency.
+- **The window's thread never waits.** Each window (the main one and every floating panel) is told by a message when it may draw, so it keeps drawing inside Windows' own loops (moving, sizing, menus, dialogs). Presents never block: a card that is still busy gets the frame when it catches up, and no window sends more than two frames of work ahead of the card, however busy another program keeps it.
+- **Nothing waits forever for a lost message.** A full message queue (another program flooding Greedy) can refuse a post; a watchdog four times a second finds any window that has waited too long and starts its frame over, and events left in their queue are dispatched. Messages sent from other threads, which Windows hands over before anything posted, can't hold frames back either: overdue windows draw from inside such a flood.
+- **Stalls are caught where they happen.** A thread of its own asks the window's thread a question every quarter of a second; no answer within a second writes where the thread is (its call stack) to the log and the incidents.
+- **Big productions stay cheap to show.** Views draw a scene's topmost 3 000 items at most and say so when they simplify; nested scenes too small or faint to be seen are never flattened; the stage's latency line is worked out again only when the production changes.
 - **Only what changed is drawn again.** Every change marks a damaged area. Shapes outside it are dropped before they reach the GPU, the GPU only touches pixels inside it, and the compositor is told only about that area. Hovering a button redraws a few hundred pixels, not the window.
 - **On the right card.** The interface is drawn on the card that drives the window's screen, so frames never cross between cards. If the window moves to a screen on another card, the renderer follows it. Heavy work goes to the fastest card. A lost device (driver update, removal) is rebuilt.
 - **One draw per batch.** Every shape is an instanced quad shaded on the GPU: rounded rectangles, borders and lines are exact distance fields, and text and icons share one atlas. Tens of thousands of shapes cost about what a few do.
@@ -328,6 +333,25 @@ On a Ryzen 7 4800H with a Radeon iGPU and an RTX 3050, Windows 11 25H2:
 | Performance Monitor closed | 0 ms of CPU over 10 s |
 | Menus opened and closed | 0 pixels left different afterwards |
 
+**Trying to break it.** The stress harness drives Greedy in the background on the second screen, under every other window and never focused. It runs with ten floating panels, the Preview showing the screen it sits on (it captures itself), another heavy program keeping the integrated card about 75% busy, and three productions made to hurt:
+- 300 scenes nested in one chain, so the programme flattens 12 000 layers, plus 500 tasks of 50 steps;
+- 40 scenes where each nests the next three (262 144 items, all visible);
+- one scene of 30 000 layers, plus 3 000 tasks of 100 steps (52 MB).
+
+Throughout, another thread sends the window's thread a message every 2 ms and times the answer:
+
+| Step | Slowest answer |
+|---|---|
+| A panel dragged 600 steps | 1.2 to 2.8 ms |
+| Ten panels dragged together, one thread | 3.5 to 4.6 ms |
+| Ten panels dragged at once from ten threads | 5.7 to 10.8 ms |
+| Every panel resized 60 times | 8.3 to 14.2 ms |
+| The main window resized 60 times | 9.1 to 11.1 ms |
+| 35 000 mouse moves posted (the queue overflows) | 5.0 to 5.8 ms |
+| 5 000 wheel notches posted | 5.1 to 7.1 ms |
+
+No answer took more than 16 ms in any run, nothing timed out, and no window waited for a frame except in the first second, while the ten panels are created. ``GREEDY_FRAMESTATS=1`` writes the figures behind this to the log, one line per window per second.
+
 ## Layout
 
 ```
@@ -342,7 +366,7 @@ src/
   dsp/    sound processing: variable-ratio converter, EQ, compressor, gate/expander/ducker, true-peak limiter, noise reduction, loudness meters, the channel strip
   scene/  the production (sources, scenes, layers, banks, tasks, its file), the studio that runs it, the sound service that feeds the mixer, grades and their editing, layouts, timeline editing
   ui/     theme, icons, widgets, tooltips, popups, title bar, menus, docked panels, status bar, the browsers', Preview's, Properties', Scene Composer's, Tasks', Video Processing's, Audio Processing's, Mixer's and monitor's views, scenes drawn, the bus wiring
-  app/    start-up, the frameless window, floating panel windows, the loop
+  app/    start-up, the frameless window, floating panel windows, the loop, frame pacing, the watchdog and the stall detector, frame statistics
 res/      manifest and resources
 tools/    gr_mkicon: builds greedy.ico from the logo with the app's own rasteriser; benches and checks (buses, latency, productions, sound processing, mixer, mixer devices)
 assets/   logo and screenshot

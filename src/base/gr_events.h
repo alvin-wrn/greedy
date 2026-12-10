@@ -44,6 +44,11 @@ uint32_t gr_event_topic(const char* name);                      /* a new topic f
 int      gr_event_subscribe(uint32_t topic, GrEventFn fn, void* ctx);
 void     gr_event_unsubscribe(int id);
 bool     gr_event_post(uint32_t topic, uint64_t a, uint64_t b, void* ptr);     /* any thread */
+/* Events waiting (approximate): the window's watchdog dispatches them if their message was lost */
+bool     gr_events_pending(void);
+/* Worker threads, for an event that must not be lost (it carries work): with the queue full, tries again
+   for up to max_ms (never on the window's thread: that is who empties the queue) */
+bool     gr_event_post_retry(uint32_t topic, uint64_t a, uint64_t b, void* ptr, unsigned max_ms);
 void     gr_events_dispatch(void);                              /* the window's thread, on `msg` */
 uint64_t gr_events_posted(void);
 uint64_t gr_events_dropped(void);

@@ -96,7 +96,10 @@ void gr_scene_draw(GrUi* ui, GrProduction* P, GrObjId scene, GrRectF stage, bool
     if (!sc || stage.w <= 0.0f || !gr_canvas_visible(c, stage)) return;
     const float k = stage.w / (float)sc->w;
     gr_canvas_rect(c, stage, gr_color_alpha(sc->bg | 0xFF000000u, alpha), 0.0f);
-    if (layout) gr_scene_plan(P, scene, scratch); else gr_scene_flatten(P, scene, scratch);
+    /* Drawn at k screen pixels per canvas pixel: what would be under half a screen pixel is never flattened */
+    /* and a view on the window's thread draws a frame's worth at most: the topmost, with a word that it is simplified */
+    bool cut = false;
+    gr_scene_flatten_at(P, scene, scratch, layout, 0.5f / fmaxf(k, 1e-6f), GR_SCENE_DRAW_MAX, &cut);
     const GrRectI outer = gr_canvas_clip_push(c, gr_recti_of(stage));
     const float line = fmaxf(1.0f, gr_px(ui, 1.0f));
     for (size_t i = 0; i < scratch->count; ++i) {
@@ -105,6 +108,8 @@ void gr_scene_draw(GrUi* ui, GrProduction* P, GrObjId scene, GrRectF stage, bool
         if (!s) continue;
         const GrRectF r = { stage.x + it->x * k, stage.y + it->y * k, it->w * k, it->h * k };
         if (!gr_canvas_visible(c, r)) continue;
+        const bool tiny = r.w < gr_px(ui, 24.0f) || r.h < gr_px(ui, 14.0f) ||   /* too small for any label, */
+                          i + GR_SCENE_LABEL_MAX < scratch->count;                 /* or too far down to read it */
         GrRectI inner = outer;
         if (it->clip_w > 0.0f) inner = gr_canvas_clip_push(c, gr_recti_of((GrRectF){ stage.x + it->clip_x * k, stage.y + it->clip_y * k, it->clip_w * k, it->clip_h * k }));
         const float a = layout ? alpha * (it->state & GR_ITEM_HIDDEN ? 0.35f : fmaxf(0.5f, it->opacity)) : alpha * it->opacity;
@@ -114,8 +119,8 @@ void gr_scene_draw(GrUi* ui, GrProduction* P, GrObjId scene, GrRectF stage, bool
             if (s->kind == GR_SRC_TITLE) draw_title(ui, s, r, a * 0.9f);
             const float lp = GR_CLAMP(r.h * 0.14f, gr_px(ui, 9.0f), gr_px(ui, 12.0f));
             /* Its name, where it does not cover what a title shows of itself */
-            if (s->kind != GR_SRC_TITLE || r.h > lp * 6.0f) text_in(ui, (GrRectF){ r.x + gr_px(ui, 5.0f), r.y + gr_px(ui, 3.0f), r.w - gr_px(ui, 10.0f), lp * 1.4f }, s->name, lp, 600, gr_color_alpha(GR_C_TEXT, a), false);
-            if (it->state & GR_ITEM_MISSING) text_in(ui, (GrRectF){ r.x, r.y + r.h * 0.5f - lp, r.w, lp * 2.0f }, L"Missing, and no spare to take over", lp, 400, gr_color_alpha(GR_C_WARN, a), true);
+            if (!tiny && (s->kind != GR_SRC_TITLE || r.h > lp * 6.0f)) text_in(ui, (GrRectF){ r.x + gr_px(ui, 5.0f), r.y + gr_px(ui, 3.0f), r.w - gr_px(ui, 10.0f), lp * 1.4f }, s->name, lp, 600, gr_color_alpha(GR_C_TEXT, a), false);
+            if (!tiny && (it->state & GR_ITEM_MISSING)) text_in(ui, (GrRectF){ r.x, r.y + r.h * 0.5f - lp, r.w, lp * 2.0f }, L"Missing, and no spare to take over", lp, 400, gr_color_alpha(GR_C_WARN, a), true);
         } else {
             switch (s->kind) {
                 case GR_SRC_COLOR: gr_canvas_rect(c, r, gr_color_alpha(s->color | 0xFF000000u, a), 0.0f); break;
@@ -124,7 +129,7 @@ void gr_scene_draw(GrUi* ui, GrProduction* P, GrObjId scene, GrRectF stage, bool
                     /* A slate: what will be there, until its picture is composed on the card */
                     gr_canvas_frame(c, r, gr_color_alpha(GR_RGB(0x1A1A21), a), 0.0f, line, gr_color_alpha(GR_RGB(0x2E2E38), a));
                     const float lp = GR_CLAMP(r.h * 0.08f, gr_px(ui, 9.0f), gr_px(ui, 18.0f));
-                    text_in(ui, (GrRectF){ r.x, r.y + r.h * 0.5f - lp, r.w, lp * 1.6f }, s->name, lp, 600, gr_color_alpha(GR_C_TEXT_DIM, a), true);
+                    if (!tiny) text_in(ui, (GrRectF){ r.x, r.y + r.h * 0.5f - lp, r.w, lp * 1.6f }, s->name, lp, 600, gr_color_alpha(GR_C_TEXT_DIM, a), true);
                     break;
                 }
             }
@@ -143,6 +148,12 @@ void gr_scene_draw(GrUi* ui, GrProduction* P, GrObjId scene, GrRectF stage, bool
             const float lp = GR_CLAMP(r.h * 0.14f, gr_px(ui, 9.0f), gr_px(ui, 12.0f));
             text_in(ui, (GrRectF){ r.x + gr_px(ui, 5.0f), r.y + r.h - lp * 1.6f, r.w - gr_px(ui, 10.0f), lp * 1.4f }, s->name, lp, 600, gr_color_alpha(kind_color(s), a), false);
         }
+    if (cut) {
+        const float lp = gr_px(ui, 10.0f);
+        const GrRectF badge = { stage.x + gr_px(ui, 4.0f), stage.y + stage.h - lp * 2.2f, fminf(stage.w - gr_px(ui, 8.0f), lp * 17.0f), lp * 1.8f };
+        gr_canvas_rect(c, badge, gr_color_alpha(GR_RGB(0x101014), 0.85f * alpha), gr_px(ui, 3.0f));
+        text_in(ui, badge, L"Simplified: too many layers to show here", lp, 600, gr_color_alpha(GR_C_WARN, alpha), true);
+    }
     gr_canvas_clip(c, outer);
 }
 

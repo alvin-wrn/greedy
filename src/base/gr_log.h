@@ -8,6 +8,8 @@
 
 void gr_log_open(const wchar_t* path);
 void gr_log_close(void);
+/* Writes what is waiting now (lines are written by a thread of the log's own, a moment later) */
+void gr_log_flush(void);
 void gr_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* UTF-16 to UTF-8 for the log; always terminated */

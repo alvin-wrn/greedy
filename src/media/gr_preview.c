@@ -47,7 +47,10 @@ static struct {
     HANDLE          shared;               /* MODE_CARD: the capture's texture */
     LONG            shared_gen;
     int             sw, sh;
-    uint8_t*        cpu;                  /* MODE_MEMORY: BGRA, premultiplied */
+    uint8_t*        cpu;                  /* MODE_MEMORY: BGRA, premultiplied; handed over whole (never filled under the lock) */
+    size_t          cpu_cap;
+    uint8_t*        spare;                /* a buffer the view gave back, for the next frame to be filled into */
+    size_t          spare_cap;
     int             cw, ch;
     LUID            ui_luid;
     ID3D11Device*   made_dev;             /* the drawing device, for workers to make pictures on (free threaded) */
@@ -312,14 +315,31 @@ static bool cap_targets(Cap* c, int w, int h) {
     return true;
 }
 
-static uint8_t* cpu_target(int w, int h) {          /* under P.lock */
-    if (!P.cpu || P.cw != w || P.ch != h) {
-        free(P.cpu);
-        P.cpu = (uint8_t*)malloc((size_t)w * (size_t)h * 4u);
-        P.cw = P.cpu ? w : 0;
-        P.ch = P.cpu ? h : 0;
+/* A frame in memory, filled outside the lock, becomes the current one: only pointers move under it.
+   The buffer it replaces (or one the view gave back) comes back to be filled next time. */
+static void publish_memory(Cap* c, int w, int h) {
+    AcquireSRWLockExclusive(&P.lock);
+    uint8_t* back = P.cpu;
+    size_t cap = P.cpu_cap;
+    if (!back && P.spare) { back = P.spare; cap = P.spare_cap; P.spare = NULL; P.spare_cap = 0; }
+    P.cpu = c->rows;
+    P.cpu_cap = c->rows_cap;
+    P.cw = w;
+    P.ch = h;
+    P.mode = MODE_MEMORY;
+    P.on_card = false;
+    ReleaseSRWLockExclusive(&P.lock);
+    c->rows = back;
+    c->rows_cap = back ? cap : 0;
+}
+
+static uint8_t* fill_target(Cap* c, size_t bytes) {
+    if (c->rows_cap < bytes) {
+        free(c->rows);
+        c->rows = (uint8_t*)malloc(bytes);
+        c->rows_cap = c->rows ? bytes : 0;
     }
-    return P.cpu;
+    return c->rows;
 }
 
 /* A frame on the capture's card: the w x h corner of subresource sub of tex (BGRA) */
@@ -340,17 +360,15 @@ static void cap_texture(Cap* c, ID3D11Texture2D* tex, UINT sub, int w, int h) {
         c->ctx->lpVtbl->CopySubresourceRegion(c->ctx, (ID3D11Resource*)c->staging, 0, 0, 0, 0, (ID3D11Resource*)tex, sub, &box);
         D3D11_MAPPED_SUBRESOURCE m;
         if (FAILED(c->ctx->lpVtbl->Map(c->ctx, (ID3D11Resource*)c->staging, 0, D3D11_MAP_READ, 0, &m))) return;
-        AcquireSRWLockExclusive(&P.lock);
-        uint8_t* out = cpu_target(w, h);
+        uint8_t* out = fill_target(c, (size_t)w * (size_t)h * 4u);
         if (out) {
             for (int y = 0; y < h; ++y) memcpy(out + (size_t)y * (size_t)w * 4u, (const uint8_t*)m.pData + (size_t)y * m.RowPitch, (size_t)w * 4u);
             if (c->kind == GR_PREVIEW_SCREEN)      /* the desktop's alpha is not meant to be seen: opaque */
                 for (size_t i = 3; i < (size_t)w * (size_t)h * 4u; i += 4) out[i] = 255;
         }
-        P.mode = MODE_MEMORY;
-        P.on_card = false;
-        ReleaseSRWLockExclusive(&P.lock);
         c->ctx->lpVtbl->Unmap(c->ctx, (ID3D11Resource*)c->staging, 0);
+        if (!out) return;
+        publish_memory(c, w, h);
     }
     delivered(false);
 }
@@ -381,17 +399,14 @@ static void cap_pixels(Cap* c, const uint8_t* px, LONG pitch, int w, int h) {
         P.on_card = false;                          /* decoded in memory, uploaded by the capture */
         ReleaseSRWLockExclusive(&P.lock);
     } else {
-        AcquireSRWLockExclusive(&P.lock);
-        uint8_t* out = cpu_target(w, h);
-        if (out)
-            for (int y = 0; y < h; ++y) {
-                const uint32_t* s = (const uint32_t*)(const void*)(px + (ptrdiff_t)y * pitch);
-                uint32_t* d = (uint32_t*)(void*)(out + (size_t)y * row);
-                for (int x = 0; x < w; ++x) d[x] = s[x] | 0xFF000000u;
-            }
-        P.mode = MODE_MEMORY;
-        P.on_card = false;
-        ReleaseSRWLockExclusive(&P.lock);
+        uint8_t* out = fill_target(c, row * (size_t)h);
+        if (!out) return;
+        for (int y = 0; y < h; ++y) {
+            const uint32_t* s = (const uint32_t*)(const void*)(px + (ptrdiff_t)y * pitch);
+            uint32_t* d = (uint32_t*)(void*)(out + (size_t)y * row);
+            for (int x = 0; x < w; ++x) d[x] = s[x] | 0xFF000000u;
+        }
+        publish_memory(c, w, h);
     }
     delivered(false);
 }
@@ -919,6 +934,7 @@ static void load_image(void* arg) {
     } else if (current && ok) {
         free(P.cpu);
         P.cpu = px;
+        P.cpu_cap = (size_t)w * h * 4u;
         P.cw = (int)w;
         P.ch = (int)h;
         P.mode = MODE_MEMORY;
@@ -958,6 +974,8 @@ void gr_preview_stop(void) {
     gr_preview_device_lost();
     free(P.cpu);
     P.cpu = NULL;
+    free(P.spare);
+    P.spare = NULL;
 }
 
 uint32_t gr_preview_topic(void) { return P.topic; }
@@ -986,12 +1004,14 @@ void gr_preview_show(const GrPreviewSource* s) {
     P.vdur = 0;
     P.vfps = 0.0;
     P.alen = 0;
+    GrScope* dead = NULL;
     if (P.fs) {                                         /* the last audio file's: freed now, or by its worker */
         if (P.scope == P.fs) P.scope = NULL;
-        if (!P.fs_running) gr_scope_free(P.fs);
+        if (!P.fs_running) dead = P.fs;                 /* up to an hour of sound: freed after the lock */
         P.fs = NULL;
     }
     ReleaseSRWLockExclusive(&P.lock);
+    if (dead) gr_scope_free(dead);
     InterlockedExchange(&P.paused, 0);
     InterlockedExchange64(&P.seek_to, -1);
     InterlockedExchange64(&P.vpos, 0);
@@ -1122,8 +1142,18 @@ bool gr_preview_pixel(GrDevice* d, int x, int y, uint32_t* bgra) {
     return ok;
 }
 
+/* Under the lock already (between gr_preview_scope_lock and unlock): an SRW lock taken twice by one
+   thread deadlocks as soon as a writer waits between the two */
+static void stats_of(GrPreviewStats* out);
+void gr_preview_stats_locked(GrPreviewStats* out) { stats_of(out); }
+
 void gr_preview_stats(GrPreviewStats* out) {
     AcquireSRWLockShared(&P.lock);
+    stats_of(out);
+    ReleaseSRWLockShared(&P.lock);
+}
+
+static void stats_of(GrPreviewStats* out) {
     out->w = P.pw;
     out->h = P.ph;
     const double since = gr_clock_ticks_ms(gr_clock_ticks() - P.fps_t0) / 1000.0;
@@ -1135,7 +1165,6 @@ void gr_preview_stats(GrPreviewStats* out) {
     wcscpy(out->info, P.info);
     out->length = P.alen;
     out->loading = P.fs != NULL && P.fs_running;
-    ReleaseSRWLockShared(&P.lock);
 }
 
 /* ---- The view's side ----------------------------------------------------------------------------- */
@@ -1255,13 +1284,27 @@ ID3D11ShaderResourceView* gr_preview_picture(GrDevice* d, int* w, int* h) {
             }
             ReleaseSRWLockExclusive(&P.lock);
         } else if (mode == MODE_MEMORY) {
-            AcquireSRWLockShared(&P.lock);
+            /* Taken out under the lock (pointers only), uploaded outside it: the capture never waits for
+               the upload, nor the upload for the capture */
+            AcquireSRWLockExclusive(&P.lock);
+            uint8_t* buf = P.cpu;
+            const size_t cap = P.cpu_cap;
+            const int bw = P.cw, bh = P.ch;
+            const LONG gen = P.gen;
+            P.cpu = NULL;
+            P.cpu_cap = 0;
+            ReleaseSRWLockExclusive(&P.lock);
             P.hdr = false;
-            if (P.cpu && ensure_pic(d, P.cw, P.ch)) {
-                cx->lpVtbl->UpdateSubresource(cx, (ID3D11Resource*)P.pic, 0, NULL, P.cpu, (UINT)P.cw * 4u, 0);
+            if (buf && ensure_pic(d, bw, bh)) {
+                cx->lpVtbl->UpdateSubresource(cx, (ID3D11Resource*)P.pic, 0, NULL, buf, (UINT)bw * 4u, 0);
                 cx->lpVtbl->GenerateMips(cx, P.srv);
             }
-            ReleaseSRWLockShared(&P.lock);
+            /* Still the latest: back where it was (a pixel can be read from it); else a spare to fill */
+            AcquireSRWLockExclusive(&P.lock);
+            if (buf && !P.cpu && P.gen == gen && P.mode == MODE_MEMORY) { P.cpu = buf; P.cpu_cap = cap; P.cw = bw; P.ch = bh; buf = NULL; }
+            else if (buf && !P.spare) { P.spare = buf; P.spare_cap = cap; buf = NULL; }
+            ReleaseSRWLockExclusive(&P.lock);
+            free(buf);
         }
     }
     if (w) *w = P.pw;

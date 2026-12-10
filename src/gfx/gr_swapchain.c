@@ -32,7 +32,8 @@ bool gr_swap_create(GrSwap* s, GrDevice* d, HWND hwnd, int w, int h) {
     d->factory->lpVtbl->MakeWindowAssociation(d->factory, hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
     s->w = (int)sd.Width;
     s->h = (int)sd.Height;
-    if (!get_back(s)) { gr_swap_destroy(s); return false; }
+    s->retry = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!s->retry || !get_back(s)) { gr_swap_destroy(s); return false; }
     return true;
 }
 
@@ -41,6 +42,7 @@ bool gr_swap_resize(GrSwap* s, GrDevice* d, int w, int h) {
     if (w == s->w && h == s->h) return true;
     d->ctx->lpVtbl->OMSetRenderTargets(d->ctx, 0, NULL, NULL);
     d->ctx->lpVtbl->Flush(d->ctx);
+    s->pending = false;                                   /* a frame of the old size: dropped */
     GR_RELEASE(s->back);
     if (FAILED(s->sc->lpVtbl->ResizeBuffers(s->sc, 0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, SWAP_FLAGS))) return false;
     s->w = w;
@@ -48,18 +50,37 @@ bool gr_swap_resize(GrSwap* s, GrDevice* d, int w, int h) {
     return get_back(s);
 }
 
-HRESULT gr_swap_present(GrSwap* s, const RECT* dirty, int n) {
+static HRESULT present(GrSwap* s, GrDevice* d) {
     DXGI_PRESENT_PARAMETERS pp;
     memset(&pp, 0, sizeof pp);
-    if (dirty && n > 0) { pp.DirtyRectsCount = (UINT)n; pp.pDirtyRects = (RECT*)dirty; }
-    HRESULT hr = s->sc->lpVtbl->Present1(s->sc, 1, 0, &pp);
+    if (s->ndirty > 0) { pp.DirtyRectsCount = 1; pp.pDirtyRects = &s->dirty; }
+    HRESULT hr = s->sc->lpVtbl->Present1(s->sc, 1, DXGI_PRESENT_DO_NOT_WAIT, &pp);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+        /* Busy: told when it has done what it has (no fence: at once, the window tries again soon) */
+        s->pending = true;
+        if (!gr_device_signal_when_done(d, s->retry)) SetEvent(s->retry);
+        return hr;
+    }
+    s->pending = false;
     s->occluded = hr == DXGI_STATUS_OCCLUDED;
     return hr;
+}
+
+HRESULT gr_swap_present(GrSwap* s, GrDevice* d, const RECT* dirty, int n) {
+    s->ndirty = dirty && n > 0 ? 1 : 0;
+    if (s->ndirty) s->dirty = *dirty;
+    return present(s, d);
+}
+
+HRESULT gr_swap_retry(GrSwap* s, GrDevice* d) {
+    if (!s->sc || !s->pending) return S_OK;
+    return present(s, d);
 }
 
 void gr_swap_destroy(GrSwap* s) {
     GR_RELEASE(s->back);
     GR_RELEASE(s->sc);
     if (s->waitable) CloseHandle(s->waitable);
+    if (s->retry) CloseHandle(s->retry);
     memset(s, 0, sizeof(*s));
 }

@@ -1,5 +1,9 @@
 #include "app/gr_app.h"
 #include "app/gr_frame.h"
+#include "app/gr_pace.h"
+#include "app/gr_hang.h"
+#include "base/gr_writer.h"
+#include "app/gr_framestat.h"
 #include "app/gr_workspace.h"
 #include "base/gr_budget.h"
 #include "base/gr_clock.h"
@@ -16,6 +20,7 @@
 #include "base/gr_settings.h"
 #include "gfx/gr_canvas.h"
 #include "gfx/gr_swapchain.h"
+#include "gfx/gr_gradepass.h"
 #include "hw/gr_hw.h"
 #include "io/gr_devices.h"
 #include "asio/gr_buses.h"
@@ -47,11 +52,12 @@
 #define WM_GR_EVENTS     (WM_APP + 2)
 #define TIMER_OCCLUDED   1
 #define TIMER_SAVE       2
+#define TIMER_STATS      4                  /* GREEDY_FRAMESTATS=1: a line of numbers a second */
+#define TIMER_WATCH      5                  /* the watchdog: nothing waits forever for a lost message */
 #define TIMER_STUDIO     3                  /* transitions and tasks: every frame while one runs, else four times a second */
 #define SAVE_DELAY_MS    1500
 #define MIN_W_DIP        640
 #define MIN_H_DIP        400
-#define MAX_FLOATS       32
 
 static const GUID kAcDc  = { 0x5d3e9a59, 0xe9d5, 0x4b00, { 0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48 } };
 static const GUID kSaver = { 0xe00958c0, 0xc213, 0x4ace, { 0xac, 0x77, 0xfe, 0xcc, 0xed, 0x2e, 0xee, 0xa5 } };
@@ -76,6 +82,10 @@ typedef struct App {
     int           ui_gpu;
     GrSwap        swap;
     bool          frame_token;          /* the swap chain's waitable was taken and not yet used */
+    GrPace        pace;                 /* tells when the next frame may be drawn, inside any loop */
+    bool          draw_posted;          /* WM_GR_DRAW is on its way */
+    int64_t       damage_since;         /* ticks: when what waits to be drawn first came (0: nothing) */
+    bool          healed;               /* the watchdog stepped in for this wait (logged once) */
     bool          full_present;         /* the next present must cover everything */
     int           stale_buffers;        /* swap chain buffers that don't hold the last image yet */
     GrRectI       prev_damage;          /* what the frame before changed: the other buffer lacks it */
@@ -113,6 +123,7 @@ typedef struct App {
     bool          active, minimized, occluded, shown;
     bool          reduced_motion;
     GrRectI       damage;
+    GrFrameStat   fstat;
     bool          animating;
     GrRectI       anim_area;
     int64_t       last_frame;
@@ -141,17 +152,67 @@ static void widen(const char* s, wchar_t* out, int cap) {
 
 static float scale_of(const App* a) { return (float)a->dpi / 96.0f; }
 
+/* Something to draw: a frame is asked for. The window draws when its message comes, from the main loop or
+   from any loop Windows runs on this thread (moving, sizing, menus, dialogs); nothing here waits. */
+static void frame_kick(App* a) {
+    if (!gr_recti_empty(a->damage) && !a->damage_since) a->damage_since = gr_clock_ticks();
+    if (!a->has_dev || !a->swap.sc || a->minimized || a->occluded || !a->shown || a->swap.pending || gr_recti_empty(a->damage)) return;
+    gr_framestat_damage(&a->fstat);
+    if (a->frame_token || !a->swap.waitable) {
+        /* A full queue refuses it: then nothing is on its way, and the next kick (or the watchdog) tries again */
+        if (!a->draw_posted) a->draw_posted = PostMessageW(a->hwnd, WM_GR_DRAW, 0, 0) != 0;
+        return;
+    }
+    gr_pace_arm(&a->pace);
+}
+
+/* Four times a second: whatever message was lost (a full queue refuses posts; a signal can be missed),
+   nothing waits for it for long. Events left in their queue are dispatched; windows that have waited
+   too long to draw start over (the same for floats). */
+static void watchdog(App* a) {
+    const int64_t now = gr_clock_ticks();
+    if (gr_events_pending()) gr_events_dispatch();
+    if (gr_recti_empty(a->damage)) { a->damage_since = 0; a->healed = false; }
+    else if (!a->damage_since) a->damage_since = now;
+    else if (a->has_dev && a->swap.sc && !a->minimized && !a->occluded && a->shown) {
+        const double age = gr_clock_ticks_ms(now - a->damage_since);
+        if (age >= 250.0) {
+            a->draw_posted = false;
+            if (a->pace.armed && a->pace.took && gr_pace_cancel(&a->pace)) a->frame_token = true;
+            if (a->swap.pending && (!a->pace.retry_armed || a->pace.retry_lost)) {
+                InterlockedExchange(&a->pace.retry_lost, 0);
+                a->pace.retry_armed = false;
+                if (gr_swap_retry(&a->swap, &a->dev) == DXGI_ERROR_WAS_STILL_DRAWING) gr_pace_retry_on(&a->pace, a->swap.retry);
+                else a->frame_token = false;
+            }
+            InterlockedExchange(&a->pace.lost, 0);
+            if (age >= 1000.0) {
+                gr_pace_retry_off(&a->pace);
+                gr_pace_cancel(&a->pace);
+                a->swap.pending = false;
+                a->frame_token = true;
+            }
+            if (!a->healed) { a->healed = true; gr_log("Frames   main waited %.0f ms to draw: started over", age); }
+            frame_kick(a);
+        }
+    }
+    gr_ws_watch(&a->ws, now);
+}
+
 static void invalidate(App* a, GrRectI r) {
     GrRectI full = { 0, 0, a->w, a->h };
     if (gr_recti_empty(r)) return;
     r.x0 = GR_MAX(r.x0, 0); r.y0 = GR_MAX(r.y0, 0); r.x1 = GR_MIN(r.x1, full.x1); r.y1 = GR_MIN(r.y1, full.y1);
+    if (gr_recti_empty(r)) return;
     a->damage = gr_recti_union(a->damage, r);
+    frame_kick(a);
 }
 
 static void invalidate_all(App* a) {
     a->damage = (GrRectI){ 0, 0, a->w, a->h };
     a->full_present = true;
     a->stale_buffers = 2;
+    frame_kick(a);
 }
 
 static GrRectI titlebar_rect(const App* a) { return (GrRectI){ 0, 0, a->w, (int)ceilf(GR_TITLEBAR_DIP * scale_of(a)) + 1 }; }
@@ -294,6 +355,8 @@ static int wanted_gpu(App* a) {
 }
 
 static void gpu_down(App* a) {
+    gr_pace_bind(&a->pace, NULL);              /* before its object goes with the swap chain */
+    gr_pace_retry_off(&a->pace);
     gr_ws_device_lost(&a->ws);                 /* its windows' swap chains and surfaces first: they are the device's */
     gr_preview_device_lost();
     if (a->canvas) gr_canvas_unbind(a->canvas);
@@ -319,6 +382,8 @@ static bool gpu_up(App* a) {
         gpu_down(a);
         return false;
     }
+    gr_pace_bind(&a->pace, a->swap.waitable);
+    gr_device_set_notify(&a->dev, a->hwnd, WM_GR_GPU);
     char name[160];
     gr_log("Device   UI on %s (feature level %s%s) in %.1f ms", gr_utf8(a->dev.name, name, sizeof name),
            gr_gpu_level((uint32_t)a->dev.level), a->dev.warp ? ", WARP" : "", gr_clock_ticks_ms(gr_clock_ticks() - t0));
@@ -369,6 +434,25 @@ static bool menu_state(void* ctx, int cmd, bool* checked) {
     return gr_cmd_enabled(cmd);
 }
 
+/* Stress tests (GREEDY_FRAMESTATS=1): GREEDY_TEST_PREVIEW=screen shows the first screen in the preview,
+   live, as an operator would by clicking it */
+static void test_preview(void) {
+    static bool done;
+    wchar_t v[16] = { 0 };
+    if (done || !GetEnvironmentVariableW(L"GREEDY_TEST_PREVIEW", v, 16) || wcscmp(v, L"screen")) return;
+    GrResInfo r[8];
+    const int n = gr_res_list(GR_RES_DISPLAY, r, 8, false);
+    if (n <= 0) return;
+    done = true;
+    GrPreviewSource s;
+    memset(&s, 0, sizeof s);
+    s.kind = GR_PREVIEW_SCREEN;
+    s.res = r[0].id;
+    s.ext = r[0].ext;
+    wcsncpy(s.name, r[0].name, 127);
+    gr_preview_show(&s);
+}
+
 static bool acquire_frame(App* a, DWORD timeout_ms) {
     if (a->frame_token || !a->swap.waitable) return true;
     a->frame_token = WaitForSingleObjectEx(a->swap.waitable, timeout_ms, TRUE) == WAIT_OBJECT_0;
@@ -376,8 +460,38 @@ static bool acquire_frame(App* a, DWORD timeout_ms) {
 }
 
 
+/* A mouse move with a newer one for the same window already queued behind it, with the same buttons:
+   only the newest matters (Windows does the same with real input; a program posting moves may not) */
+static bool stale_move(const MSG* m) {
+    if (m->message != WM_MOUSEMOVE && m->message != WM_NCMOUSEMOVE) return false;
+    MSG n;
+    const bool stale = PeekMessageW(&n, m->hwnd, m->message, m->message, PM_NOREMOVE | PM_NOYIELD) && n.wParam == m->wParam;
+    if (stale) gr_framestat_merged();
+    return stale;
+}
+
+static void render_frame(App* a);
 static void render(App* a) {
-    if (!a->has_dev || a->minimized || !a->swap.sc || a->w <= 0 || a->h <= 0) return;
+    g_gr_drawing++;
+    render_frame(a);
+    g_gr_drawing--;
+}
+
+/* Inside a flood of messages sent from other threads (gr_pace_sent): what has waited more than a few
+   frames is drawn now, here and in every float */
+static void unstarve(int64_t now) {
+    App* a = &g_app;
+    if (a->has_dev && a->shown && !a->occluded && !a->minimized && !a->swap.pending && !gr_recti_empty(a->damage) &&
+        a->damage_since && gr_clock_ticks_ms(now - a->damage_since) >= 40.0) {
+        if (a->pace.armed && a->pace.took && gr_pace_cancel(&a->pace)) a->frame_token = true;
+        if (a->frame_token || !a->swap.waitable) render(a);
+    }
+    gr_ws_unstarve(&a->ws, now);
+}
+
+static void render_frame(App* a) {
+    if (!a->has_dev || a->minimized || !a->swap.sc || a->swap.pending || a->w <= 0 || a->h <= 0) return;
+    if (gr_device_behind(&a->dev)) return;     /* the card is busy: drawn when it catches up (WM_GR_GPU) */
     const int64_t t0 = gr_clock_ticks();
     const GrTime m0 = gr_mclock_at(t0);
     float dt = a->animating ? (float)(gr_clock_ticks_ms(t0 - a->last_frame) / 1000.0) : 1.0f / 60.0f;
@@ -423,12 +537,17 @@ static void render(App* a) {
 
     RECT dirty = { drawn.x0, drawn.y0, drawn.x1, drawn.y1 };
     const bool partial = !a->full_present;
-    HRESULT hr = gr_swap_present(&a->swap, partial ? &dirty : NULL, partial ? 1 : 0);
-    a->frame_token = false;
+    HRESULT hr = gr_swap_present(&a->swap, &a->dev, partial ? &dirty : NULL, partial ? 1 : 0);
+    gr_device_frame_sent(&a->dev);
+    /* The card busy: this frame goes out when it has caught up; the thread never waits for it */
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) gr_pace_retry_on(&a->pace, a->swap.retry);
+    else a->frame_token = false;
     a->full_present = false;
     if (a->stale_buffers > 0) a->stale_buffers--;
     a->prev_damage = drawn;
     a->damage = (GrRectI){ 0, 0, 0, 0 };
+    a->damage_since = 0;
+    a->healed = false;
     a->animating = moving;
     a->anim_area = moving ? buttons_rect(a) : (GrRectI){ 0, 0, 0, 0 };
     if (moving) invalidate(a, a->anim_area);
@@ -436,6 +555,7 @@ static void render(App* a) {
     a->redrawn_sum += a->redrawn_last;
     a->frames++;
     a->cpu_ms_last = cpu_ms;
+    gr_framestat_frame(&a->fstat, cpu_ms);
     a->cpu_ms_sum += cpu_ms;
     if (cpu_ms > a->cpu_ms_max) a->cpu_ms_max = cpu_ms;
     if (a->frames == 1)
@@ -471,21 +591,23 @@ static void render(App* a) {
     }
 }
 
-/* Draws now, inside the message (resizing, painting): the window never shows stale content */
+/* Draws now, inside the message (resizing): the window never shows stale content. The pool's wait is
+   stopped first, so the two never compete for the same frame. */
 static void render_now(App* a) {
     if (gr_recti_empty(a->damage)) invalidate_all(a);
+    if (gr_pace_cancel(&a->pace)) a->frame_token = true;
     acquire_frame(a, 40);
     render(a);
 }
 
 static bool wants_frame(const App* a) {
-    return a->has_dev && !a->minimized && !a->occluded && !gr_recti_empty(a->damage);
+    return a->has_dev && !a->minimized && !a->occluded && !a->swap.pending && !gr_recti_empty(a->damage);
 }
 
 /* ---- Workspace host ------------------------------------------------------------------------------ */
 
 static void ws_invalidate(void* ctx, GrRectI r) { invalidate((App*)ctx, r); }
-static void ws_render_now(void* ctx) { App* a = (App*)ctx; if (!gr_recti_empty(a->damage)) render_now(a); }
+static void ws_render_now(void* ctx) { frame_kick((App*)ctx); }    /* drawn at the next frame, inside any loop */
 static void ws_relayout(void* ctx) { relayout((App*)ctx); }
 static GrUi ws_ui(void* ctx) { return ui_of((App*)ctx, 0.0f); }
 static GrDevice* ws_device(void* ctx) { App* a = (App*)ctx; return a->has_dev ? &a->dev : NULL; }
@@ -602,16 +724,36 @@ static void cmd_bus_remove(void* ctx, int64_t arg) { (void)ctx; if (arg >= 0) gr
 static void cmd_bus_register(void* ctx, int64_t arg) { (void)arg; gr_buses_register(((App*)ctx)->hwnd); }
 static bool can_bus_register(void* ctx) { (void)ctx; return gr_buses_registration_needed() && !gr_buses_registering(); }
 
+/* Opening a file or a link with its program: the shell may take seconds (a slow association, a synced
+   folder, a browser starting), so it is asked on a thread of its own */
+static DWORD WINAPI shell_open_thread(void* arg) {
+    wchar_t* what = (wchar_t*)arg;
+    const HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    ShellExecuteW(NULL, L"open", what, NULL, NULL, SW_SHOWNORMAL);
+    if (SUCCEEDED(co)) CoUninitialize();
+    free(what);
+    return 0;
+}
+
+static void shell_open(const wchar_t* what) {
+    wchar_t* copy = _wcsdup(what);
+    if (!copy) return;
+    HANDLE t = CreateThread(NULL, 0, shell_open_thread, copy, 0, NULL);
+    if (t) CloseHandle(t); else free(copy);
+}
+
 static void open_file(App* a, const wchar_t* name) {
+    (void)a;
     wchar_t path[MAX_PATH * 2];
     swprintf(path, GR_COUNT(path), L"%ls%ls", gr_exe_dir(), name);
-    ShellExecuteW(a->hwnd, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+    shell_open(path);
 }
 static void cmd_log(void* ctx, int64_t arg)       { (void)arg; open_file((App*)ctx, L"greedy.log"); }
 static void cmd_incidents(void* ctx, int64_t arg) { (void)arg; open_file((App*)ctx, L"incidents.jsonl"); }
 static void cmd_website(void* ctx, int64_t arg) {
     (void)arg;
-    ShellExecuteW(((App*)ctx)->hwnd, L"open", L"https://github.com/alvin-wrn/greedy", NULL, NULL, SW_SHOWNORMAL);
+    (void)ctx;
+    shell_open(L"https://github.com/alvin-wrn/greedy");
 }
 
 static void register_commands(App* a) {
@@ -804,7 +946,19 @@ static void save_window(App* a) {
 
 /* ---- Window procedure ---------------------------------------------------------------------------- */
 
+static LRESULT wndproc_body(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+
+/* Every message: timed when measuring (sent ones never pass the loop), and a flood of sent ones
+   doesn't hold frames back (gr_pace_sent) */
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    const int64_t t0 = g_framestat_on ? gr_clock_ticks() : 0;
+    const LRESULT r = wndproc_body(h, msg, wp, lp);
+    if (g_framestat_on && (InSendMessage() || g_framestat_fetching)) gr_framestat_busy(gr_clock_ticks_ms(gr_clock_ticks() - t0), msg | (g_framestat_fetching ? 0x10000u : 0u));
+    gr_pace_sent();
+    return r;
+}
+
+static LRESULT wndproc_body(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     App* a = &g_app;
     switch (msg) {
         case WM_NCCALCSIZE:
@@ -950,12 +1104,24 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             a->w = LOWORD(lp);
             a->h = HIWORD(lp);
             a->occluded = false;
+            /* The same size (a move, a restore to where it was): the buffers stay, and so does whatever is
+               on its way (a frame signal, a present to try again); it is only drawn again in its turn */
+            if (a->has_dev && a->swap.sc && a->swap.w == a->w && a->swap.h == a->h) {
+                invalidate_all(a);
+                if (a->shown) SetTimer(h, TIMER_SAVE, SAVE_DELAY_MS, NULL);
+                return 0;
+            }
             if (a->has_dev && !gr_swap_resize(&a->swap, &a->dev, a->w, a->h)) {
                 gr_incident(GR_INC_ERROR, a->comp_ui, "gpu.resize", "swap chain resize to %dx%d failed: making the device again", a->w, a->h);
                 gpu_down(a);
                 gpu_up(a);
             }
-            a->frame_token = false;           /* a new buffer set: wait for it again */
+            /* A new buffer set, none of it queued: this frame's present can't wait, so it needs no frame
+               signal (one already given is taken, never left to add a frame of latency) */
+            gr_pace_retry_off(&a->pace);
+            gr_pace_cancel(&a->pace);
+            if (a->swap.waitable) WaitForSingleObject(a->swap.waitable, 0);
+            a->frame_token = true;
             invalidate_all(a);
             if (a->shown) { render_now(a); SetTimer(h, TIMER_SAVE, SAVE_DELAY_MS, NULL); }
             return 0;
@@ -968,9 +1134,34 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             PAINTSTRUCT ps;
             BeginPaint(h, &ps);
             EndPaint(h, &ps);
-            if (a->shown) { invalidate_all(a); render_now(a); }
+            if (a->shown) invalidate_all(a);  /* drawn at the next frame: painting never waits */
             return 0;
         }
+        case WM_GR_FRAME:
+            if (gr_pace_take(&a->pace, lp)) a->frame_token = true;
+            if (wants_frame(a) && a->frame_token) render(a);
+            return 0;
+
+        case WM_GR_GPU:
+            /* The card caught up: every window that held a frame back draws it */
+            a->dev.waiting = false;
+            frame_kick(a);
+            gr_ws_kick(&a->ws);
+            return 0;
+
+        case WM_GR_RETRY:
+            a->pace.retry_armed = false;
+            if (!a->has_dev || !a->swap.pending) return 0;
+            if (gr_swap_retry(&a->swap, &a->dev) == DXGI_ERROR_WAS_STILL_DRAWING) { gr_pace_retry_on(&a->pace, a->swap.retry); return 0; }
+            a->frame_token = false;
+            frame_kick(a);                     /* what changed meanwhile */
+            return 0;
+
+        case WM_GR_DRAW:
+            a->draw_posted = false;
+            if (wants_frame(a) && (a->frame_token || !a->swap.waitable)) render(a);
+            else frame_kick(a);
+            return 0;
         case WM_ERASEBKGND:
             return 1;
 
@@ -987,6 +1178,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             break;
 
         case WM_TIMER:
+            if (wp == TIMER_STATS) { gr_framestat_report(); test_preview(); return 0; }
+            if (wp == TIMER_WATCH) { watchdog(a); return 0; }
             if (wp == TIMER_OCCLUDED) {
                 KillTimer(h, TIMER_OCCLUDED);
                 a->occluded = false;
@@ -1128,6 +1321,7 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     a->comp_ui = gr_comp_register("interface");
     a->budget_frame = gr_budget_add("Interface frame", GR_TIME_SECOND / 60, 0, a->comp_ui);
     gr_cpuacct_begin(&a->cpu_mark);
+    gr_writer_start();                         /* files are written by it, never by the window's thread */
     gr_settings_open(workspace);
     gr_log("Settings workspace \"%s\"", gr_utf8(gr_settings_workspace(), (char[128]){ 0 }, 128));
     a->status_visible = gr_set_bool("view.statusbar", true);
@@ -1136,6 +1330,7 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     gr_hw_detect(&a->hw);
     gr_hw_log(&a->hw);
     gr_jobs_start(gr_hw_workers(&a->hw));
+    gr_gradepass_warm();                       /* the colour shaders compile on a worker meanwhile */
     gr_frame_dark_menus();
 
     a->canvas = gr_canvas_create();
@@ -1146,6 +1341,7 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     bool maximized = false;
     a->hwnd = make_window(inst, &maximized);
     if (!a->hwnd) { gr_log("Window   could not be made (%lu)", GetLastError()); return 1; }
+    if (!gr_pace_init(&a->pace, a->hwnd, 0)) { gr_log("Window   no frame pacer (%lu)", GetLastError()); return 1; }
     gr_events_start(a->hwnd, WM_GR_EVENTS);
     gr_event_subscribe(GR_EV_LAYOUT, on_layout, a);
     gr_event_subscribe(GR_EV_COMPONENT, on_component, a);
@@ -1162,6 +1358,11 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     gr_sound_start();
     gr_event_subscribe(gr_studio_topic(), on_studio, a);
     SetTimer(a->hwnd, TIMER_STUDIO, 250, NULL);
+    SetTimer(a->hwnd, TIMER_WATCH, 250, NULL);
+    gr_hang_start(a->hwnd);
+    g_gr_starve = unstarve;
+    gr_framestat_add(&a->fstat, "main");
+    if (gr_framestat_on()) SetTimer(a->hwnd, TIMER_STATS, 1000, NULL);
     gr_event_subscribe(gr_preview_topic(), on_preview_source, a);
     gr_event_subscribe(gr_select_topic(), on_selection, a);
     a->show_bus_msg = RegisterWindowMessageW(GR_BUS_SHOW_MSG);
@@ -1212,30 +1413,40 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     if (show_bus >= 0) show_buses(a, show_bus, true);
     gr_log("Window   on screen %.1f ms after the process started", gr_clock_process_ms());
 
+    /* Every window draws when its frame message comes (see gr_pace.h): this loop, and any loop Windows
+       runs instead of it, only dispatch */
     MSG m;
     for (;;) {
         gr_cpuacct_note(&a->cpu_mark);         /* the window's thread counts its share per processor */
-        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+        /* Input first: posted messages (frames, events) come before it in Windows' order, and a steady
+           stream of them must never keep the mouse and keyboard waiting */
+        /* A few milliseconds of it at most, so frames and messages from other threads keep their turn
+           (those are handled inside PeekMessage too) */
+        const int64_t in0 = gr_clock_ticks();
+        for (int i = 0; i < 256 && PeekMessageW(&m, NULL, 0, 0, PM_REMOVE | PM_QS_INPUT | PM_QS_SENDMESSAGE); ++i) {
             if (m.message == WM_QUIT) goto done;
+            if (stale_move(&m)) continue;
             TranslateMessage(&m);
+            const int64_t t0 = g_framestat_on ? gr_clock_ticks() : 0;
             DispatchMessageW(&m);
+            if (g_framestat_on) gr_framestat_busy(gr_clock_ticks_ms(gr_clock_ticks() - t0), m.message);
+            if (gr_clock_ticks_ms(gr_clock_ticks() - in0) >= 4.0) break;
         }
-        /* Each window that has something to draw waits for its own swap chain to take a frame (its
-           screen's pace); nothing to draw, or nothing ready: wait for a message */
-        const bool mw = wants_frame(a);
-        if (mw && (a->frame_token || !a->swap.waitable)) { render(a); continue; }
-        HANDLE wait[MAX_FLOATS + 1];
-        GrPanelWin* who[MAX_FLOATS + 1];
-        DWORD n = (DWORD)gr_ws_frames(&a->ws, wait, who, MAX_FLOATS);
-        if (mw) { wait[n] = a->swap.waitable; who[n] = NULL; n++; }
-        DWORD r = MsgWaitForMultipleObjectsEx(n, n ? wait : NULL, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE | MWMO_ALERTABLE);
-        if (r - WAIT_OBJECT_0 < n) {           /* WAIT_OBJECT_0 is 0: one test covers both ends */
-            GrPanelWin* w = who[r - WAIT_OBJECT_0];
-            if (!w) { a->frame_token = true; render(a); }
-            else { w->frame_token = true; gr_panelwin_render(w); }
-        }
+        const bool queued = g_framestat_on && GetQueueStatus(QS_ALLINPUT) != 0;
+        const int64_t f0 = queued ? gr_clock_ticks() : 0;
+        g_framestat_fetching = 1;
+        const BOOL got = GetMessageW(&m, NULL, 0, 0);
+        g_framestat_fetching = 0;
+        if (queued) gr_framestat_fetch(gr_clock_ticks_ms(gr_clock_ticks() - f0));
+        if (got <= 0) break;
+        if (stale_move(&m)) continue;
+        TranslateMessage(&m);
+        const int64_t t0 = g_framestat_on ? gr_clock_ticks() : 0;
+        DispatchMessageW(&m);
+        if (g_framestat_on) gr_framestat_busy(gr_clock_ticks_ms(gr_clock_ticks() - t0), m.message);
     }
 done:
+    gr_hang_stop();
     if (a->frames)
         gr_log("Frames   %llu drawn, CPU %.3f ms on average, %.3f ms at most; %.1f%% of the window redrawn on average",
                (unsigned long long)a->frames, a->cpu_ms_sum / (double)a->frames, a->cpu_ms_max, a->redrawn_sum * 100.0 / (double)a->frames);
@@ -1258,6 +1469,7 @@ done:
     gr_buses_stop();
     gr_jobs_stop();
     gpu_down(a);
+    gr_pace_free(&a->pace);
     gr_icons_destroy(a->icons);
     gr_fonts_destroy(a->fonts);
     gr_canvas_destroy(a->canvas);
@@ -1265,6 +1477,8 @@ done:
     gr_events_stop();
     gr_cmd_free();
     gr_res_free();
+    if (gr_settings_dirty()) gr_settings_save();
+    gr_writer_stop(15000);                     /* everything queued reaches the disk before the process ends */
     gr_settings_close();
     gr_hw_free(&a->hw);
     return (int)m.wParam;
