@@ -2102,7 +2102,7 @@ static void flatten_layer(Flat* f, const GrScene* sc, const Tree* tr, const GrLa
         const bool frame = look->fill.kind != GR_PAINT_NONE || look->stroke.paint.kind != GR_PAINT_NONE || plan;
         const float rdx = look->repeat_dx, rdy = look->repeat_dy;
         const int reps = GR_CLAMP(look->repeat, 0, 1000);
-        if (apart) emit_mark(f, GR_OP_END, 0, &it, li);
+        if (apart) emit_mark(f, GR_OP_END, (uint8_t)(flags & (GR_ITEM_CLIPPED | GR_ITEM_BASE)), &it, li);
         Ctx in = *cx;
         memcpy(in.m, it.m, sizeof in.m);
         in.opacity = apart ? 1.0f : it.opacity;
@@ -2127,7 +2127,7 @@ static void flatten_layer(Flat* f, const GrScene* sc, const Tree* tr, const GrLa
             push_item(f, &fr, li);
             f->items++;
         }
-        if (apart) emit_mark(f, GR_OP_BEGIN, 0, &it, li);
+        if (apart) emit_mark(f, GR_OP_BEGIN, (uint8_t)(flags & (GR_ITEM_CLIPPED | GR_ITEM_BASE)), &it, li);
         return;
     }
     if (l->kind != GR_LK_SOURCE) { push_item(f, &it, li); f->items++; return; }
