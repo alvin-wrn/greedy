@@ -42,6 +42,9 @@ echo build\gr_latbench.exe
 rem The production model's checks and timings (tools\gr_scenetest.c)
 gcc %CFLAGS% -o build\gr_scenetest.exe tools\gr_scenetest.c src\scene\gr_scene.c src\scene\gr_expr.c src\scene\gr_grade.c src\scene\gr_gradeedit.c src\scene\gr_layout.c src\scene\gr_taskedit.c src\dsp\gr_dsp.c src\dsp\gr_fft.c src\dsp\gr_eq.c src\dsp\gr_dyn.c src\dsp\gr_limiter.c src\dsp\gr_loudness.c src\dsp\gr_denoise.c src\dsp\gr_strip.c src\media\gr_colorscope.c src\engine\gr_latency.c !BASESRC! -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
 echo build\gr_scenetest.exe
+rem Vector fills, strokes and text outlines against references worked out another way, and timed (tools\gr_rastertest.c)
+gcc %CFLAGS% -o build\gr_rastertest.exe tools\gr_rastertest.c src\gfx\gr_raster.c src\gfx\gr_textpath.c !BASESRC! -ldwrite -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
+echo build\gr_rastertest.exe
 rem The grade pass on the card against the same grade in memory, and its timings (tools\gr_gradetest.c)
 gcc %CFLAGS% -o build\gr_gradetest.exe tools\gr_gradetest.c src\gfx\gr_gradepass.c src\gfx\gr_shader.c src\gfx\gr_device.c src\scene\gr_grade.c !BASESRC! -ld3d11 -ldxgi -ldxguid -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
 echo build\gr_gradetest.exe
