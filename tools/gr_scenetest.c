@@ -5,6 +5,7 @@
 #include "scene/gr_scene.h"
 #include "scene/gr_gradeedit.h"
 #include "scene/gr_expr.h"
+#include "scene/gr_arrange.h"
 #include "scene/gr_layout.h"
 #include "scene/gr_taskedit.h"
 #include "media/gr_colorscope.h"
@@ -994,11 +995,103 @@ static void preparation(void) {
     gr_prod_free(&P);
 }
 
+/* Arranging: the tree as a list, picking, drawing boxes, dropping in the tree, aligning */
+static void arrange(void) {
+    printf("Arranging (tree, picking, boxes, dropping, aligning):\n");
+    GrProduction P;
+    gr_prod_init(&P);
+    GrScene* sc = gr_scene_add(&P, L"Stage", 1920, 1080, (GrRate){ 50, 1 });
+    const GrObjId scid = sc->id;
+    const GrObjId a = gr_layer_add_kind(&P, sc, GR_LK_RECT, 0, 100, 100, 200, 100)->id;
+    const GrObjId b = gr_layer_add_kind(&P, sc, GR_LK_ELLIPSE, 0, 500, 300, 100, 100)->id;
+    const GrObjId c = gr_layer_add_kind(&P, sc, GR_LK_RECT, 0, 900, 600, 300, 50)->id;
+    const GrObjId ids[2] = { a, b };
+    sc = gr_scene_get(&P, scid);
+    const GrObjId grp = gr_layer_group(&P, sc, ids, 2)->id;
+    sc = gr_scene_get(&P, scid);
+    /* rows: top first (the group took its layers' place, under the third), the group open with its two, the top of them first */
+    GrLayerRow rows[16];
+    size_t n = gr_arrange_rows(sc, NULL, 0, rows, 16);
+    const GrObjId order[4] = { sc->layers.items[rows[0].index].id, n > 1 ? sc->layers.items[rows[1].index].id : 0,
+                               n > 2 ? sc->layers.items[rows[2].index].id : 0, n > 3 ? sc->layers.items[rows[3].index].id : 0 };
+    CHECK(n == 4 && order[0] == c && order[1] == grp && order[2] == b && order[3] == a && rows[2].depth == 1 && rows[0].depth == 0 && rows[1].group && rows[1].kids,
+          "the tree as a list: top first, a group followed by what it holds, indented");
+    n = gr_arrange_rows(sc, &grp, 1, rows, 16);
+    CHECK(n == 2 && !rows[1].open, "a closed group hides what it holds");
+    /* where things are, through a turned group */
+    GrLayer* g = gr_layer_get(sc, grp, NULL);
+    gr_prop_set_num(&P, GR_OBJ_LAYER, g, gr_prop_find(GR_OBJ_LAYER, "rot"), 90.0);
+    GrRectF bb = gr_arrange_bounds(sc, gr_layer_get(sc, a, NULL));
+    float m[6];
+    gr_arrange_matrix(sc, gr_layer_get(sc, a, NULL), m);
+    GrDrawList L = { 0 };
+    gr_scene_plan(&P, scid, &L);
+    const GrDrawItem* ai = item_of(&L, a, 0);
+    bool same = ai != NULL;
+    for (int i = 0; i < 6 && same; ++i) same = fabsf(ai->m[i] - m[i]) < 1e-3f;
+    CHECK(same, "a layer's place on the canvas, through a turned group, as the renderer has it");
+    CHECK(fabsf(bb.w - 100.0f) < 1e-3f && fabsf(bb.h - 200.0f) < 1e-3f, "its box turned with the group");
+    /* picking: the topmost under a point, through turns */
+    const float px = m[0] * 100.0f + m[2] * 50.0f + m[4], py = m[1] * 100.0f + m[3] * 50.0f + m[5];
+    const GrObjId got = gr_arrange_pick(&L, px, py, 0.0f);
+    CHECK(got == a || got == grp, "the layer under a point found through its turned group");
+    CHECK(gr_arrange_pick(&L, 1910.0f, 5.0f, 0.0f) == 0 && gr_arrange_pick(&L, 1050.0f, 625.0f, 0.0f) == c, "nothing where nothing is; the top layer where it is");
+    gr_prop_set_num(&P, GR_OBJ_LAYER, gr_layer_get(sc, grp, NULL), gr_prop_find(GR_OBJ_LAYER, "rot"), 0.0);
+    /* boxes drawn with a tool */
+    GrRectF r = gr_arrange_box(100, 100, 40, 160, false, false);
+    CHECK(r.x == 40 && r.y == 100 && r.w == 60 && r.h == 60, "a box dragged up-left from its first corner");
+    r = gr_arrange_box(100, 100, 130, 110, true, true);
+    CHECK(r.x == 70 && r.y == 70 && r.w == 60 && r.h == 60, "square and from the centre");
+    /* dropping: out of the group, above the top; its place on the canvas kept */
+    GrRectF before = gr_arrange_bounds(sc, gr_layer_get(sc, a, NULL));
+    CHECK(gr_arrange_drop(&P, sc, a, c, GR_DROP_ABOVE), "a layer dropped above another");
+    GrLayer* al = gr_layer_get(sc, a, NULL);
+    GrRectF after = gr_arrange_bounds(sc, al);
+    n = gr_arrange_rows(sc, NULL, 0, rows, 16);
+    CHECK(al->parent == 0 && sc->layers.items[rows[0].index].id == a && fabsf(after.x - before.x) < 1e-3f && fabsf(after.y - before.y) < 1e-3f,
+          "out of its group, on top, where it was on the canvas");
+    CHECK(gr_arrange_drop(&P, sc, a, grp, GR_DROP_INTO) && gr_layer_get(sc, a, NULL)->parent == grp, "dropped into a group");
+    n = gr_arrange_rows(sc, NULL, 0, rows, 16);
+    CHECK(n == 4 && sc->layers.items[rows[1].index].id == grp && sc->layers.items[rows[2].index].id == a, "on top of what the group holds");
+    CHECK(gr_arrange_drop(&P, sc, c, b, GR_DROP_BELOW) && gr_layer_get(sc, c, NULL)->parent == grp, "dropped below a layer inside a group: into the group");
+    n = gr_arrange_rows(sc, NULL, 0, rows, 16);
+    CHECK(n == 4 && sc->layers.items[rows[3].index].id == c, "below it");
+    CHECK(!gr_arrange_drop(&P, sc, grp, a, GR_DROP_ABOVE), "a group can't go inside itself");
+    /* aligning */
+    gr_arrange_drop(&P, sc, a, grp, GR_DROP_ABOVE);
+    gr_arrange_drop(&P, sc, c, grp, GR_DROP_ABOVE);
+    const GrObjId three[3] = { a, b, c };
+    gr_arrange_align(&P, sc, three, 3, GR_ALIGN_LEFT, GR_TO_SELECTION, 0);
+    GrRectF ra = gr_arrange_bounds(sc, gr_layer_get(sc, a, NULL)), rb = gr_arrange_bounds(sc, gr_layer_get(sc, b, NULL)), rc = gr_arrange_bounds(sc, gr_layer_get(sc, c, NULL));
+    CHECK(fabsf(ra.x - 100.0f) < 1e-3f && fabsf(rb.x - 100.0f) < 1e-3f && fabsf(rc.x - 100.0f) < 1e-3f, "left edges together, at the leftmost (one inside a group)");
+    gr_arrange_align(&P, sc, three, 3, GR_ALIGN_HCENTER, GR_TO_CANVAS, 0);
+    rb = gr_arrange_bounds(sc, gr_layer_get(sc, b, NULL));
+    CHECK(fabsf(rb.x + rb.w * 0.5f - 960.0f) < 1e-3f, "centred on the canvas");
+    gr_arrange_align(&P, sc, three, 3, GR_ALIGN_BOTTOM, GR_TO_KEY, c);
+    ra = gr_arrange_bounds(sc, gr_layer_get(sc, a, NULL)); rc = gr_arrange_bounds(sc, gr_layer_get(sc, c, NULL));
+    CHECK(fabsf(rc.y - 600.0f) < 1e-3f && fabsf(ra.y + ra.h - 650.0f) < 1e-3f, "bottoms on the key layer's, which stays");
+    gr_prop_set_num(&P, GR_OBJ_LAYER, gr_layer_get(sc, a, NULL), gr_prop_find(GR_OBJ_LAYER, "x"), 0.0);
+    gr_prop_set_num(&P, GR_OBJ_LAYER, gr_layer_get(sc, c, NULL), gr_prop_find(GR_OBJ_LAYER, "x"), 1000.0);
+    gr_arrange_align(&P, sc, three, 3, GR_SPACE_H, GR_TO_SELECTION, 0);
+    ra = gr_arrange_bounds(sc, gr_layer_get(sc, a, NULL)); rb = gr_arrange_bounds(sc, gr_layer_get(sc, b, NULL)); rc = gr_arrange_bounds(sc, gr_layer_get(sc, c, NULL));
+    CHECK(fabsf((rb.x - (ra.x + ra.w)) - (rc.x - (rb.x + rb.w))) < 1e-3f && fabsf(ra.x) < 1e-3f && fabsf(rc.x - 1000.0f) < 1e-3f, "the same gap between each, the outermost staying");
+    gr_arrange_align(&P, sc, three, 3, GR_DISTRIBUTE_H, GR_TO_CANVAS, 0);
+    ra = gr_arrange_bounds(sc, gr_layer_get(sc, a, NULL)); rc = gr_arrange_bounds(sc, gr_layer_get(sc, c, NULL));
+    CHECK(fabsf(ra.x) < 1e-3f && fabsf(rc.x + rc.w - 1920.0f) < 1e-3f, "spread across the canvas, edge to edge");
+    GrLayer* bl = gr_layer_get(sc, b, NULL);
+    bl->locked = true;
+    const float bx = bl->x;
+    gr_arrange_align(&P, sc, three, 3, GR_ALIGN_RIGHT, GR_TO_CANVAS, 0);
+    CHECK(gr_layer_get(sc, b, NULL)->x == bx, "a locked layer stays");
+    gr_drawlist_free(&L);
+    gr_prod_free(&P);
+}
 int main(void) {
     gr_clock_init();
     expressions();
     design();
     preparation();
+    arrange();
     hdr_math();
     timelines();
     layouts();
