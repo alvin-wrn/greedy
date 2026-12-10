@@ -4,6 +4,7 @@
 
 #include "scene/gr_scene.h"
 #include "scene/gr_gradeedit.h"
+#include "scene/gr_expr.h"
 #include "scene/gr_layout.h"
 #include "scene/gr_taskedit.h"
 #include "media/gr_colorscope.h"
@@ -241,7 +242,7 @@ static void studio(void) {
     DeleteFileW(a);
     DeleteFileW(bb);
     gr_prod_free(&Q);
-    gr_vec_free(&items);
+    gr_drawlist_free(&items);
     gr_vec_free(&waits);
     gr_prod_free(&P);
 }
@@ -331,7 +332,7 @@ static void scale(void) {
     CHECK(layers == (size_t)NSCENE * NLAYER + 1000 + 3, "every layer came back");
     DeleteFileW(path);
     gr_prod_free(&Q);
-    gr_vec_free(&items);
+    gr_drawlist_free(&items);
     gr_vec_free(&waits);
     gr_prod_free(&P);
 }
@@ -756,8 +757,248 @@ static void layouts(void) {
     gr_prod_free(&P);
 }
 
+/* ---- Design elements, parameters, live and preparation (docs/design.md) ---- */
+
+static bool look_names(void* ctx, const wchar_t* n, int len, wchar_t* out, int cap) {
+    (void)ctx;
+    static const wchar_t* const k[][2] = { { L"team", L"home" }, { L"name", L"Ana" }, { L"i", L"3" }, { L"score", L"2" } };
+    for (size_t j = 0; j < sizeof k / sizeof *k; ++j)
+        if ((int)wcslen(k[j][0]) == len && !wcsncmp(k[j][0], n, (size_t)len)) { swprintf(out, (size_t)cap, L"%ls", k[j][1]); return true; }
+    return false;
+}
+
+static bool ev(const wchar_t* in, const wchar_t* want) {
+    wchar_t out[256];
+    gr_expr_eval(in, look_names, NULL, out, 256, NULL);
+    if (wcscmp(out, want)) printf("    %ls gave \"%ls\", not \"%ls\"\n", in, out, want);
+    return !wcscmp(out, want);
+}
+
+static void expressions(void) {
+    printf("Expressions:\n");
+    CHECK(ev(L"Goal for {upper(name)}!", L"Goal for ANA!"), "a parameter in a text, through a function");
+    CHECK(ev(L"{i * 120 + 10}", L"370"), "arithmetic on a number");
+    CHECK(ev(L"{team | home: #E33, away: #36F, else: #888}", L"#E33"), "an option mapped to a value");
+    CHECK(ev(L"{team | away: #36F, else: #888}", L"#888"), "and to the value for everything else");
+    CHECK(ev(L"{score > 2 ? 'win' : 'not yet'}", L"not yet"), "a comparison choosing");
+    CHECK(ev(L"{pad(i, 3)} {fixed(score / 3, 2)} {round(2.567, 1)}", L"003 0.67 2.6"), "padding and decimals");
+    CHECK(ev(L"{{literal}}", L"{literal}"), "doubled braces are braces");
+    CHECK(ev(L"{nmae}", L"nmae"), "an unknown name stands for itself, so a slip shows");
+    wchar_t out[64], err[64];
+    CHECK(!gr_expr_eval(L"a {(1+2} b", look_names, NULL, out, 64, err) && !wcscmp(out, L"a ? b") && err[0], "a malformed expression shows ? and says why");
+    CHECK(!gr_expr_eval(L"{((((((((((((((((((((((((((((((((((1))))))))))))))))))))))))))))))))))}", NULL, NULL, out, 64, NULL), "nesting is bounded");
+}
+
+static const GrDrawItem* item_of(const GrDrawList* l, GrObjId layer, size_t from) {
+    for (size_t i = from; i < l->count; ++i) if (l->items[i].op == GR_OP_ITEM && l->items[i].layer == layer) return &l->items[i];
+    return NULL;
+}
+
+static void design(void) {
+    printf("Design elements (tree, bindings, repeats, clipping, saving):\n");
+    GrProduction P;
+    gr_prod_init(&P);
+    GrScene* sc = gr_scene_add(&P, L"Graphics", 1920, 1080, (GrRate){ 50, 1 });
+    const GrObjId scid = sc->id;
+    /* A lower third: a group with a parameter, a bar and a name bound to it */
+    const GrObjId bar = gr_layer_add_kind(&P, sc, GR_LK_RECT, 0, 100, 800, 900, 140)->id;
+    const GrObjId txt = gr_layer_add_kind(&P, sc, GR_LK_TEXT, 0, 130, 820, 800, 100)->id;
+    const GrObjId ids[2] = { bar, txt };
+    GrLayer* g = gr_layer_group(&P, sc, ids, 2);
+    CHECK(g && g->kind == GR_LK_GROUP && fabsf(g->x - 100.0f) < 1e-4f && fabsf(g->w - 900.0f) < 1e-4f, "two layers grouped: the group spans them");
+    const GrObjId gid = g ? g->id : 0;
+    GrLayer* t = gr_layer_get(sc, txt, NULL);
+    CHECK(t && t->parent == gid && fabsf(t->x - 30.0f) < 1e-4f && fabsf(t->y - 20.0f) < 1e-4f, "their places are now in the group's space");
+    gr_param_set(&P, GR_OBJ_LAYER, gid, &g->params, L"name", L"Ana Pérez");
+    gr_param_set(&P, GR_OBJ_LAYER, gid, &g->params, L"team", L"away");
+    gr_layer_bind(&P, t, "text", L"{upper(name)}");
+    GrLayer* b = gr_layer_get(sc, bar, NULL);
+    gr_layer_bind(&P, b, "fill.color", L"{team | home: #E33, away: #36F}");
+    CHECK(!gr_layer_bind(&P, b, "parent", L"{x}"), "where a layer is can't be bound");
+    GrDrawList L = { 0 };
+    gr_scene_flatten(&P, scid, &L);
+    const GrDrawItem* ti = item_of(&L, txt, 0), *bi = item_of(&L, bar, 0);
+    CHECK(ti && ti->look && ti->look->text && !wcscmp(ti->look->text, L"ANA PÉREZ"), "a text drawn from its group's parameter");
+    CHECK(t->text && !wcscmp(t->text, L"Text"), "while the layer keeps its own text");
+    CHECK(bi && bi->look->fill.color == 0xFF3366FFu, "a colour mapped from an option (#36F)");
+    CHECK(ti && fabsf(ti->m[4] - 130.0f) < 1e-3f && fabsf(ti->m[5] - 820.0f) < 1e-3f, "placed through the group onto the canvas");
+    /* Turned: the group's rotation carries its content about the group's centre */
+    g = gr_layer_get(sc, gid, NULL);
+    g->rot = 90.0f;
+    gr_scene_flatten(&P, scid, &L);
+    ti = item_of(&L, txt, 0);
+    CHECK(ti && fabsf(ti->rot - 90.0f) < 1e-3f, "a turned group turns what is in it");
+    g->rot = 0.0f;
+    /* A repeat: one row designed once, drawn per entry, each knowing its number */
+    g->repeat = 3;
+    g->repeat_dy = -160.0f;
+    gr_layer_bind(&P, t, "text", L"Row {i + 1} of {n}");
+    gr_scene_flatten(&P, scid, &L);
+    size_t rows = 0;
+    bool texts_ok = true, places_ok = true;
+    for (size_t i = 0; i < L.count; ++i) {
+        const GrDrawItem* it = &L.items[i];
+        if (it->op != GR_OP_ITEM || it->layer != txt) continue;
+        wchar_t want[32];
+        swprintf(want, 32, L"Row %zu of 3", rows + 1);
+        texts_ok &= it->look->text && !wcscmp(it->look->text, want);
+        places_ok &= fabsf(it->m[5] - (820.0f - 160.0f * (float)rows)) < 1e-3f;
+        rows++;
+    }
+    CHECK(rows == 3 && texts_ok, "repeated three times, each copy with its own number, bottom to top");
+    CHECK(places_ok, "each copy moved by the step");
+    gr_param_set(&P, GR_OBJ_LAYER, gid, &gr_layer_get(sc, gid, NULL)->params, L"count", L"5");
+    gr_layer_bind(&P, gr_layer_get(sc, gid, NULL), "repeat", L"{count}");
+    gr_scene_flatten(&P, scid, &L);
+    rows = 0;
+    for (size_t i = 0; i < L.count; ++i) rows += L.items[i].op == GR_OP_ITEM && L.items[i].layer == txt;
+    CHECK(rows == 5, "the count from the group's own parameter");
+    g = gr_layer_get(sc, gid, NULL);
+    gr_layer_bind(&P, g, "repeat", NULL);
+    g->repeat = 1;
+    /* Opacity on a group: its content composed apart, between BEGIN and END */
+    g->opacity = 0.5f;
+    gr_scene_flatten(&P, scid, &L);
+    CHECK(L.count >= 4 && L.items[0].op == GR_OP_BEGIN && L.items[0].layer == gid && L.items[L.count - 1].op == GR_OP_END &&
+          fabsf(L.items[0].opacity - 0.5f) < 1e-6f, "a group at half opacity is drawn apart and composed as one");
+    g->opacity = 1.0f;
+    gr_scene_flatten(&P, scid, &L);
+    bool marks = false;
+    for (size_t i = 0; i < L.count; ++i) marks |= L.items[i].op != GR_OP_ITEM;
+    CHECK(!marks, "a plain group needs nothing apart");
+    /* A clipping mask: a gradient clipped to the bar's shape */
+    GrLayer* grad = gr_layer_add_kind(&P, sc, GR_LK_RECT, gid, 0, 0, 900, 140);
+    const GrObjId gradid = grad->id;
+    grad->fill.kind = GR_PAINT_LINEAR;
+    grad->clipped = true;
+    gr_layer_place(&P, sc, gradid, gid, bar);                /* just above the bar */
+    gr_scene_flatten(&P, scid, &L);
+    size_t at = 0;
+    while (at < L.count && !(L.items[at].op == GR_OP_BEGIN && (L.items[at].flags & GR_ITEM_SET))) at++;
+    CHECK(at + 3 < L.count && L.items[at].layer == bar && L.items[at + 1].layer == bar && (L.items[at + 1].flags & GR_ITEM_BASE) &&
+          L.items[at + 2].layer == gradid && (L.items[at + 2].flags & GR_ITEM_CLIPPED) && L.items[at + 3].op == GR_OP_END,
+          "a clipped layer comes in a set over its base: begin, base, clipped, end");
+    /* Ungrouping puts the content back where it was on the canvas */
+    gr_layer_ungroup(&P, sc, gid);
+    t = gr_layer_get(sc, txt, NULL);
+    CHECK(!gr_layer_get(sc, gid, NULL) && t && !t->parent && fabsf(t->x - 130.0f) < 1e-3f, "ungrouped: back in the scene's space");
+    const GrObjId again[3] = { bar, gradid, txt };
+    g = gr_layer_group(&P, sc, again, 3);
+    const GrObjId gid2 = g->id;
+    GrLayer* dup = gr_layer_duplicate(&P, sc, gid2);
+    size_t inside = 0;
+    for (size_t i = 0; i < sc->layers.count; ++i) inside += sc->layers.items[i].parent == dup->id;
+    CHECK(dup && dup->kind == GR_LK_GROUP && inside == 3, "a group duplicated with all it holds");
+    const size_t before = sc->layers.count;
+    gr_layer_remove(&P, sc, dup->id);
+    CHECK(sc->layers.count == before - 4, "a group removed with everything in it");
+    /* A nested scene given its own value for a parameter */
+    GrScene* lt = gr_scene_add(&P, L"Lower third", 1920, 200, (GrRate){ 50, 1 });
+    const GrObjId ltid = lt->id;
+    gr_param_set(&P, GR_OBJ_SCENE, ltid, &lt->params, L"who", L"Nobody");
+    GrLayer* who = gr_layer_add_kind(&P, lt, GR_LK_TEXT, 0, 0, 0, 800, 100);
+    const GrObjId whoid = who->id;
+    gr_layer_bind(&P, who, "text", L"{who}");
+    GrSource* ls = gr_src_add(&P, GR_SRC_SCENE, L"Lower third");
+    ls->scene = ltid;
+    sc = gr_scene_get(&P, scid);
+    GrLayer* nest = gr_layer_add(&P, sc, ls->id);
+    gr_param_set(&P, GR_OBJ_LAYER, nest->id, &nest->params, L"who", L"Luis");
+    gr_scene_flatten(&P, scid, &L);
+    const GrDrawItem* wi = item_of(&L, whoid, 0);
+    CHECK(wi && wi->look->text && !wcscmp(wi->look->text, L"Luis"), "a nested scene shows the value its layer gives");
+    gr_scene_flatten(&P, ltid, &L);
+    wi = item_of(&L, whoid, 0);
+    CHECK(wi && wi->look->text && !wcscmp(wi->look->text, L"Nobody"), "and its own value on its own");
+    /* A task sets a parameter like any property */
+    GrTask* tk = gr_task_add(&P, L"Name it");
+    gr_task_step(tk, GR_ACT_SET, L"Graphics/Lower third", "param.who", L"Marta");
+    gr_task_run(&P, tk->id, NULL, 0, 0);
+    sc = gr_scene_get(&P, scid);
+    CHECK(!wcscmp(gr_param_get(&sc->layers.items[sc->layers.count - 1].params, L"who"), L"Marta"), "a task sets a parameter");
+    /* Saved and read back as it was */
+    sc = gr_scene_get(&P, scid);
+    GrLayer* star = gr_layer_add_kind(&P, sc, GR_LK_PATH, 0, 10, 10, 100, 100);
+    const GrObjId starid = star->id;
+    const GrPathPt pts[3] = { { 0.5f, 0, 0, 0, 0, 0, GR_PT_MOVE }, { 1, 1, -0.1f, 0, 0.1f, 0, GR_PT_SMOOTH }, { 0, 1, 0, 0, 0, 0, GR_PT_CLOSE } };
+    for (int k = 0; k < 3; ++k) gr_vec_push(&star->pts, pts[k]);
+    star->fill.kind = GR_PAINT_RADIAL;
+    star->fill.stops = 3;
+    star->fill.stop[1] = (GrStop){ 0.25f, 0xFF102030u };
+    star->stroke.paint.kind = GR_PAINT_SOLID;
+    star->fx[GR_FX_SHADOW].on = true;
+    gr_layer_set_text(&P, gr_layer_get(sc, txt, NULL), L"Line one\nLine two, longer than any fixed field would ever have held it, and then some more to be sure of it");
+    wchar_t path[MAX_PATH];
+    GetTempPathW(MAX_PATH, path);
+    wcscat(path, L"gr_designtest.greedy");
+    size_t len1 = 0, len2 = 0;
+    char* t1 = gr_prod_text(&P, &len1);
+    CHECK(gr_prod_save(&P, path), "saved");
+    GrProduction Q;
+    gr_prod_init(&Q);
+    CHECK(gr_prod_load(&Q, path), "read back");
+    char* t2 = gr_prod_text(&Q, &len2);
+    CHECK(t1 && t2 && len1 == len2 && !memcmp(t1, t2, len1), "byte for byte the same production");
+    GrScene* qs = gr_scene_get(&Q, scid);
+    const GrLayer* qstar = gr_layer_get(qs, starid, NULL);
+    CHECK(qstar && qstar->pts.count == 3 && qstar->pts.items[1].ix == -0.1f && qstar->fill.stop[1].color == 0xFF102030u && qstar->fx[GR_FX_SHADOW].on,
+          "a path's points, a gradient's stops and a shadow kept");
+    free(t1); free(t2);
+    DeleteFileW(path);
+    gr_prod_free(&Q);
+    gr_drawlist_free(&L);
+    gr_prod_free(&P);
+}
+
+static void preparation(void) {
+    printf("Live and preparation:\n");
+    GrProduction P;
+    gr_prod_init(&P);
+    GrScene* sc = gr_scene_add(&P, L"Studio", 1920, 1080, (GrRate){ 50, 1 });
+    const GrObjId scid = sc->id;
+    const GrObjId box = gr_layer_add_kind(&P, sc, GR_LK_RECT, 0, 0, 0, 100, 100)->id;
+    const GrObjId grp = gr_layer_add_kind(&P, sc, GR_LK_GROUP, 0, 500, 500, 400, 200)->id;
+    const GrObjId kid = gr_layer_add_kind(&P, sc, GR_LK_ELLIPSE, grp, 10, 10, 50, 50)->id;
+    GrBank* bk = gr_bank_add(&P, L"Program");
+    gr_bank_program(&P, bk, scid);
+    GrScene* d = gr_scene_draft(&P, scid, true);
+    CHECK(d && d->draft_of == scid && d->layers.count == 3 && !gr_scene_pending(&P, scid), "a draft made as a copy, nothing pending");
+    CHECK(gr_scene_find(&P, L"Studio") && gr_scene_find(&P, L"Studio")->id == scid, "the scene's name still finds the scene, not its draft");
+    const GrObjId dbox = d->layers.items[0].id;
+    d->layers.items[0].x = 300.0f;
+    GrLayer* dk = NULL;
+    for (size_t i = 0; i < d->layers.count; ++i) if (d->layers.items[i].origin == kid) dk = &d->layers.items[i];
+    CHECK(dk && dk->parent && dk->parent != grp && gr_layer_get(d, dk->parent, NULL)->origin == grp, "the draft's groups hold the draft's copies");
+    gr_layer_add_kind(&P, d, GR_LK_TEXT, 0, 0, 900, 600, 100);
+    sc = gr_scene_get(&P, scid);
+    CHECK(gr_layer_get(sc, box, NULL)->x == 0.0f && sc->layers.count == 3, "editing the draft leaves the scene on air as it is");
+    CHECK(gr_scene_pending(&P, scid), "and something is pending");
+    CHECK(gr_scene_send(&P, scid), "sent to live");
+    sc = gr_scene_get(&P, scid);
+    GrLayer* lb = gr_layer_get(sc, box, NULL);
+    GrLayer* lk = gr_layer_get(sc, kid, NULL);
+    CHECK(lb && lb->x == 300.0f && sc->layers.count == 4, "the scene now has the draft's content, in one change");
+    CHECK(lk && lk->parent == grp, "its layers kept their ids, groups included");
+    CHECK(!gr_scene_pending(&P, scid), "nothing pending after sending");
+    d = gr_scene_draft(&P, scid, false);
+    CHECK(d && gr_layer_get(d, dbox, NULL), "the draft stays as it was, the selection in it still good");
+    d->layers.items[0].x = 999.0f;
+    gr_scene_discard(&P, scid);
+    d = gr_scene_draft(&P, scid, false);
+    CHECK(d && d->layers.count == 4 && d->layers.items[0].x == 300.0f && !gr_scene_pending(&P, scid), "discarded: the draft is the scene again");
+    GrSource* nest = gr_src_add(&P, GR_SRC_SCENE, L"Self");
+    nest->scene = scid;
+    CHECK(!gr_layer_add(&P, d, nest->id), "a draft can't take in the scene it prepares");
+    gr_scene_remove(&P, scid);
+    CHECK(!gr_scene_draft(&P, scid, false), "a scene removed takes its draft with it");
+    gr_prod_free(&P);
+}
+
 int main(void) {
     gr_clock_init();
+    expressions();
+    design();
+    preparation();
     hdr_math();
     timelines();
     layouts();

@@ -1,6 +1,9 @@
 #include "scene/gr_scene.h"
 #include "engine/gr_latency.h"
 #include "base/gr_fexist.h"
+#include "scene/gr_expr.h"
+#include <stdint.h>
+#include <wctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +26,19 @@ float gr_ease(GrEase e, float t) {
         default:            return t;
     }
 }
-static const char* const kBlendNames[GR_BLEND_KINDS] = { "normal", "add", "multiply", "screen", "luma key", "chroma key" };
+const char* const gr_blend_names[GR_BLEND_KINDS] = { "normal", "add", "multiply", "screen", "overlay", "soft light", "hard light", "darken", "lighten",
+                                                     "color dodge", "color burn", "difference", "exclusion", "hue", "saturation", "color", "luminosity",
+                                                     "luma key", "chroma key" };
+#define kBlendNames gr_blend_names
+const char* const gr_layer_kind_names[GR_LK_KINDS] = { "source", "rect", "ellipse", "polygon", "star", "path", "text", "group" };
+const wchar_t* const gr_layer_kind_labels[GR_LK_KINDS] = { L"Source", L"Rectangle", L"Ellipse", L"Polygon", L"Star", L"Path", L"Text", L"Group" };
+static const char* const kPaintNames[GR_PAINT_KINDS] = { "none", "solid", "linear", "radial", "angular", "diamond" };
+static const char* const kStrokeAlignNames[GR_STROKE_ALIGNS] = { "inside", "center", "outside" };
+static const char* const kJoinNames[GR_JOINS] = { "miter", "round", "bevel" };
+static const char* const kCapNames[GR_CAPS] = { "butt", "round", "square" };
+static const char* const kTextAlignNames[GR_TEXT_ALIGNS] = { "left", "center", "right" };
+static const char* const kTextVAlignNames[GR_TEXT_VALIGNS] = { "top", "middle", "bottom" };
+static const char* const kFitNames[GR_FITS] = { "none", "shrink" };
 
 /* ---- Property tables ----------------------------------------------------------------------------- */
 
@@ -32,6 +47,20 @@ static const char* const kBlendNames[GR_BLEND_KINDS] = { "normal", "add", "multi
 /* Named apart from the field, for nested settings (fx.eq3.gain is fx.eq[2].gain_db) */
 #define PN(T, nm, f, ty, lo, hi) { nm, ty, offsetof(T, f), sizeof(((T*)0)->f), lo, hi, NULL, 0 }
 #define PNE(T, nm, f, names, n)  { nm, GR_P_ENUM, offsetof(T, f), sizeof(((T*)0)->f), 0, 0, names, n }
+/* A paint's properties: fill.kind, fill.color ... fill.stop8.color */
+#define STOP_PROPS(pre, F, n, i) PN(GrLayer, pre ".stop" #n ".at", F.stop[i].at, GR_P_FLOAT, 0, 1), PN(GrLayer, pre ".stop" #n ".color", F.stop[i].color, GR_P_COLOR, 0, 0)
+#define PAINT_PROPS(pre, F) \
+    PNE(GrLayer, pre ".kind", F.kind, kPaintNames, GR_PAINT_KINDS), PN(GrLayer, pre ".color", F.color, GR_P_COLOR, 0, 0), \
+    PN(GrLayer, pre ".angle", F.angle, GR_P_FLOAT, -360, 360), PN(GrLayer, pre ".cx", F.cx, GR_P_FLOAT, -4, 5), PN(GrLayer, pre ".cy", F.cy, GR_P_FLOAT, -4, 5), \
+    PN(GrLayer, pre ".scale", F.scale, GR_P_FLOAT, 0.01f, 100), PN(GrLayer, pre ".stops", F.stops, GR_P_INT, 2, GR_STOPS), \
+    STOP_PROPS(pre, F, 1, 0), STOP_PROPS(pre, F, 2, 1), STOP_PROPS(pre, F, 3, 2), STOP_PROPS(pre, F, 4, 3), \
+    STOP_PROPS(pre, F, 5, 4), STOP_PROPS(pre, F, 6, 5), STOP_PROPS(pre, F, 7, 6), STOP_PROPS(pre, F, 8, 7)
+/* A layer style's: shadow.on ... shadow.spread */
+#define FX_PROPS(pre, i) \
+    PN(GrLayer, pre ".on", fx[i].on, GR_P_BOOL, 0, 0), PN(GrLayer, pre ".color", fx[i].color, GR_P_COLOR, 0, 0), \
+    PN(GrLayer, pre ".opacity", fx[i].opacity, GR_P_FLOAT, 0, 1), PNE(GrLayer, pre ".blend", fx[i].blend, gr_blend_names, GR_BLEND_LUMA_KEY), \
+    PN(GrLayer, pre ".angle", fx[i].angle, GR_P_FLOAT, -360, 360), PN(GrLayer, pre ".distance", fx[i].distance, GR_P_FLOAT, 0, 4096), \
+    PN(GrLayer, pre ".size", fx[i].size, GR_P_FLOAT, 0, 1024), PN(GrLayer, pre ".spread", fx[i].spread, GR_P_FLOAT, 0, 1)
 const char* const gr_nr_mode_names[3] = { "learned", "preset", "adaptive" };
 const char* const gr_nr_preset_names[6] = { "hiss", "room", "hvac", "fan", "hum50", "hum60" };
 const char* const gr_gate_mode_names[3] = { "gate", "expander", "ducker" };
@@ -93,7 +122,7 @@ static const GrProp kSrcProps[] = {
 };
 static const GrProp kSceneProps[] = {
     P_(GrScene, name, GR_P_TEXT, 0, 0), P_(GrScene, w, GR_P_INT, 16, 16384), P_(GrScene, h, GR_P_INT, 16, 16384),
-    P_(GrScene, fps, GR_P_RATE, 0, 0), P_(GrScene, bg, GR_P_COLOR, 0, 0), P_(GrScene, sample_rate, GR_P_INT, 8000, 768000),
+    P_(GrScene, fps, GR_P_RATE, 0, 0), P_(GrScene, bg, GR_P_COLOR, 0, 0), P_(GrScene, sample_rate, GR_P_INT, 8000, 768000), P_(GrScene, draft_of, GR_P_ID, 0, 0),
 };
 static const GrProp kLayerProps[] = {
     P_(GrLayer, name, GR_P_TEXT, 0, 0), P_(GrLayer, source, GR_P_ID, 0, 0),
@@ -106,6 +135,25 @@ static const GrProp kLayerProps[] = {
     P_(GrLayer, gain_db, GR_P_FLOAT, -96, 24), P_(GrLayer, pan, GR_P_FLOAT, -1, 1), P_(GrLayer, mute, GR_P_BOOL, 0, 0),
     P_(GrLayer, delay_ms, GR_P_FLOAT, 0, 60000), P_(GrLayer, sync, GR_P_INT, 0, 1 << 20),
     P_(GrLayer, in_ms, GR_P_FLOAT, 0, 60000), P_(GrLayer, out_ms, GR_P_FLOAT, 0, 60000),
+    /* Elements */
+    PE(GrLayer, kind, gr_layer_kind_names, GR_LK_KINDS), P_(GrLayer, parent, GR_P_ID, 0, 0), P_(GrLayer, origin, GR_P_ID, 0, 0),
+    P_(GrLayer, clipped, GR_P_BOOL, 0, 0),
+    PAINT_PROPS("fill", fill), PAINT_PROPS("stroke", stroke.paint),
+    PN(GrLayer, "stroke.width", stroke.width, GR_P_FLOAT, 0, 4096), PNE(GrLayer, "stroke.align", stroke.align, kStrokeAlignNames, GR_STROKE_ALIGNS),
+    PNE(GrLayer, "stroke.join", stroke.join, kJoinNames, GR_JOINS), PNE(GrLayer, "stroke.cap", stroke.cap, kCapNames, GR_CAPS),
+    PN(GrLayer, "stroke.miter", stroke.miter, GR_P_FLOAT, 1, 100), PN(GrLayer, "stroke.dash", stroke.dash, GR_P_FLOAT, 0, 4096),
+    PN(GrLayer, "stroke.gap", stroke.gap, GR_P_FLOAT, 0, 4096),
+    PN(GrLayer, "radius.tl", radius[0], GR_P_FLOAT, 0, 65536), PN(GrLayer, "radius.tr", radius[1], GR_P_FLOAT, 0, 65536),
+    PN(GrLayer, "radius.br", radius[2], GR_P_FLOAT, 0, 65536), PN(GrLayer, "radius.bl", radius[3], GR_P_FLOAT, 0, 65536),
+    P_(GrLayer, sides, GR_P_INT, 3, 100), P_(GrLayer, inner, GR_P_FLOAT, 0.01f, 1),
+    FX_PROPS("shadow", 0), FX_PROPS("inner_shadow", 1), FX_PROPS("glow", 2), FX_PROPS("inner_glow", 3),
+    P_(GrLayer, blur, GR_P_FLOAT, 0, 1024),
+    P_(GrLayer, text, GR_P_STR, 0, 0), PN(GrLayer, "text.font", font, GR_P_TEXT, 0, 0), PN(GrLayer, "text.size", font_size, GR_P_FLOAT, 1, 4096),
+    PN(GrLayer, "text.weight", weight, GR_P_INT, 100, 950), PN(GrLayer, "text.italic", italic, GR_P_BOOL, 0, 0), PN(GrLayer, "text.upper", upper, GR_P_BOOL, 0, 0),
+    PNE(GrLayer, "text.align", align, kTextAlignNames, GR_TEXT_ALIGNS), PNE(GrLayer, "text.valign", valign, kTextVAlignNames, GR_TEXT_VALIGNS),
+    PNE(GrLayer, "text.fit", fit, kFitNames, GR_FITS), PN(GrLayer, "text.line", line, GR_P_FLOAT, 0.5f, 4), PN(GrLayer, "text.tracking", tracking, GR_P_FLOAT, -500, 2000),
+    PN(GrLayer, "clip", clip_content, GR_P_BOOL, 0, 0), P_(GrLayer, repeat, GR_P_INT, 0, 1000),
+    PN(GrLayer, "repeat.dx", repeat_dx, GR_P_FLOAT, 0, 0), PN(GrLayer, "repeat.dy", repeat_dy, GR_P_FLOAT, 0, 0),
 };
 static const GrProp kBankProps[] = {
     P_(GrBank, name, GR_P_TEXT, 0, 0), P_(GrBank, program, GR_P_ID, 0, 0), P_(GrBank, preview, GR_P_ID, 0, 0),
@@ -137,7 +185,7 @@ double gr_prop_num(const void* obj, const GrProp* p) {
         case GR_P_BOOL:  return *(const bool*)((const char*)obj + p->off) ? 1.0 : 0.0;
         case GR_P_TIME:  return (double)*(const GrTime*)((const char*)obj + p->off) / 1e6;     /* ms */
         case GR_P_RATE:  { const GrRate* r = (const GrRate*)((const char*)obj + p->off); return r->den ? (double)r->num / r->den : 0.0; }
-        case GR_P_TEXT:  return 0.0;
+        case GR_P_TEXT: case GR_P_STR: return 0.0;
         default:         return (double)*ip(obj, p);
     }
 }
@@ -170,7 +218,7 @@ void gr_prop_set_num(GrProduction* P, GrObjType t, void* obj, const GrProp* p, d
         case GR_P_TIME:  *(GrTime*)((char*)obj + p->off) = (GrTime)llround(v * 1e6); break;
         case GR_P_RATE:  { GrRate* r = (GrRate*)((char*)obj + p->off); r->num = (uint32_t)llround(v * 1000.0); r->den = 1000; break; }
         case GR_P_ENUM:  *ip(obj, p) = GR_CLAMP((int32_t)llround(v), 0, p->count - 1); break;
-        case GR_P_TEXT:  return;
+        case GR_P_TEXT: case GR_P_STR: return;
         default:         *ip(obj, p) = (int32_t)llround(v); break;
     }
     touch(P, t, *(const GrObjId*)obj);
@@ -180,6 +228,7 @@ void gr_prop_get(const void* obj, const GrProp* p, wchar_t* out, int cap) {
     const char* base = (const char*)obj + p->off;
     switch (p->type) {
         case GR_P_TEXT:  swprintf(out, (size_t)cap, L"%ls", (const wchar_t*)base); break;
+        case GR_P_STR:   swprintf(out, (size_t)cap, L"%ls", *(wchar_t* const*)base ? *(wchar_t* const*)base : L""); break;
         case GR_P_FLOAT: swprintf(out, (size_t)cap, L"%g", (double)*(const float*)base); break;
         case GR_P_BOOL:  swprintf(out, (size_t)cap, L"%ls", *(const bool*)base ? L"true" : L"false"); break;
         case GR_P_COLOR: swprintf(out, (size_t)cap, L"#%08X", *(const uint32_t*)base); break;
@@ -193,12 +242,13 @@ void gr_prop_get(const void* obj, const GrProp* p, wchar_t* out, int cap) {
 
 static GrObjId id_by_name(GrProduction* P, const wchar_t* s);
 static void stale(GrProduction* P);
+static bool parent_ok(GrProduction* P, const GrLayer* l, GrObjId parent);
 
 bool gr_prop_set(GrProduction* P, GrObjType t, void* obj, const GrProp* p, const wchar_t* text) {
     while (*text == L' ') text++;
     char* base = (char*)obj + p->off;
     /* Relative: "+=n", "-=n" on numbers */
-    if ((text[0] == L'+' || text[0] == L'-') && text[1] == L'=' && p->type != GR_P_TEXT) {
+    if ((text[0] == L'+' || text[0] == L'-') && text[1] == L'=' && p->type != GR_P_TEXT && p->type != GR_P_STR) {
         const double d = wcstod(text + 2, NULL);
         gr_prop_set_num(P, t, obj, p, gr_prop_num(obj, p) + (text[0] == L'+' ? d : -d));
         return true;
@@ -209,6 +259,16 @@ bool gr_prop_set(GrProduction* P, GrObjType t, void* obj, const GrProp* p, const
             const size_t cap = p->size / sizeof(wchar_t);
             wcsncpy((wchar_t*)base, text, cap - 1);
             ((wchar_t*)base)[cap - 1] = 0;
+            break;
+        }
+        case GR_P_STR: {
+            /* Any length: the old text goes once the new one is kept */
+            const size_t n = wcslen(text);
+            wchar_t* s = n ? (wchar_t*)malloc((n + 1) * sizeof(wchar_t)) : NULL;
+            if (n && !s) { swprintf(P->error, 160, L"Out of memory"); return false; }
+            if (s) wmemcpy(s, text, n + 1);
+            free(*(wchar_t**)base);
+            *(wchar_t**)base = s;
             break;
         }
         case GR_P_BOOL: *(bool*)base = !_wcsicmp(text, L"true") || !_wcsicmp(text, L"on") || !wcscmp(text, L"1"); break;
@@ -243,6 +303,10 @@ bool gr_prop_set(GrProduction* P, GrObjType t, void* obj, const GrProp* p, const
             GrObjId v = iswdigit(text[0]) ? (GrObjId)wcstoul(text, NULL, 10) : id_by_name(P, text);
             if (!v && text[0] && !iswdigit(text[0])) { swprintf(P->error, 160, L"%hs: nothing called \"%ls\"", p->name, text); return false; }
             const uint32_t was = *(uint32_t*)base;
+            if (t == GR_OBJ_LAYER && p->off == offsetof(GrLayer, parent) && !parent_ok(P, (const GrLayer*)obj, v)) {
+                swprintf(P->error, 160, L"parent: not a group this layer can go into");
+                return false;
+            }
             *(uint32_t*)base = v;
             if (nests_scenes(t, p) && has_cycle(P)) {
                 *(uint32_t*)base = was;
@@ -280,9 +344,67 @@ void gr_src_grade(const GrSource* s, GrGrade* out) {
 }
 static void free_task(GrTask* t) { gr_vec_free(&t->params); gr_vec_free(&t->steps); }
 
+/* ---- A layer's own memory: its text, points, parameters and bindings ---- */
+static void layer_free(GrLayer* l) {
+    free(l->text);
+    l->text = NULL;
+    gr_vec_free(&l->pts);
+    gr_vec_free(&l->params);
+    gr_vec_free(&l->binds);
+}
+static void free_layers(GrScene* sc) {
+    for (size_t i = 0; i < sc->layers.count; ++i) layer_free(&sc->layers.items[i]);
+    gr_vec_free(&sc->layers);
+}
+static void free_scene(GrScene* sc) { free_layers(sc); gr_vec_free(&sc->guides); gr_vec_free(&sc->params); }
+
+#define VEC_COPY(dst, src) do { (dst)->items = NULL; (dst)->count = (dst)->cap = 0; \
+        if ((src)->count && gr_vec_reserve((dst), (src)->count)) { memcpy((dst)->items, (src)->items, (src)->count * sizeof *(src)->items); (dst)->count = (src)->count; } \
+        else if ((src)->count) ok = false; } while (0)
+/* dst = src with memory of its own; false: out of memory (dst then holds what could be copied) */
+static bool layer_clone(GrLayer* dst, const GrLayer* src) {
+    bool ok = true;
+    *dst = *src;
+    dst->text = NULL;
+    if (src->text) {
+        const size_t n = wcslen(src->text) + 1;
+        if ((dst->text = (wchar_t*)malloc(n * sizeof(wchar_t))) != NULL) wmemcpy(dst->text, src->text, n); else ok = false;
+    }
+    VEC_COPY(&dst->pts, &src->pts);
+    VEC_COPY(&dst->params, &src->params);
+    VEC_COPY(&dst->binds, &src->binds);
+    return ok;
+}
+
+void gr_layer_defaults(GrLayer* l) {
+    memset(l, 0, sizeof *l);
+    l->opacity = 1.0f;
+    l->visible = true;
+    l->key_color = 0xFF00B140u;
+    l->key_tol = 0.3f;
+    l->in_ms = l->out_ms = 300.0f;
+    l->fill = (GrPaint){ GR_PAINT_SOLID, 0xFFFFFFFFu, 90.0f, 0.5f, 0.5f, 1.0f, 2, { { 0.0f, 0xFFFFFFFFu }, { 1.0f, 0xFF000000u } } };
+    l->stroke.paint = (GrPaint){ GR_PAINT_NONE, 0xFF000000u, 90.0f, 0.5f, 0.5f, 1.0f, 2, { { 0.0f, 0xFFFFFFFFu }, { 1.0f, 0xFF000000u } } };
+    l->stroke.width = 4.0f;
+    l->stroke.align = GR_STROKE_CENTER;
+    l->stroke.miter = 4.0f;
+    l->sides = 5;
+    l->inner = 0.5f;
+    /* As design tools start them: shadows multiply in black from up-left, glows screen in white */
+    for (int i = 0; i < GR_FX_KINDS; ++i) {
+        const bool glow = i == GR_FX_GLOW || i == GR_FX_INNER_GLOW;
+        l->fx[i] = (GrEffect){ false, glow ? 0xFFFFFFFFu : 0xFF000000u, 0.75f, glow ? GR_BLEND_SCREEN : GR_BLEND_MULTIPLY, 120.0f, glow ? 0.0f : 8.0f, glow ? 16.0f : 12.0f, 0.0f };
+    }
+    wcscpy(l->font, L"Segoe UI");
+    l->font_size = 64.0f;
+    l->line = 1.2f;
+    l->weight = 600;
+    l->repeat = 1;
+}
+
 void gr_prod_free(GrProduction* P) {
     for (size_t i = 0; i < P->sources.count; ++i) free_source(&P->sources.items[i]);
-    for (size_t i = 0; i < P->scenes.count; ++i) { gr_vec_free(&P->scenes.items[i].layers); gr_vec_free(&P->scenes.items[i].guides); }
+    for (size_t i = 0; i < P->scenes.count; ++i) free_scene(&P->scenes.items[i]);
     for (size_t i = 0; i < P->tasks.count; ++i) free_task(&P->tasks.items[i]);
     free(P->idx);
     free(P->names);
@@ -383,12 +505,13 @@ static void names_rebuild(GrProduction* P) {
     memset(P->names, 0, (size_t)cap * sizeof(uint32_t));
     P->names_used = 0;
     for (size_t i = 0; i < P->sources.count; ++i) names_put(P, P->sources.items[i].id, GR_OBJ_SOURCE, 0, P->sources.items[i].name, false);
-    for (size_t i = 0; i < P->scenes.count; ++i) names_put(P, P->scenes.items[i].id, GR_OBJ_SCENE, 0, P->scenes.items[i].name, false);
+    /* a draft is found through its scene, never by name: the name stays the scene's */
+    for (size_t i = 0; i < P->scenes.count; ++i) if (!P->scenes.items[i].draft_of) names_put(P, P->scenes.items[i].id, GR_OBJ_SCENE, 0, P->scenes.items[i].name, false);
     for (size_t i = 0; i < P->scenes.count; ++i)
         for (size_t k = 0; k < P->scenes.items[i].layers.count; ++k) {
             const GrLayer* l = &P->scenes.items[i].layers.items[k];
             names_put(P, l->id, GR_OBJ_LAYER, P->scenes.items[i].id, l->name, false);
-            names_put(P, l->id, GR_OBJ_LAYER, 0, l->name, true);
+            if (!P->scenes.items[i].draft_of) names_put(P, l->id, GR_OBJ_LAYER, 0, l->name, true);
         }
     for (size_t i = 0; i < P->banks.count; ++i) names_put(P, P->banks.items[i].id, GR_OBJ_BANK, 0, P->banks.items[i].name, false);
     for (size_t i = 0; i < P->tasks.count; ++i) names_put(P, P->tasks.items[i].id, GR_OBJ_TASK, 0, P->tasks.items[i].name, false);
@@ -415,7 +538,7 @@ static void added(GrProduction* P, GrObjId id, GrObjType t, uint32_t a, uint32_t
     if (!P->indexed) return;
     if (!idx_put(P, id, t, a, b)) { stale(P); return; }
     names_put(P, id, t, parent, name, false);
-    if (t == GR_OBJ_LAYER) names_put(P, id, t, 0, name, true);
+    if (t == GR_OBJ_LAYER && !P->scenes.items[a].draft_of) names_put(P, id, t, 0, name, true);
 }
 
 /* ---- Sources ------------------------------------------------------------------------------------- */
@@ -452,7 +575,7 @@ void gr_src_remove(GrProduction* P, GrObjId id) {
     for (size_t k = 0; k < P->scenes.count; ++k) {
         GrScene* sc = &P->scenes.items[k];
         size_t o = 0;
-        for (size_t i = 0; i < sc->layers.count; ++i) if (sc->layers.items[i].source != id) sc->layers.items[o++] = sc->layers.items[i];
+        for (size_t i = 0; i < sc->layers.count; ++i) { if (sc->layers.items[i].kind == GR_LK_SOURCE && sc->layers.items[i].source == id) layer_free(&sc->layers.items[i]); else sc->layers.items[o++] = sc->layers.items[i]; }
         sc->layers.count = o;
     }
     for (size_t i = 0; i < P->sources.count; ++i) {
@@ -532,6 +655,40 @@ GrScene* gr_scene_get(GrProduction* P, GrObjId id) {
 
 GrScene* gr_scene_find(GrProduction* P, const wchar_t* name) { ensure(P); return gr_scene_get(P, name_get(P, GR_OBJ_SCENE, 0, name, false)); }
 
+/* Old id to new, for groups copied with their content: sorted, looked up by halves */
+typedef struct IdPair { GrObjId from, to; } IdPair;
+static int cmp_pair(const void* a, const void* b) { const GrObjId x = ((const IdPair*)a)->from, y = ((const IdPair*)b)->from; return x < y ? -1 : x > y; }
+static GrObjId pair_find(const IdPair* m, size_t n, GrObjId from) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) { const size_t mid = (lo + hi) / 2; if (m[mid].from < from) lo = mid + 1; else hi = mid; }
+    return lo < n && m[lo].from == from ? m[lo].to : 0;
+}
+/* copies[i] was made from orig[i] with a new id: each copy's parent becomes the copy of its parent (0 if
+   that wasn't copied) */
+static void remap_parents(GrLayer* copies, const GrLayer* orig, size_t n) {
+    IdPair* m = (IdPair*)malloc((n ? n : 1) * sizeof *m);
+    if (!m) { for (size_t i = 0; i < n; ++i) copies[i].parent = 0; return; }
+    for (size_t i = 0; i < n; ++i) m[i] = (IdPair){ orig[i].id, copies[i].id };
+    qsort(m, n, sizeof *m, cmp_pair);
+    for (size_t i = 0; i < n; ++i) if (copies[i].parent) copies[i].parent = pair_find(m, n, copies[i].parent);
+    free(m);
+}
+
+/* src's layers appended to dst's with new ids, groups pointing at their copies. origin: each copy remembers
+   the layer it came from (a draft's). */
+static void copy_layers(GrProduction* P, GrScene* dst, const GrScene* src, bool origin) {
+    const size_t base = dst->layers.count, n = src->layers.count;
+    if (!n || !gr_vec_reserve(&dst->layers, base + n)) return;
+    for (size_t i = 0; i < n; ++i) {
+        GrLayer* l = &dst->layers.items[base + i];
+        layer_clone(l, &src->layers.items[i]);
+        l->id = new_id(P);
+        l->origin = origin ? src->layers.items[i].id : 0;
+        dst->layers.count++;
+    }
+    remap_parents(dst->layers.items + base, src->layers.items, n);
+}
+
 GrScene* gr_scene_dup(GrProduction* P, GrObjId id) {
     GrScene* src = gr_scene_get(P, id);
     if (!src) return NULL;
@@ -543,15 +700,17 @@ GrScene* gr_scene_dup(GrProduction* P, GrObjId id) {
     src = &P->scenes.items[at];                         /* the array may have moved */
     d->bg = src->bg;
     d->sample_rate = src->sample_rate;
-    if (!gr_vec_reserve(&d->layers, src->layers.count)) return d;
-    for (size_t i = 0; i < src->layers.count; ++i) { GrLayer l = src->layers.items[i]; l.id = new_id(P); d->layers.items[d->layers.count++] = l; }
+    copy_layers(P, d, src, false);
     for (size_t i = 0; i < src->guides.count; ++i) gr_vec_push(&d->guides, src->guides.items[i]);
+    for (size_t i = 0; i < src->params.count; ++i) gr_vec_push(&d->params, src->params.items[i]);
     stale(P);
     touch(P, GR_OBJ_SCENE, d->id);
     return d;
 }
 
 void gr_scene_remove(GrProduction* P, GrObjId id) {
+    /* its draft goes with it */
+    for (size_t i = 0; i < P->scenes.count; ++i) if (P->scenes.items[i].draft_of == id) { gr_scene_remove(P, P->scenes.items[i].id); break; }
     for (size_t i = 0; i < P->sources.count; ++i) if (P->sources.items[i].kind == GR_SRC_SCENE && P->sources.items[i].scene == id) P->sources.items[i].scene = 0;
     for (size_t i = 0; i < P->banks.count; ++i) {
         GrBank* b = &P->banks.items[i];
@@ -561,8 +720,7 @@ void gr_scene_remove(GrProduction* P, GrObjId id) {
     }
     for (size_t i = 0; i < P->scenes.count; ++i)
         if (P->scenes.items[i].id == id) {
-            gr_vec_free(&P->scenes.items[i].layers);
-            gr_vec_free(&P->scenes.items[i].guides);
+            free_scene(&P->scenes.items[i]);
             memmove(&P->scenes.items[i], &P->scenes.items[i + 1], (P->scenes.count - i - 1) * sizeof(GrScene));
             P->scenes.count--;
             break;
@@ -627,17 +785,17 @@ static bool contains(GrProduction* P, GrObjId outer, GrObjId inner, int depth) {
 GrLayer* gr_layer_add(GrProduction* P, GrScene* sc, GrObjId source) {
     const GrSource* s = gr_src_get(P, source);
     if (!s) { swprintf(P->error, 160, L"No such source"); return NULL; }
-    if (s->kind == GR_SRC_SCENE && contains(P, s->scene, sc->id, 0)) { swprintf(P->error, 160, L"\"%ls\" shows this scene: it cannot go inside it", s->name); return NULL; }
+    /* A draft is checked as the scene it will become */
+    if (s->kind == GR_SRC_SCENE && (contains(P, s->scene, sc->id, 0) || (sc->draft_of && contains(P, s->scene, sc->draft_of, 0)))) {
+        swprintf(P->error, 160, L"\"%ls\" shows this scene: it cannot go inside it", s->name);
+        return NULL;
+    }
+    if (s->kind == GR_SRC_SCENE) { const GrScene* in = gr_scene_get(P, s->scene); if (in && in->draft_of) { swprintf(P->error, 160, L"A draft is never shown inside a scene"); return NULL; } }
     GrLayer l;
-    memset(&l, 0, sizeof l);
+    gr_layer_defaults(&l);
     l.id = new_id(P);
     l.source = source;
     copy_name(l.name, GR_COUNT(l.name), s->name);
-    l.opacity = 1.0f;
-    l.visible = true;
-    l.key_color = 0xFF00B140u;
-    l.key_tol = 0.3f;
-    l.in_ms = l.out_ms = 300.0f;
     /* Its own shape, fitted inside the canvas and centred; titles keep to theirs */
     float sw = (float)s->w, sh = (float)s->h;
     if (s->kind == GR_SRC_SCENE) { const GrScene* in = gr_scene_get(P, s->scene); if (in) { sw = (float)in->w; sh = (float)in->h; } }
@@ -666,13 +824,55 @@ GrLayer* gr_layer_get(GrScene* sc, GrObjId id, size_t* index) {
     return NULL;
 }
 
+/* Marks the layers inside group `id` (at any depth) and itself, in one pass per level of the tree */
+static size_t mark_subtree(const GrScene* sc, GrObjId id, uint8_t* mark) {
+    const size_t count = sc->layers.count;
+    size_t n = 0;
+    bool groups = false;
+    for (size_t i = 0; i < count; ++i) { if (sc->layers.items[i].id == id) { mark[i] = 1; n = 1; } groups |= sc->layers.items[i].parent != 0; }
+    if (!n || !groups) return n;
+    /* id to index, then each pass marks what sits in something marked: as many passes as the tree is deep */
+    IdPair* m = (IdPair*)malloc(count * sizeof *m);
+    if (!m) return n;
+    for (size_t i = 0; i < count; ++i) m[i] = (IdPair){ sc->layers.items[i].id, (GrObjId)i };
+    qsort(m, count, sizeof *m, cmp_pair);
+    for (bool more = true; more;) {
+        more = false;
+        for (size_t i = 0; i < count; ++i) {
+            const GrObjId par = sc->layers.items[i].parent;
+            if (mark[i] || !par) continue;
+            size_t lo = 0, hi = count;
+            while (lo < hi) { const size_t mid = (lo + hi) / 2; if (m[mid].from < par) lo = mid + 1; else hi = mid; }
+            if (lo < count && m[lo].from == par && mark[m[lo].to]) { mark[i] = 1; n++; more = true; }
+        }
+    }
+    free(m);
+    return n;
+}
+
+bool gr_layer_in(GrScene* sc, GrObjId id, GrObjId group) {
+    /* Up from it: the chain of groups it is in (bounded by the layers, so a broken file can't loop) */
+    const GrLayer* l = gr_layer_get(sc, id, NULL);
+    for (size_t hops = 0; l && l->parent && hops <= sc->layers.count; ++hops) {
+        if (l->parent == group) return true;
+        l = gr_layer_get(sc, l->parent, NULL);
+    }
+    return false;
+}
+
 void gr_layer_remove(GrProduction* P, GrScene* sc, GrObjId id) {
-    size_t i;
-    if (!gr_layer_get(sc, id, &i)) return;
-    memmove(&sc->layers.items[i], &sc->layers.items[i + 1], (sc->layers.count - i - 1) * sizeof(GrLayer));
-    sc->layers.count--;
-    stale(P);
-    touch(P, GR_OBJ_LAYER, id);
+    if (!sc || !sc->layers.count) return;
+    uint8_t* mark = (uint8_t*)calloc(sc->layers.count, 1);
+    if (!mark) return;
+    /* A group goes with everything in it */
+    if (mark_subtree(sc, id, mark)) {
+        size_t o = 0;
+        for (size_t i = 0; i < sc->layers.count; ++i) { if (mark[i]) layer_free(&sc->layers.items[i]); else sc->layers.items[o++] = sc->layers.items[i]; }
+        sc->layers.count = o;
+        stale(P);
+        touch(P, GR_OBJ_LAYER, id);
+    }
+    free(mark);
 }
 
 void gr_layer_move(GrProduction* P, GrScene* sc, GrObjId id, int to) {
@@ -686,6 +886,366 @@ void gr_layer_move(GrProduction* P, GrScene* sc, GrObjId id, int to) {
     sc->layers.items[t] = l;
     stale(P);
     touch(P, GR_OBJ_LAYER, id);
+}
+
+/* ---- Elements: groups and their content ------------------------------------------------------------- */
+
+/* The scene a layer is in, found through the index */
+static GrScene* scene_of_layer(GrProduction* P, const GrLayer* l) {
+    ensure(P);
+    const struct GrIdx* x = idx_of(P, l->id, GR_OBJ_LAYER);
+    return x ? &P->scenes.items[x->a] : NULL;
+}
+
+/* Can l go into `parent`: a group of its own scene, and not l itself nor anything inside l */
+static bool parent_ok(GrProduction* P, const GrLayer* l, GrObjId parent) {
+    if (!parent) return true;
+    GrScene* sc = scene_of_layer(P, l);
+    const GrLayer* g = sc ? gr_layer_get(sc, parent, NULL) : NULL;
+    return g && g->kind == GR_LK_GROUP && parent != l->id && !gr_layer_in(sc, parent, l->id);
+}
+
+static void unique_name(const GrScene* sc, const wchar_t* base, wchar_t* out, size_t cap) {
+    for (int n = 1;; ++n) {
+        swprintf(out, cap, L"%ls %d", base, n);
+        bool used = false;
+        for (size_t i = 0; i < sc->layers.count && !used; ++i) used = !wcscmp(sc->layers.items[i].name, out);
+        if (!used || n > 100000) return;
+    }
+}
+
+GrLayer* gr_layer_add_kind(GrProduction* P, GrScene* sc, GrLayerKind kind, GrObjId parent, float x, float y, float w, float h) {
+    if (!sc || kind <= GR_LK_SOURCE || kind >= GR_LK_KINDS) { swprintf(P->error, 160, L"Nothing to add"); return NULL; }
+    if (parent) { const GrLayer* g = gr_layer_get(sc, parent, NULL); if (!g || g->kind != GR_LK_GROUP) { swprintf(P->error, 160, L"Not a group"); return NULL; } }
+    GrLayer l;
+    gr_layer_defaults(&l);
+    l.id = new_id(P);
+    l.kind = kind;
+    l.parent = parent;
+    l.x = x; l.y = y; l.w = fmaxf(1.0f, w); l.h = fmaxf(1.0f, h);
+    unique_name(sc, gr_layer_kind_labels[kind], l.name, GR_COUNT(l.name));
+    switch (kind) {
+        case GR_LK_TEXT:
+            l.fill.color = 0xFFFFFFFFu;
+            l.font_size = fmaxf(8.0f, roundf(fminf(l.h * 0.7f, 96.0f)));
+            gr_layer_set_text(P, &l, L"Text");
+            break;
+        case GR_LK_GROUP:
+            l.fill.kind = GR_PAINT_NONE;
+            break;
+        default:
+            l.fill.color = 0xFF8A69F8u;
+            break;
+    }
+    if (!gr_vec_push(&sc->layers, l)) { layer_free(&l); swprintf(P->error, 160, L"Out of memory"); return NULL; }
+    added(P, l.id, GR_OBJ_LAYER, (uint32_t)(sc - P->scenes.items), (uint32_t)(sc->layers.count - 1), sc->id, l.name);
+    touch(P, GR_OBJ_LAYER, l.id);
+    return &sc->layers.items[sc->layers.count - 1];
+}
+
+bool gr_layer_place(GrProduction* P, GrScene* sc, GrObjId id, GrObjId parent, GrObjId above) {
+    size_t i, a = 0;
+    GrLayer* l = gr_layer_get(sc, id, &i);
+    if (!l) return false;
+    if (parent) {
+        const GrLayer* g = gr_layer_get(sc, parent, NULL);
+        if (!g || g->kind != GR_LK_GROUP || parent == id || gr_layer_in(sc, parent, id)) { swprintf(P->error, 160, L"Not a group this can go into"); return false; }
+    }
+    if (above && (above == id || !gr_layer_get(sc, above, &a))) above = 0;
+    l->parent = parent;
+    /* Order among siblings is order in the list: just after `above`, or last of all (the top) */
+    int to = (int)sc->layers.count - 1;
+    if (above) to = a > i ? (int)a : (int)a + 1;
+    gr_layer_move(P, sc, id, to);
+    stale(P);
+    touch(P, GR_OBJ_LAYER, id);
+    return true;
+}
+
+GrLayer* gr_layer_group(GrProduction* P, GrScene* sc, const GrObjId* ids, size_t n) {
+    if (!sc || !n) return NULL;
+    /* The topmost decides where the group goes and what it is inside */
+    size_t top = 0;
+    bool any = false;
+    for (size_t k = 0; k < n; ++k) { size_t i; if (gr_layer_get(sc, ids[k], &i) && (!any || i > top)) { top = i; any = true; } }
+    if (!any) return NULL;
+    const GrObjId parent = sc->layers.items[top].parent;
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    size_t taken = 0;
+    for (size_t i = 0; i < sc->layers.count; ++i) {
+        const GrLayer* l = &sc->layers.items[i];
+        bool chosen = false;
+        for (size_t k = 0; k < n && !chosen; ++k) chosen = ids[k] == l->id;
+        if (!chosen || l->parent != parent) continue;
+        x0 = fminf(x0, l->x); y0 = fminf(y0, l->y); x1 = fmaxf(x1, l->x + l->w); y1 = fmaxf(y1, l->y + l->h);
+        taken++;
+    }
+    if (!taken) return NULL;
+    GrLayer* g = gr_layer_add_kind(P, sc, GR_LK_GROUP, parent, x0, y0, x1 - x0, y1 - y0);
+    if (!g) return NULL;
+    const GrObjId gid = g->id;
+    for (size_t i = 0; i < sc->layers.count; ++i) {
+        GrLayer* l = &sc->layers.items[i];
+        bool chosen = false;
+        for (size_t k = 0; k < n && !chosen; ++k) chosen = ids[k] == l->id;
+        if (!chosen || l->parent != parent || l->id == gid) continue;
+        l->parent = gid;
+        l->x -= x0;
+        l->y -= y0;
+    }
+    gr_layer_move(P, sc, gid, (int)top + 1);
+    touch(P, GR_OBJ_LAYER, gid);
+    return gr_layer_get(sc, gid, NULL);
+}
+
+void gr_layer_ungroup(GrProduction* P, GrScene* sc, GrObjId group) {
+    size_t gi;
+    GrLayer* gp = gr_layer_get(sc, group, &gi);
+    if (!gp || gp->kind != GR_LK_GROUP) return;
+    const GrLayer g = *gp;
+    const float a = g.rot * 3.14159265f / 180.0f, ca = cosf(a), sa = sinf(a);
+    const size_t count = sc->layers.count;
+    uint8_t* was = (uint8_t*)calloc(count, 1);          /* its direct content */
+    GrLayer* out = (GrLayer*)malloc(count * sizeof *out);
+    if (!was || !out) { free(was); free(out); return; }
+    /* Into the group's parent's space: turned about the group's centre, then moved by its corner */
+    for (size_t i = 0; i < count; ++i) {
+        GrLayer* l = &sc->layers.items[i];
+        if (l->parent != group) continue;
+        was[i] = 1;
+        const float dx = l->x + l->w * 0.5f - g.w * 0.5f, dy = l->y + l->h * 0.5f - g.h * 0.5f;
+        const float cx = g.x + g.w * 0.5f + dx * ca - dy * sa, cy = g.y + g.h * 0.5f + dx * sa + dy * ca;
+        l->x = cx - l->w * 0.5f;
+        l->y = cy - l->h * 0.5f;
+        l->rot += g.rot;
+        l->opacity *= g.opacity;
+        l->parent = g.parent;
+        l->visible = l->visible && g.visible;
+    }
+    /* Its content takes the group's place among its siblings, in the order it had */
+    size_t o = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (i == gi) { for (size_t k = 0; k < count; ++k) if (was[k]) out[o++] = sc->layers.items[k]; continue; }
+        if (!was[i]) out[o++] = sc->layers.items[i];
+    }
+    layer_free(&sc->layers.items[gi]);
+    memcpy(sc->layers.items, out, o * sizeof *out);
+    sc->layers.count = o;
+    free(out);
+    free(was);
+    stale(P);
+    touch(P, GR_OBJ_LAYER, group);
+}
+
+GrLayer* gr_layer_duplicate(GrProduction* P, GrScene* sc, GrObjId id) {
+    size_t ri;
+    if (!gr_layer_get(sc, id, &ri)) return NULL;
+    const size_t count = sc->layers.count;
+    uint8_t* mark = (uint8_t*)calloc(count, 1);
+    if (!mark) return NULL;
+    const size_t n = mark_subtree(sc, id, mark);
+    GrLayer* copies = (GrLayer*)malloc(n * sizeof *copies);
+    GrLayer* orig = (GrLayer*)malloc(n * sizeof *orig);
+    if (!copies || !orig || !gr_vec_reserve(&sc->layers, count + n)) { free(mark); free(copies); free(orig); return NULL; }
+    /* The root first, the rest in their order: the root goes just above the original, the rest on top
+       (order matters only among siblings, and they are all inside the copy) */
+    size_t k = 0;
+    orig[k] = sc->layers.items[ri];
+    for (size_t i = 0; i < count; ++i) if (mark[i] && i != ri) orig[++k] = sc->layers.items[i];
+    for (size_t i = 0; i < n; ++i) { layer_clone(&copies[i], &orig[i]); copies[i].id = new_id(P); copies[i].origin = 0; }
+    const GrObjId keep = copies[0].parent;
+    remap_parents(copies, orig, n);
+    copies[0].parent = keep;
+    wchar_t name[64];
+    swprintf(name, 64, L"%ls copy", orig[0].name);
+    copy_name(copies[0].name, GR_COUNT(copies[0].name), name);
+    memmove(&sc->layers.items[ri + 2], &sc->layers.items[ri + 1], (count - ri - 1) * sizeof(GrLayer));
+    sc->layers.items[ri + 1] = copies[0];
+    for (size_t i = 1; i < n; ++i) sc->layers.items[count + i] = copies[i];
+    sc->layers.count = count + n;
+    const GrObjId cid = copies[0].id;
+    free(mark); free(copies); free(orig);
+    stale(P);
+    touch(P, GR_OBJ_LAYER, cid);
+    return gr_layer_get(sc, cid, NULL);
+}
+
+void gr_layer_set_text(GrProduction* P, GrLayer* l, const wchar_t* text) {
+    const GrProp* p = gr_prop_find(GR_OBJ_LAYER, "text");
+    if (l->id) { gr_prop_set(P, GR_OBJ_LAYER, l, p, text ? text : L""); return; }
+    /* not in the production yet: no change to tell */
+    const size_t n = text ? wcslen(text) : 0;
+    free(l->text);
+    l->text = n ? (wchar_t*)malloc((n + 1) * sizeof(wchar_t)) : NULL;
+    if (l->text) wmemcpy(l->text, text, n + 1);
+}
+
+/* What it is and where it is can't come from an expression: only how it looks and what it says */
+static bool bindable(const char* prop) {
+    static const char* const kNo[] = { "name", "source", "kind", "parent", "origin" };
+    for (size_t i = 0; i < GR_COUNT(kNo); ++i) if (!strcmp(prop, kNo[i])) return false;
+    return gr_prop_find(GR_OBJ_LAYER, prop) != NULL;
+}
+
+bool gr_layer_bind(GrProduction* P, GrLayer* l, const char* prop, const wchar_t* expr) {
+    if (!bindable(prop)) { swprintf(P->error, 160, L"%hs can't be bound", prop); return false; }
+    size_t k = 0;
+    while (k < l->binds.count && strcmp(l->binds.items[k].prop, prop)) k++;
+    if (!expr || !expr[0]) {
+        if (k < l->binds.count) { gr_vec_remove(&l->binds, k); touch(P, GR_OBJ_LAYER, l->id); }
+        return true;
+    }
+    GrBind b;
+    memset(&b, 0, sizeof b);
+    strncpy(b.prop, prop, sizeof b.prop - 1);
+    wcsncpy(b.expr, expr, GR_COUNT(b.expr) - 1);
+    if (k < l->binds.count) l->binds.items[k] = b;
+    else if (!gr_vec_push(&l->binds, b)) { swprintf(P->error, 160, L"Out of memory"); return false; }
+    touch(P, GR_OBJ_LAYER, l->id);
+    return true;
+}
+
+const wchar_t* gr_layer_bound(const GrLayer* l, const char* prop) {
+    for (size_t k = 0; k < l->binds.count; ++k) if (!strcmp(l->binds.items[k].prop, prop)) return l->binds.items[k].expr;
+    return NULL;
+}
+
+/* ---- Parameters ---- */
+
+const wchar_t* gr_param_get(const GrParamList* l, const wchar_t* name) {
+    for (size_t k = 0; k < l->count; ++k) if (!wcscmp(l->items[k].name, name)) return l->items[k].def;
+    return NULL;
+}
+
+bool gr_param_set(GrProduction* P, GrObjType t, GrObjId id, GrParamList* l, const wchar_t* name, const wchar_t* value) {
+    if (!name || !name[0]) return false;
+    size_t k = 0;
+    while (k < l->count && wcscmp(l->items[k].name, name)) k++;
+    if (k == l->count) {
+        GrParam np;
+        memset(&np, 0, sizeof np);
+        wcsncpy(np.name, name, GR_COUNT(np.name) - 1);
+        if (!gr_vec_push(l, np)) { swprintf(P->error, 160, L"Out of memory"); return false; }
+    } else if (!wcsncmp(l->items[k].def, value ? value : L"", GR_COUNT(l->items[k].def) - 1)) return true;   /* nothing changes */
+    wcsncpy(l->items[k].def, value ? value : L"", GR_COUNT(l->items[k].def) - 1);
+    l->items[k].def[GR_COUNT(l->items[k].def) - 1] = 0;
+    touch(P, t, id);
+    return true;
+}
+
+void gr_param_remove(GrProduction* P, GrObjType t, GrObjId id, GrParamList* l, const wchar_t* name) {
+    for (size_t k = 0; k < l->count; ++k) if (!wcscmp(l->items[k].name, name)) { gr_vec_remove(l, k); touch(P, t, id); return; }
+}
+
+/* ---- Live and preparation ---------------------------------------------------------------------------- */
+
+static GrScene* draft_of(GrProduction* P, GrObjId scene) {
+    for (size_t i = 0; i < P->scenes.count; ++i) if (P->scenes.items[i].draft_of == scene) return &P->scenes.items[i];
+    return NULL;
+}
+
+/* dst (a draft) made the same as src (its scene): what the scene is, and copies of its layers */
+static void fill_draft(GrProduction* P, GrScene* d, const GrScene* src) {
+    free_layers(d);
+    d->guides.count = 0;
+    d->params.count = 0;
+    d->w = src->w; d->h = src->h; d->fps = src->fps; d->bg = src->bg; d->sample_rate = src->sample_rate;
+    copy_name(d->name, GR_COUNT(d->name), src->name);
+    copy_layers(P, d, src, true);
+    for (size_t i = 0; i < src->guides.count; ++i) gr_vec_push(&d->guides, src->guides.items[i]);
+    for (size_t i = 0; i < src->params.count; ++i) gr_vec_push(&d->params, src->params.items[i]);
+}
+
+GrScene* gr_scene_draft(GrProduction* P, GrObjId scene, bool make) {
+    GrScene* d = draft_of(P, scene);
+    if (d || !make) return d;
+    GrScene* live = gr_scene_get(P, scene);
+    if (!live || live->draft_of) return NULL;
+    const size_t at = (size_t)(live - P->scenes.items);
+    d = gr_scene_add(P, live->name, live->w, live->h, live->fps);
+    if (!d) return NULL;
+    d->draft_of = scene;
+    fill_draft(P, d, &P->scenes.items[at]);
+    stale(P);
+    touch(P, GR_OBJ_SCENE, d->id);
+    return d;
+}
+
+bool gr_scene_send(GrProduction* P, GrObjId scene) {
+    GrScene* d = draft_of(P, scene);
+    GrScene* live = gr_scene_get(P, scene);
+    if (!d || !live) return false;
+    /* The live layers rebuilt from the draft: each keeps its id where the draft's layer came from it, so
+       tasks, the selection and moves going on keep finding it; a new one gets an id the draft remembers */
+    GrLayer* nl = (GrLayer*)malloc((d->layers.count ? d->layers.count : 1) * sizeof *nl);
+    if (!nl) { swprintf(P->error, 160, L"Out of memory"); return false; }
+    for (size_t i = 0; i < d->layers.count; ++i) {
+        GrLayer* dl = &d->layers.items[i];
+        bool kept = dl->origin && gr_layer_get(live, dl->origin, NULL);
+        for (size_t k = 0; kept && k < i; ++k) kept = nl[k].id != dl->origin;      /* a draft layer copied twice: one keeps it */
+        if (!kept) dl->origin = new_id(P);
+        layer_clone(&nl[i], dl);
+        nl[i].id = dl->origin;
+        nl[i].origin = 0;
+    }
+    /* groups: from the draft's ids to the live ones */
+    remap_parents(nl, d->layers.items, d->layers.count);
+    free_layers(live);
+    live->layers.items = nl;
+    live->layers.count = live->layers.cap = d->layers.count;
+    live->w = d->w; live->h = d->h; live->fps = d->fps; live->bg = d->bg; live->sample_rate = d->sample_rate;
+    live->guides.count = 0;
+    for (size_t i = 0; i < d->guides.count; ++i) gr_vec_push(&live->guides, d->guides.items[i]);
+    live->params.count = 0;
+    for (size_t i = 0; i < d->params.count; ++i) gr_vec_push(&live->params, d->params.items[i]);
+    stale(P);
+    touch(P, GR_OBJ_SCENE, scene);
+    return true;
+}
+
+void gr_scene_discard(GrProduction* P, GrObjId scene) {
+    GrScene* d = draft_of(P, scene);
+    if (!d) return;
+    const size_t di = (size_t)(d - P->scenes.items);
+    GrScene* live = gr_scene_get(P, scene);
+    if (!live) return;
+    fill_draft(P, &P->scenes.items[di], live);
+    stale(P);
+    touch(P, GR_OBJ_SCENE, P->scenes.items[di].id);
+}
+
+/* The same layer, ids and their own memory aside (parents compared by the caller) */
+static bool layer_same(const GrLayer* a, const GrLayer* b) {
+    GrLayer x = *a, y = *b;
+    x.id = y.id = 0; x.origin = y.origin = 0; x.parent = y.parent = 0;
+    x.text = y.text = NULL;
+    memset(&x.pts, 0, sizeof x.pts); memset(&y.pts, 0, sizeof y.pts);
+    memset(&x.params, 0, sizeof x.params); memset(&y.params, 0, sizeof y.params);
+    memset(&x.binds, 0, sizeof x.binds); memset(&y.binds, 0, sizeof y.binds);
+    if (memcmp(&x, &y, sizeof x)) return false;
+    if (wcscmp(a->text ? a->text : L"", b->text ? b->text : L"")) return false;
+    if (a->pts.count != b->pts.count || (a->pts.count && memcmp(a->pts.items, b->pts.items, a->pts.count * sizeof *a->pts.items))) return false;
+    if (a->params.count != b->params.count || (a->params.count && memcmp(a->params.items, b->params.items, a->params.count * sizeof *a->params.items))) return false;
+    return a->binds.count == b->binds.count && (!a->binds.count || !memcmp(a->binds.items, b->binds.items, a->binds.count * sizeof *a->binds.items));
+}
+
+bool gr_scene_pending(GrProduction* P, GrObjId scene) {
+    GrScene* d = draft_of(P, scene);
+    GrScene* live = gr_scene_get(P, scene);
+    if (!d || !live) return false;
+    if (d->layers.count != live->layers.count || d->w != live->w || d->h != live->h || d->bg != live->bg ||
+        d->fps.num != live->fps.num || d->fps.den != live->fps.den || d->sample_rate != live->sample_rate ||
+        d->guides.count != live->guides.count || d->params.count != live->params.count) return true;
+    if (d->params.count && memcmp(d->params.items, live->params.items, d->params.count * sizeof(GrParam))) return true;
+    if (d->guides.count && memcmp(d->guides.items, live->guides.items, d->guides.count * sizeof(GrGuide))) return true;
+    for (size_t i = 0; i < d->layers.count; ++i) {
+        const GrLayer* a = &d->layers.items[i], *b = &live->layers.items[i];
+        if (a->origin != b->id || !layer_same(a, b)) return true;
+        /* the same group: the draft's parent came from the live one's */
+        const GrLayer* dp = a->parent ? gr_layer_get(d, a->parent, NULL) : NULL;
+        if ((dp ? dp->origin : 0) != b->parent) return true;
+    }
+    return false;
 }
 
 static GrLayer* layer_at(GrProduction* P, GrObjId id) {
@@ -951,6 +1511,24 @@ static void* object_named(GrProduction* P, const wchar_t* name, GrObjType* type)
 
 static bool start_run(GrProduction* P, GrObjId task, const wchar_t* const* args, int nargs, GrTime now, const GrRun* caller);
 
+/* A parameter set by a task: "+=n" / "-=n" move a number already there (a score goes up by one) */
+static bool set_param(GrProduction* P, GrObjType type, void* o, const wchar_t* name, const wchar_t* value) {
+    GrParamList* l = type == GR_OBJ_LAYER ? &((GrLayer*)o)->params : &((GrScene*)o)->params;
+    const GrObjId id = *(const GrObjId*)o;
+    if ((value[0] == L'+' || value[0] == L'-') && value[1] == L'=') {
+        const wchar_t* was = gr_param_get(l, name);
+        wchar_t* end = NULL;
+        const double n = was && was[0] ? wcstod(was, &end) : 0.0;
+        if (!was || !was[0] || (end && !*end)) {
+            wchar_t num[48];
+            const double d = wcstod(value + 2, NULL);
+            swprintf(num, 48, L"%g", value[0] == L'+' ? n + d : n - d);
+            return gr_param_set(P, type, id, l, name, num);
+        }
+    }
+    return gr_param_set(P, type, id, l, name, value);
+}
+
 /* One step; returns how long to wait before the next (0: go on), or -1 on an error (the run stops) */
 static GrTime do_step(GrProduction* P, const GrTask* t, const GrRun* r, const GrStep* st, GrTime now) {
     wchar_t target[96], value[160];
@@ -983,6 +1561,12 @@ static GrTime do_step(GrProduction* P, const GrTask* t, const GrRun* r, const Gr
         case GR_ACT_SET: {
             GrObjType type;
             void* o = object_named(P, target, &type);
+            /* A parameter of a group, a layer showing a scene, or a scene: param.<name> */
+            if (o && !strncmp(st->prop, "param.", 6) && (type == GR_OBJ_LAYER || type == GR_OBJ_SCENE)) {
+                wchar_t pn[32];
+                swprintf(pn, 32, L"%hs", st->prop + 6);
+                return set_param(P, type, o, pn, value) ? 0 : -1;
+            }
             const GrProp* p = o ? gr_prop_find(type, st->prop) : NULL;
             if (!p) { swprintf(P->error, 160, L"%ls: nothing called \"%ls\" with \"%hs\"", t->name, target, st->prop); return -1; }
             const bool number = p->type == GR_P_FLOAT || p->type == GR_P_INT;
@@ -1003,7 +1587,14 @@ static GrTime do_step(GrProduction* P, const GrTask* t, const GrRun* r, const Gr
         }
         case GR_ACT_FIELD: {
             GrSource* s = gr_src_find(P, target);
-            if (!s) { swprintf(P->error, 160, L"%ls: no title \"%ls\"", t->name, target); return -1; }
+            if (!s) {
+                /* Not a title: a parameter of a group or a scene by that name */
+                GrObjType type;
+                void* o = object_named(P, target, &type);
+                if (o && (type == GR_OBJ_LAYER || type == GR_OBJ_SCENE)) { wchar_t pn[32]; swprintf(pn, 32, L"%hs", st->prop); return set_param(P, type, o, pn, value) ? 0 : -1; }
+                swprintf(P->error, 160, L"%ls: no title \"%ls\"", t->name, target);
+                return -1;
+            }
             /* "+=n" / "-=n" on a number already there: a score goes up by one */
             if ((value[0] == L'+' || value[0] == L'-') && value[1] == L'=') {
                 const wchar_t* now = gr_src_field_get(s, st->prop);
@@ -1223,114 +1814,433 @@ void gr_prod_resolve(GrProduction* P) {
 #define FLATTEN_MIN_PX   0.25f
 #define FLATTEN_MIN_OPAC (1.0f / 1024.0f)
 
+/* Parameters in scope while flattening: from the innermost group out (docs/design.md, Lookup) */
+typedef struct Scope {
+    const GrParamList*  params;                 /* may be NULL */
+    const struct Scope* up;
+    int                 i, n;                   /* a repeat's copy and count */
+    bool                loop;
+} Scope;
+
+static bool scope_look(void* ctx, const wchar_t* name, int len, wchar_t* out, int cap) {
+    for (const Scope* s = (const Scope*)ctx; s; s = s->up) {
+        if (s->loop && len == 1 && (name[0] == L'i' || name[0] == L'n')) { swprintf(out, (size_t)cap, L"%d", name[0] == L'i' ? s->i : s->n); return true; }
+        for (size_t k = 0; s->params && k < s->params->count; ++k) {
+            const GrParam* p = &s->params->items[k];
+            if ((int)wcslen(p->name) == len && !wcsncmp(p->name, name, (size_t)len)) { swprintf(out, (size_t)cap, L"%ls", p->def); return true; }
+        }
+    }
+    return false;
+}
+
 typedef struct Flat {
     GrProduction* P;
     GrDrawList*   out;
     bool          plan;
     float         rw, rh, minpx;          /* the top canvas; the least size kept inside nested scenes */
-    size_t        max;                    /* items at most: the topmost are kept */
+    size_t        max, items;             /* items at most (the topmost are kept), and so far */
     bool          cut;                    /* some were left out for it */
+    const uint32_t* ident;                /* 0, 1, 2...: the order of a scene with no groups, as long as the longest */
 } Flat;
 
-static bool unseen(const GrDrawItem* it, float rw, float rh, bool plan, float minpx) {
+/* A scene's tree, worked out once each time the scene is flattened (tree_make): the top level is
+   list[0 .. start[0]), the children of the layer at index g list[start[g] .. start[g + 1]), each bottom to top */
+typedef struct Tree { uint32_t* start; uint32_t* list; } Tree;
+
+static bool tree_make(const GrScene* sc, Tree* t) {
+    const size_t n = sc->layers.count;
+    t->start = (uint32_t*)calloc(n + 3, sizeof(uint32_t));
+    t->list = (uint32_t*)malloc((n ? n : 1) * sizeof(uint32_t));
+    int32_t* pi = (int32_t*)malloc((n ? n : 1) * sizeof(int32_t));
+    if (!t->start || !t->list || !pi) { free(t->start); free(t->list); free(pi); return false; }
+    bool groups = false;
+    for (size_t i = 0; i < n; ++i) { pi[i] = -1; groups |= sc->layers.items[i].parent != 0; }
+    if (groups) {
+        /* a parent found by halves among the ids; one that isn't a group (a file edited by hand): the top level */
+        IdPair* m = (IdPair*)malloc(n * sizeof *m);
+        if (m) {
+            for (size_t i = 0; i < n; ++i) m[i] = (IdPair){ sc->layers.items[i].id, (GrObjId)i };
+            qsort(m, n, sizeof *m, cmp_pair);
+            for (size_t i = 0; i < n; ++i) {
+                const GrObjId par = sc->layers.items[i].parent;
+                if (!par) continue;
+                size_t lo = 0, hi = n;
+                while (lo < hi) { const size_t mid = (lo + hi) / 2; if (m[mid].from < par) lo = mid + 1; else hi = mid; }
+                if (lo < n && m[lo].from == par && sc->layers.items[m[lo].to].kind == GR_LK_GROUP && m[lo].to != i) pi[i] = (int32_t)m[lo].to;
+            }
+            free(m);
+        }
+    }
+    for (size_t i = 0; i < n; ++i) t->start[pi[i] + 2]++;
+    for (size_t g = 1; g < n + 2; ++g) t->start[g] += t->start[g - 1];
+    /* filled in list order, so each run stays bottom to top; start[] moves up by one run as it fills */
+    for (size_t i = 0; i < n; ++i) t->list[t->start[pi[i] + 1]++] = (uint32_t)i;
+    free(pi);
+    return true;
+}
+
+/* Colours as written: #RGB, #ARGB, #RRGGBB, #AARRGGBB */
+static uint32_t parse_color(const wchar_t* t) {
+    const wchar_t* h = t[0] == L'#' ? t + 1 : t;
+    size_t n = 0;
+    while (iswxdigit(h[n])) n++;
+    uint32_t v = (uint32_t)wcstoul(h, NULL, 16);
+    if (n == 3 || n == 4) {
+        uint32_t o = 0;
+        for (int k = (int)n - 1, sh = 0; k >= 0; --k, sh += 8) { const uint32_t d = (v >> ((n - 1 - (size_t)k) * 4)) & 15u; o |= (d * 17u) << sh; }
+        v = o;
+        if (n == 3) v |= 0xFF000000u;
+    } else if (n <= 6) v |= 0xFF000000u;
+    return v;
+}
+
+/* A bound value written into the copy being drawn: no change is told, nothing is saved */
+static void write_bound(Flat* f, GrLayer* l, const GrProp* p, const wchar_t* text) {
+    char* base = (char*)l + p->off;
+    switch (p->type) {
+        case GR_P_FLOAT: { double v = wcstod(text, NULL); if (p->lo < p->hi) v = GR_CLAMP(v, (double)p->lo, (double)p->hi); *(float*)base = (float)v; break; }
+        case GR_P_INT:   { double v = wcstod(text, NULL); if (p->lo < p->hi) v = GR_CLAMP(v, (double)p->lo, (double)p->hi); *(int32_t*)base = (int32_t)llround(v); break; }
+        case GR_P_BOOL:  { wchar_t* e; const double d = wcstod(text, &e); *(bool*)base = e != text ? d != 0.0 : (!_wcsicmp(text, L"true") || !_wcsicmp(text, L"on") || !_wcsicmp(text, L"yes")); break; }
+        case GR_P_COLOR: *(uint32_t*)base = parse_color(text); break;
+        case GR_P_ENUM:
+            for (int i = 0; i < p->count; ++i) { wchar_t w[32]; swprintf(w, 32, L"%hs", p->names[i]); if (!_wcsicmp(w, text)) { *(int32_t*)base = i; return; } }
+            if (iswdigit(text[0])) *(int32_t*)base = GR_CLAMP(_wtoi(text), 0, p->count - 1);
+            break;
+        case GR_P_TEXT: { const size_t cap = p->size / sizeof(wchar_t); wcsncpy((wchar_t*)base, text, cap - 1); ((wchar_t*)base)[cap - 1] = 0; break; }
+        case GR_P_STR: {
+            /* kept in the list; the pointer is set once the list stops growing (finish) */
+            const size_t at = f->out->texts.count, n = wcslen(text) + 1;
+            if (!gr_vec_reserve(&f->out->texts, at + n)) break;
+            wmemcpy(f->out->texts.items + at, text, n);
+            f->out->texts.count += n;
+            *(wchar_t**)base = (wchar_t*)(uintptr_t)(at + 1);      /* an offset, + 1 */
+            break;
+        }
+        default: break;
+    }
+}
+
+/* The layer as it is drawn: itself, or a copy in the list with its bound properties worked out in `scope`.
+   Returns its place among the copies, or -1 for itself. */
+static int32_t resolve(Flat* f, const GrLayer* l, const Scope* scope, const GrLayer** out) {
+    *out = l;
+    if (!l->binds.count) return -1;
+    if (!gr_vec_reserve(&f->out->looks, f->out->looks.count + 1)) return -1;
+    const int32_t at = (int32_t)f->out->looks.count++;
+    GrLayer* c = &f->out->looks.items[at];
+    *c = *l;                                            /* shallow: its memory stays the layer's */
+    if (c->text) c->text = NULL;                        /* never this layer's own pointer in a copy: see finish */
+    bool text_bound = false;
+    for (size_t k = 0; k < l->binds.count; ++k) {
+        const GrProp* p = gr_prop_find(GR_OBJ_LAYER, l->binds.items[k].prop);
+        if (!p) continue;
+        wchar_t v[512];
+        gr_expr_eval(l->binds.items[k].expr, scope_look, (void*)scope, v, 512, NULL);
+        write_bound(f, c, p, v);
+        text_bound |= p->type == GR_P_STR;
+    }
+    if (!text_bound && l->text) write_bound(f, c, gr_prop_find(GR_OBJ_LAYER, "text"), l->text);
+    *out = c;
+    return at;
+}
+
+/* M = a * b, each a 2x3 affine (m0 m1 | m2 m3 | m4 m5: columns) */
+static void mat_mul(const float* a, const float* b, float* o) {
+    float r[6];
+    r[0] = a[0] * b[0] + a[2] * b[1];       r[1] = a[1] * b[0] + a[3] * b[1];
+    r[2] = a[0] * b[2] + a[2] * b[3];       r[3] = a[1] * b[2] + a[3] * b[3];
+    r[4] = a[0] * b[4] + a[2] * b[5] + a[4]; r[5] = a[1] * b[4] + a[3] * b[5] + a[5];
+    memcpy(o, r, sizeof r);
+}
+/* A layer's own space into its parent's: moved to x, y and turned about its centre */
+static void layer_mat(const GrLayer* l, float* m) {
+    if (l->rot == 0.0f) { m[0] = 1; m[1] = 0; m[2] = 0; m[3] = 1; m[4] = l->x; m[5] = l->y; return; }
+    const float a = l->rot * 3.14159265f / 180.0f, c = cosf(a), s = sinf(a), hw = l->w * 0.5f, hh = l->h * 0.5f;
+    m[0] = c; m[1] = s; m[2] = -s; m[3] = c;
+    m[4] = l->x + hw - (c * hw - s * hh);
+    m[5] = l->y + hh - (s * hw + c * hh);
+}
+/* The box a matrix puts a w x h layer in, as the older fields have it: centre, size, turn */
+static void item_box(GrDrawItem* it) {
+    const float* m = it->m;
+    if (m[1] == 0.0f && m[2] == 0.0f && m[0] > 0.0f && m[3] > 0.0f) {          /* not turned: most layers */
+        it->w = it->lw * m[0]; it->h = it->lh * m[3]; it->x = m[4]; it->y = m[5]; it->rot = 0.0f;
+        return;
+    }
+    const float sx = sqrtf(m[0] * m[0] + m[1] * m[1]), sy = sqrtf(m[2] * m[2] + m[3] * m[3]);
+    const float cx = m[0] * it->lw * 0.5f + m[2] * it->lh * 0.5f + m[4], cy = m[1] * it->lw * 0.5f + m[3] * it->lh * 0.5f + m[5];
+    it->w = it->lw * sx; it->h = it->lh * sy;
+    it->x = cx - it->w * 0.5f; it->y = cy - it->h * 0.5f;
+    it->rot = atan2f(m[1], m[0]) * 180.0f / 3.14159265f;
+}
+
+static bool unseen(const GrDrawItem* it, float rw, float rh, bool plan, float minpx, float pad) {
     if (!plan && it->opacity < FLATTEN_MIN_OPAC) return true;
-    if (fmaxf(fabsf(it->w), fabsf(it->h)) < minpx) return true;
-    /* Off the top canvas: by a circle round its box, which any rotation stays inside */
-    const float r = 0.5f * sqrtf(it->w * it->w + it->h * it->h), cx = it->x + it->w * 0.5f, cy = it->y + it->h * 0.5f;
+    if (fmaxf(fabsf(it->w), fabsf(it->h)) + pad * 2.0f < minpx) return true;
+    /* Off the top canvas: by a circle round its box (and what its stroke and effects reach), which any rotation stays inside */
+    const float r = 0.5f * sqrtf(it->w * it->w + it->h * it->h) + pad, cx = it->x + it->w * 0.5f, cy = it->y + it->h * 0.5f;
     if (cx + r < 0.0f || cy + r < 0.0f || cx - r > rw || cy - r > rh) return !plan;
     if (it->clip_w > 0.0f && (it->clip_x + it->clip_w < 0.0f || it->clip_y + it->clip_h < 0.0f || it->clip_x > rw || it->clip_y > rh)) return !plan;
     return false;
 }
 
-/* `chain`: the scenes being flattened above this one. A scene on it is never entered again: a loop
-   made by a file edited by hand, or any way past the checks, can't recurse. rw x rh: the top canvas. */
-static void flatten(Flat* f, const GrScene* sc, const GrDrawItem* parent, float sx, float sy, int depth, const GrObjId* chain) {
+/* How far past its box an element can draw: its stroke, its shadows and glows */
+static float reach(const GrLayer* l) {
+    float p = 0.0f;
+    if (l->kind != GR_LK_SOURCE && l->stroke.paint.kind != GR_PAINT_NONE && l->stroke.align != GR_STROKE_INSIDE)
+        p = l->stroke.width * (l->stroke.align == GR_STROKE_OUTSIDE ? 1.0f : 0.5f) * (l->stroke.join == GR_JOIN_MITER ? l->stroke.miter : 1.0f);
+    float e = 0.0f;
+    for (int k = 0; k < GR_FX_KINDS; ++k) if (l->fx[k].on && (k == GR_FX_SHADOW || k == GR_FX_GLOW)) e = fmaxf(e, l->fx[k].distance + l->fx[k].size * 1.5f);
+    return p + e + l->blur * 1.5f;
+}
+
+/* Does a group have to be drawn apart and composed (rather than its content drawn straight)? */
+static bool isolates(const GrLayer* g) {
+    if (g->opacity < 1.0f || g->blend != GR_BLEND_NORMAL || g->clip_content || g->blur > 0.0f) return true;
+    for (int k = 0; k < GR_FX_KINDS; ++k) if (g->fx[k].on) return true;
+    return false;
+}
+
+static void push_item(Flat* f, const GrDrawItem* it, int32_t look) {
+    if (!gr_vec_reserve(f->out, f->out->count + 1)) return;
+    GrDrawItem* x = &f->out->items[f->out->count++];
+    *x = *it;
+    if (look >= 0) x->look = (const GrLayer*)(intptr_t)(-(intptr_t)look - 2);    /* a copy's place: finish_list makes it a pointer */
+}
+
+static void emit_mark(Flat* f, uint8_t op, uint8_t flags, const GrDrawItem* base, int32_t look) {
+    GrDrawItem m = *base;
+    m.op = op;
+    m.flags = flags;
+    push_item(f, &m, look);
+}
+
+typedef struct Ctx {                    /* where a scene's layers land */
+    const GrDrawItem* parent;           /* the nesting layer's box (a nested scene), or NULL at the top */
+    float m[6];                         /* the scene's canvas onto the top canvas */
+    float opacity;
+    float clip_x, clip_y, clip_w, clip_h;
+    uint8_t state;
+} Ctx;
+
+static void flatten_scene(Flat* f, const GrScene* sc, const Ctx* cx, const Scope* scope, int depth, const GrObjId* chain);
+
+
+static void flatten_layer(Flat* f, const GrScene* sc, const Tree* tr, const GrLayer* l, const Ctx* cx, const Scope* scope, int depth, const GrObjId* chain, uint8_t flags);
+
+/* A level of the tree, top to bottom (the list is turned round at the end), clipping sets found on the way.
+   ids: the level's layers (indices), bottom to top. */
+static void flatten_level(Flat* f, const GrScene* sc, const Tree* tr, const uint32_t* ids, size_t n, const Ctx* cx, const Scope* scope, int depth, const GrObjId* chain) {
+    for (size_t j = n; j-- > 0;) {
+        if (f->items >= f->max) { f->cut = true; break; }
+        const GrLayer* l = &sc->layers.items[ids[j]];
+        if (l->clipped) {
+            /* A clipping set: the clipped run down to its base, the base's opacity and blend over the whole */
+            size_t b = j;
+            while (b > 0 && sc->layers.items[ids[b - 1]].clipped) b--;
+            if (b == 0) { flatten_layer(f, sc, tr, l, cx, scope, depth, chain, 0); continue; }   /* no base under it: drawn as it is */
+            const GrLayer* base = &sc->layers.items[ids[b - 1]];
+            const bool shown = (base->visible && base->opacity > 0.0f) || f->plan;
+            if (shown) {
+                GrDrawItem mk;
+                memset(&mk, 0, sizeof mk);
+                const GrLayer* blook;
+                const int32_t bi = resolve(f, base, scope, &blook);
+                float lm[6];
+                layer_mat(blook, lm);
+                mat_mul(cx->m, lm, mk.m);
+                mk.layer = base->id; mk.scene = sc->id; mk.kind = (uint8_t)base->kind; mk.lw = blook->w; mk.lh = blook->h;
+                mk.opacity = blook->opacity * cx->opacity; mk.blend = blook->blend; mk.depth = depth; mk.look = blook;
+                item_box(&mk);
+                emit_mark(f, GR_OP_END, GR_ITEM_SET, &mk, bi);
+                for (size_t k = j + 1; k-- > b;) flatten_layer(f, sc, tr, &sc->layers.items[ids[k]], cx, scope, depth, chain, GR_ITEM_CLIPPED);
+                flatten_layer(f, sc, tr, base, cx, scope, depth, chain, GR_ITEM_BASE);
+                emit_mark(f, GR_OP_BEGIN, GR_ITEM_SET, &mk, bi);
+            }
+            j = b - 1;                              /* the base is done; the loop's step goes below it */
+            continue;
+        }
+        flatten_layer(f, sc, tr, l, cx, scope, depth, chain, 0);
+    }
+}
+
+static void flatten_layer(Flat* f, const GrScene* sc, const Tree* tr, const GrLayer* l, const Ctx* cx, const Scope* scope, int depth, const GrObjId* chain, uint8_t flags) {
     GrProduction* P = f->P;
     const bool plan = f->plan;
+    uint8_t state = cx->state;
+    /* Its own parameters come first for its own bindings (a group's repeat bound to its count) */
+    const Scope own = { &l->params, scope, 0, 0, false };
+    const GrLayer* look;
+    const int32_t li = l->binds.count ? resolve(f, l, l->params.count ? &own : scope, &look) : (look = l, -1);
+    if (!look->visible || (look->opacity <= 0.0f && !(flags & GR_ITEM_BASE))) { if (!plan) return; state |= GR_ITEM_HIDDEN; }
+    GrDrawItem it;
+    memset(&it, 0, sizeof it);
+    it.layer = l->id;
+    it.scene = sc->id;
+    it.depth = depth;
+    it.state = state;
+    it.kind = (uint8_t)l->kind;
+    it.flags = flags;
+    it.crop_l = look->crop_l; it.crop_t = look->crop_t; it.crop_r = look->crop_r; it.crop_b = look->crop_b;
+    it.blend = flags & GR_ITEM_BASE ? GR_BLEND_NORMAL : look->blend;
+    it.opacity = (flags & GR_ITEM_BASE ? 1.0f : look->opacity) * cx->opacity;
+    it.clip_x = cx->clip_x; it.clip_y = cx->clip_y; it.clip_w = cx->clip_w; it.clip_h = cx->clip_h;
+    it.lw = look->w; it.lh = look->h;
+    it.look = look;
+    float lm[6];
+    layer_mat(look, lm);
+    mat_mul(cx->m, lm, it.m);
+    item_box(&it);
+    /* (a group's content can reach past its frame, unless the frame clips it) */
+    if (depth > 0 && (l->kind != GR_LK_GROUP || look->clip_content) &&
+        unseen(&it, f->rw, f->rh, plan, f->minpx, 0.0f) && unseen(&it, f->rw, f->rh, plan, f->minpx, reach(look))) return;
+
+    if (l->kind == GR_LK_GROUP) {
+        /* Its content in its own space; drawn apart when it has to be composed as one */
+        /* (copies may move as more are made: what is needed is read now) */
+        const bool apart = isolates(look);
+        const bool frame = look->fill.kind != GR_PAINT_NONE || look->stroke.paint.kind != GR_PAINT_NONE || plan;
+        const float rdx = look->repeat_dx, rdy = look->repeat_dy;
+        const int reps = GR_CLAMP(look->repeat, 0, 1000);
+        if (apart) emit_mark(f, GR_OP_END, 0, &it, li);
+        Ctx in = *cx;
+        memcpy(in.m, it.m, sizeof in.m);
+        in.opacity = apart ? 1.0f : it.opacity;
+        in.state = state;
+        const size_t gi = (size_t)(l - sc->layers.items);
+        const uint32_t* kids = tr->list + tr->start[gi];
+        const size_t n = tr->start[gi + 1] - tr->start[gi];
+        /* Copies top to bottom: the last drawn on top */
+        for (int r = reps; r-- > 0 && n;) {
+            if (f->items >= f->max) { f->cut = true; break; }
+            const Scope loop = { NULL, l->params.count ? &own : scope, r, reps, true };
+            Ctx cr = in;
+            const float tm[6] = { 1, 0, 0, 1, rdx * (float)r, rdy * (float)r };
+            mat_mul(in.m, tm, cr.m);
+            flatten_level(f, sc, tr, kids, n, &cr, reps > 1 ? &loop : (l->params.count ? &own : scope), depth, chain);
+        }
+        if (frame && f->items < f->max) {
+            GrDrawItem fr = it;
+            fr.flags = (uint8_t)(flags | GR_ITEM_FRAME);
+            fr.opacity = apart ? 1.0f : it.opacity;
+            fr.blend = apart ? GR_BLEND_NORMAL : it.blend;
+            push_item(f, &fr, li);
+            f->items++;
+        }
+        if (apart) emit_mark(f, GR_OP_BEGIN, 0, &it, li);
+        return;
+    }
+    if (l->kind != GR_LK_SOURCE) { push_item(f, &it, li); f->items++; return; }
+
+    /* A source */
+    const GrSource* s = gr_src_live(P, l->source);
+    if (!s) return;
+    if (!present(P, s)) { if (!plan || s->kind == GR_SRC_SCENE) return; it.state |= GR_ITEM_MISSING; }
+    if ((s->kind == GR_SRC_DEVICE || s->kind == GR_SRC_FILE) && !s->w && !s->h && s->channels) return;    /* sound only: nothing to draw */
+    it.source = s->id;
+    if (s->kind == GR_SRC_SCENE) {
+        const GrScene* in = gr_scene_get(P, s->scene);
+        if (!in || depth >= 16) return;
+        for (int k = 0; k <= depth; ++k) if (chain[k] == in->id) return;   /* a loop past every check: never entered */
+        /* The nested canvas fills the layer, less its crop, which becomes a clip */
+        const float cw = fmaxf(1e-6f, 1.0f - it.crop_l - it.crop_r), ch = fmaxf(1e-6f, 1.0f - it.crop_t - it.crop_b);
+        const float ksx = look->w / (in->w * cw), ksy = look->h / (in->h * ch);
+        Ctx c2;
+        memset(&c2, 0, sizeof c2);
+        const float sm[6] = { ksx, 0, 0, ksy, -it.crop_l * in->w * ksx, -it.crop_t * in->h * ksy };
+        mat_mul(it.m, sm, c2.m);
+        c2.opacity = it.opacity;
+        c2.state = it.state;
+        c2.parent = &it;
+        float clx = it.x, cly = it.y, clw = it.w, clh = it.h;
+        if (it.clip_w > 0.0f) {
+            const float x0 = fmaxf(clx, it.clip_x), y0 = fmaxf(cly, it.clip_y);
+            const float x1 = fminf(clx + clw, it.clip_x + it.clip_w), y1 = fminf(cly + clh, it.clip_y + it.clip_h);
+            clx = x0; cly = y0; clw = fmaxf(0.0f, x1 - x0); clh = fmaxf(0.0f, y1 - y0);
+            if (clw <= 0.0f || clh <= 0.0f) return;
+        }
+        c2.clip_x = clx; c2.clip_y = cly; c2.clip_w = clw; c2.clip_h = clh;
+        /* Its parameters: the values this layer gives first, then the scene's own, then ours */
+        const Scope defaults = { &in->params, scope, 0, 0, false };
+        const Scope given = { &l->params, &defaults, 0, 0, false };
+        flatten_scene(f, in, &c2, &given, depth + 1, chain);
+        return;
+    }
+    push_item(f, &it, li);
+    f->items++;
+}
+
+/* `chain`: the scenes being flattened above this one. A scene on it is never entered again: a loop
+   made by a file edited by hand, or any way past the checks, can't recurse. */
+static void flatten_scene(Flat* f, const GrScene* sc, const Ctx* cx, const Scope* scope, int depth, const GrObjId* chain) {
     if (depth > 16) return;
     GrObjId path[18];
     for (int k = 0; k < depth; ++k) path[k] = chain[k];
     path[depth] = sc->id;
-    /* Top to bottom (the list is turned round at the end): past the limit, what is left out is underneath */
-    for (size_t j = sc->layers.count; j-- > 0;) {
-        if (f->out->count >= f->max) { f->cut = true; return; }
-        const GrLayer* l = &sc->layers.items[j];
-        uint8_t state = parent ? parent->state : 0;
-        if (!l->visible || l->opacity <= 0.0f) { if (!plan) continue; state |= GR_ITEM_HIDDEN; }
-        const GrSource* s = gr_src_live(P, l->source);
-        if (!s) continue;
-        if (!present(P, s)) { if (!plan || s->kind == GR_SRC_SCENE) continue; state |= GR_ITEM_MISSING; }
-        if ((s->kind == GR_SRC_DEVICE || s->kind == GR_SRC_FILE) && !s->w && !s->h && s->channels) continue;    /* sound only: nothing to draw */
-        GrDrawItem it;
-        memset(&it, 0, sizeof it);
-        it.source = s->id;
-        it.layer = l->id;
-        it.scene = sc->id;
-        it.depth = depth;
-        it.state = state;
-        it.crop_l = l->crop_l; it.crop_t = l->crop_t; it.crop_r = l->crop_r; it.crop_b = l->crop_b;
-        it.blend = l->blend;
-        it.rot = l->rot;
-        it.opacity = l->opacity;
-        if (!parent) {
-            it.x = l->x; it.y = l->y; it.w = l->w; it.h = l->h;
-        } else {
-            /* Into the parent layer's box: scaled, then turned about its centre */
-            float cx = parent->x + (l->x + l->w * 0.5f) * sx, cy = parent->y + (l->y + l->h * 0.5f) * sy;
-            if (parent->rot != 0.0f) {
-                const float a = parent->rot * 3.14159265f / 180.0f, pcx = parent->x + parent->w * 0.5f, pcy = parent->y + parent->h * 0.5f;
-                const float dx = cx - pcx, dy = cy - pcy;
-                cx = pcx + dx * cosf(a) - dy * sinf(a);
-                cy = pcy + dx * sinf(a) + dy * cosf(a);
-            }
-            it.w = l->w * sx; it.h = l->h * sy;
-            it.x = cx - it.w * 0.5f; it.y = cy - it.h * 0.5f;
-            it.rot += parent->rot;
-            it.opacity *= parent->opacity;
-            it.clip_x = parent->clip_x; it.clip_y = parent->clip_y; it.clip_w = parent->clip_w; it.clip_h = parent->clip_h;
-            if (unseen(&it, f->rw, f->rh, plan, f->minpx)) continue;
-        }
-        if (s->kind == GR_SRC_SCENE) {
-            const GrScene* in = gr_scene_get(P, s->scene);
-            if (!in) continue;
-            bool loop = false;
-            for (int k = 0; k <= depth && !loop; ++k) loop = path[k] == in->id;
-            if (loop) continue;
-            /* The nested scene's canvas fills the layer, less its crop, which becomes a clip */
-            GrDrawItem box = it;
-            const float cw = fmaxf(1e-6f, 1.0f - it.crop_l - it.crop_r), ch = fmaxf(1e-6f, 1.0f - it.crop_t - it.crop_b);
-            const float ksx = it.w / (in->w * cw), ksy = it.h / (in->h * ch);
-            box.x = it.x - it.crop_l * in->w * ksx;
-            box.y = it.y - it.crop_t * in->h * ksy;
-            box.w = in->w * ksx;
-            box.h = in->h * ksy;
-            float clx = it.x, cly = it.y, clw = it.w, clh = it.h;
-            if (it.clip_w > 0.0f) {
-                const float x0 = fmaxf(clx, it.clip_x), y0 = fmaxf(cly, it.clip_y);
-                const float x1 = fminf(clx + clw, it.clip_x + it.clip_w), y1 = fminf(cly + clh, it.clip_y + it.clip_h);
-                clx = x0; cly = y0; clw = fmaxf(0.0f, x1 - x0); clh = fmaxf(0.0f, y1 - y0);
-                if (clw <= 0.0f || clh <= 0.0f) continue;
-            }
-            box.clip_x = clx; box.clip_y = cly; box.clip_w = clw; box.clip_h = clh;
-            flatten(f, in, &box, ksx, ksy, depth + 1, path);
-            continue;
-        }
-        gr_vec_push(f->out, it);
+    bool groups = false;
+    for (size_t i = 0; i < sc->layers.count && !groups; ++i) groups = sc->layers.items[i].parent != 0;
+    if (!groups && f->ident) { const Tree flat = { NULL, NULL }; flatten_level(f, sc, &flat, f->ident, sc->layers.count, cx, scope, depth, path); return; }
+    Tree tr;
+    if (!tree_make(sc, &tr)) return;
+    flatten_level(f, sc, &tr, tr.list, tr.start[0], cx, scope, depth, path);
+    free(tr.start);
+    free(tr.list);
+}
+
+void gr_drawlist_free(GrDrawList* l) { gr_vec_free(l); gr_vec_free(&l->looks); gr_vec_free(&l->texts); }
+
+/* Once the list stops growing: items point at their copies, copies at their texts */
+static void finish_list(GrDrawList* out) {
+    for (size_t i = 0; i < out->looks.count; ++i) {
+        GrLayer* c = &out->looks.items[i];
+        const uintptr_t t = (uintptr_t)c->text;
+        c->text = t ? out->texts.items + (t - 1) : NULL;
+    }
+    for (size_t i = 0; i < out->count; ++i) {
+        const intptr_t v = (intptr_t)out->items[i].look;
+        if (v <= -2) out->items[i].look = &out->looks.items[-v - 2];
     }
 }
 
 size_t gr_scene_flatten_at(GrProduction* P, GrObjId scene, GrDrawList* out, bool plan, float min_px, size_t max_items, bool* cut) {
     gr_vec_clear(out);
+    gr_vec_clear(&out->looks);
+    gr_vec_clear(&out->texts);
     const GrScene* sc = gr_scene_get(P, scene);
-    Flat f = { P, out, plan, sc ? (float)sc->w : 0.0f, sc ? (float)sc->h : 0.0f, fmaxf(min_px, FLATTEN_MIN_PX), max_items ? GR_MIN(max_items, (size_t)FLATTEN_MAX) : FLATTEN_MAX, false };
-    if (sc) flatten(&f, sc, NULL, 1.0f, 1.0f, 0, NULL);
-    for (size_t i = 0, k = out->count; i < k / 2; ++i) { const GrDrawItem x = out->items[i]; out->items[i] = out->items[k - 1 - i]; out->items[k - 1 - i] = x; }   /* bottom to top */
+    Flat f;
+    memset(&f, 0, sizeof f);
+    f.P = P; f.out = out; f.plan = plan;
+    f.rw = sc ? (float)sc->w : 0.0f; f.rh = sc ? (float)sc->h : 0.0f;
+    f.minpx = fmaxf(min_px, FLATTEN_MIN_PX);
+    f.max = max_items ? GR_MIN(max_items, (size_t)FLATTEN_MAX) : FLATTEN_MAX;
+    if (sc) {
+        Ctx cx;
+        memset(&cx, 0, sizeof cx);
+        cx.m[0] = cx.m[3] = 1.0f;
+        cx.opacity = 1.0f;
+        const Scope root = { &sc->params, NULL, 0, 0, false };
+        /* kept between calls (the production lives on one thread): grown to the longest scene */
+        static uint32_t* ident;
+        static size_t ident_n;
+        size_t most = 0;
+        for (size_t i = 0; i < P->scenes.count; ++i) most = GR_MAX(most, P->scenes.items[i].layers.count);
+        if (most > ident_n) {
+            uint32_t* q = (uint32_t*)realloc(ident, most * sizeof(uint32_t));
+            if (q) { for (size_t i = ident_n; i < most; ++i) q[i] = (uint32_t)i; ident = q; ident_n = most; }
+        }
+        f.ident = most <= ident_n ? ident : NULL;
+        flatten_scene(&f, sc, &cx, &root, 0, NULL);
+    }
+    /* bottom to top: turned round (marks were made with the order they will have: a group's END first) */
+    for (size_t i = 0, k = out->count; i < k / 2; ++i) { const GrDrawItem x = out->items[i]; out->items[i] = out->items[k - 1 - i]; out->items[k - 1 - i] = x; }
+    finish_list(out);
     if (cut) *cut = f.cut;
     return out->count;
 }
 
 size_t gr_scene_flatten(GrProduction* P, GrObjId scene, GrDrawList* out) { return gr_scene_flatten_at(P, scene, out, false, FLATTEN_MIN_PX, 0, NULL); }
 size_t gr_scene_plan(GrProduction* P, GrObjId scene, GrDrawList* out)    { return gr_scene_flatten_at(P, scene, out, true, FLATTEN_MIN_PX, 0, NULL); }
+
 
 /* ---- Latency ------------------------------------------------------------------------------------- */
 
@@ -1472,10 +2382,16 @@ static void out_props(Out* o, const char* indent, GrObjType t, const void* obj) 
     int n;
     const GrProp* p = gr_props(t, &n);
     static GrStripParams fx0;
+    static GrLayer l0;
     static bool have0;
-    if (!have0) { gr_strip_defaults(&fx0); have0 = true; }
+    if (!have0) { gr_strip_defaults(&fx0); gr_layer_defaults(&l0); have0 = true; }
     for (int i = 0; i < n; ++i) {
         const char* base = (const char*)obj + p[i].off;
+        /* A layer's properties only where they differ from a new layer's (an element has dozens) */
+        if (t == GR_OBJ_LAYER) {
+            if (p[i].type == GR_P_STR) { const wchar_t* s = *(wchar_t* const*)base; if (!s || !s[0]) continue; }
+            else if (!memcmp(base, (const char*)&l0 + p[i].off, p[i].size)) continue;
+        }
         /* A source's sound settings only where they differ from a new source's: the file stays readable */
         if (t == GR_OBJ_SOURCE && p[i].name[0] == 'f' && !strncmp(p[i].name, "fx.", 3) &&
             !memcmp(base, (const char*)&fx0 + (p[i].off - offsetof(GrSource, fx)), p[i].size)) continue;
@@ -1489,6 +2405,7 @@ static void out_props(Out* o, const char* indent, GrObjType t, const void* obj) 
         out_mem(o, " = ", 3);
         switch (p[i].type) {
             case GR_P_TEXT:  out_text(o, (const wchar_t*)base); break;
+            case GR_P_STR:   out_text(o, *(wchar_t* const*)base ? *(wchar_t* const*)base : L""); break;
             case GR_P_FLOAT: out_num(o, *(const float*)base, true); break;
             case GR_P_BOOL:  out_str(o, *(const bool*)base ? "true" : "false"); break;
             case GR_P_COLOR: out_chr(o, '#'); out_hex8(o, *(const uint32_t*)base); break;
@@ -1499,6 +2416,12 @@ static void out_props(Out* o, const char* indent, GrObjType t, const void* obj) 
             default:         out_i64(o, *(const int32_t*)base); break;
         }
         out_chr(o, '\n');
+    }
+}
+
+static void out_params(Out* o, const char* indent, const GrParamList* l) {
+    for (size_t k = 0; k < l->count; ++k) {
+        out_str(o, indent); out_str(o, "param = "); out_text(o, l->items[k].name); out_chr(o, '\t'); out_text(o, l->items[k].def); out_chr(o, '\n');
     }
 }
 
@@ -1531,9 +2454,27 @@ char* gr_prod_text(GrProduction* P, size_t* len) {
         out_head(&o, "", "scene", sc->id);
         out_props(&o, "  ", GR_OBJ_SCENE, sc);
         for (size_t k = 0; k < sc->guides.count; ++k) { char g[48]; snprintf(g, sizeof g, "  guide = %c %g\n", sc->guides.items[k].vertical ? 'v' : 'h', sc->guides.items[k].at); out_str(&o, g); }
+        out_params(&o, "  ", &sc->params);
         for (size_t k = 0; k < sc->layers.count; ++k) {
-            out_head(&o, "  ", "layer", sc->layers.items[k].id);
-            out_props(&o, "    ", GR_OBJ_LAYER, &sc->layers.items[k]);
+            const GrLayer* l = &sc->layers.items[k];
+            out_head(&o, "  ", "layer", l->id);
+            out_props(&o, "    ", GR_OBJ_LAYER, l);
+            out_params(&o, "    ", &l->params);
+            for (size_t q = 0; q < l->binds.count; ++q) {
+                wchar_t pr[32];
+                for (int c = 0; c < 32; ++c) pr[c] = (wchar_t)(unsigned char)l->binds.items[q].prop[c];
+                pr[31] = 0;
+                out_str(&o, "    bind = "); out_text(&o, pr); out_chr(&o, '\t'); out_text(&o, l->binds.items[q].expr); out_chr(&o, '\n');
+            }
+            /* a path: its points, x y, the handles in and out, and what each does */
+            for (size_t q = 0; q < l->pts.count; ++q) {
+                const GrPathPt* pt = &l->pts.items[q];
+                out_str(&o, "    point = ");
+                out_num(&o, pt->x, true); out_chr(&o, ' '); out_num(&o, pt->y, true); out_chr(&o, ' ');
+                out_num(&o, pt->ix, true); out_chr(&o, ' '); out_num(&o, pt->iy, true); out_chr(&o, ' ');
+                out_num(&o, pt->ox, true); out_chr(&o, ' '); out_num(&o, pt->oy, true); out_chr(&o, ' ');
+                out_u64(&o, pt->flags); out_chr(&o, '\n');
+            }
             out_str(&o, "  end\n");
         }
         out_str(&o, "end\n");
@@ -1648,6 +2589,17 @@ static void load_prop(GrProduction* P, GrObjType t, void* obj, const GrProp* p, 
             r->den = *end == '/' ? (uint32_t)strtoul(end + 1, NULL, 10) : 1u;
             break;
         }
+        case GR_P_STR: {
+            /* any length: as long as the line */
+            const size_t n = strlen(val) + 1;
+            wchar_t* w = (wchar_t*)malloc(n * sizeof(wchar_t));
+            if (!w) break;
+            get_text(val, w, (int)n);
+            free(*(wchar_t**)base);
+            *(wchar_t**)base = w[0] ? w : NULL;
+            if (!w[0]) free(w);
+            break;
+        }
         case GR_P_ENUM: {
             size_t n = 0;
             while (val[n] && val[n] != '\r' && val[n] != '\n') n++;
@@ -1715,7 +2667,7 @@ bool gr_prod_load(GrProduction* P, const wchar_t* path) {
             sc->id = id; cur = GR_OBJ_SCENE; ci = P->scenes.count - 1; next[cur] = 0;
         } else if (cur == GR_OBJ_SCENE && head(s, "layer", 5, &id)) {
             GrLayer l;
-            memset(&l, 0, sizeof l);
+            gr_layer_defaults(&l);              /* what isn't written is as a new layer has it */
             l.id = id;
             if (!gr_vec_push(&P->scenes.items[ci].layers, l)) { ok = false; break; }
             in_layer = true;
@@ -1766,6 +2718,28 @@ bool gr_prod_load(GrProduction* P, const wchar_t* path) {
             } else if (t == GR_OBJ_SOURCE && !strcmp(s, "mark")) {
                 const GrTime m = (GrTime)_strtoi64(val, NULL, 10);
                 gr_vec_push(&((GrSource*)obj)->marks, m);
+            } else if ((t == GR_OBJ_LAYER || t == GR_OBJ_SCENE) && !strcmp(s, "param")) {
+                char* parts[2] = { val, NULL };
+                const int np = split_tabs(val, parts, 2);
+                GrParam pm;
+                memset(&pm, 0, sizeof pm);
+                get_text(parts[0], pm.name, 32);
+                if (np > 1) get_text(parts[1], pm.def, 96);
+                gr_vec_push(t == GR_OBJ_LAYER ? &((GrLayer*)obj)->params : &((GrScene*)obj)->params, pm);
+            } else if (t == GR_OBJ_LAYER && !strcmp(s, "bind")) {
+                char* parts[2] = { val, NULL };
+                if (split_tabs(val, parts, 2) < 2) continue;
+                GrBind b;
+                memset(&b, 0, sizeof b);
+                strncpy(b.prop, parts[0], sizeof b.prop - 1);
+                get_text(parts[1], b.expr, (int)GR_COUNT(b.expr));
+                gr_vec_push(&((GrLayer*)obj)->binds, b);
+            } else if (t == GR_OBJ_LAYER && !strcmp(s, "point")) {
+                GrPathPt pt;
+                char* e = val;
+                pt.x = strtof(e, &e); pt.y = strtof(e, &e); pt.ix = strtof(e, &e); pt.iy = strtof(e, &e);
+                pt.ox = strtof(e, &e); pt.oy = strtof(e, &e); pt.flags = (uint32_t)strtoul(e, &e, 10);
+                gr_vec_push(&((GrLayer*)obj)->pts, pt);
             } else if (t == GR_OBJ_TASK && !strcmp(s, "param")) {
                 char* parts[2] = { val, NULL };
                 const int np = split_tabs(val, parts, 2);

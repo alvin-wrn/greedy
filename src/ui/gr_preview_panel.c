@@ -868,7 +868,7 @@ void gr_preview_panel_destroy(GrPanel* p) {
     gr_event_unsubscribe(v->sub);
     gr_event_unsubscribe(v->sub_meter);
     gr_event_unsubscribe(v->sub_studio);
-    gr_vec_free(&v->scratch);
+    gr_drawlist_free(&v->scratch);
     gr_gradeui_destroy(v->grade);
     if (v->watching) gr_preview_watch(false);
     if (v->bus_watch) gr_buses_watch(false);

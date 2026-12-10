@@ -239,7 +239,7 @@ void gr_sound_stop(void) {
     gr_event_unsubscribe(S.later_sub);
     gr_mixio_free(S.io);
     gr_mix_free(S.mix);
-    gr_vec_free(&S.items);
+    gr_drawlist_free(&S.items);
     memset(&S, 0, sizeof S);
 }
 

@@ -1049,7 +1049,7 @@ void gr_composer_panel_destroy(GrPanel* p) {
     Comp* v = comp_of(p);
     gr_event_unsubscribe(v->sub_studio);
     gr_event_unsubscribe(v->sub_sel);
-    gr_vec_free(&v->scratch);
+    gr_drawlist_free(&v->scratch);
     gr_popup_free(&v->pop);
     gr_panel_free(p);
     free(v);

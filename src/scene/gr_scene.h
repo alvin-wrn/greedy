@@ -49,7 +49,12 @@ typedef enum GrSrcKind {
 } GrSrcKind;
 
 typedef enum GrTitleKind { GR_TITLE_LOWER_THIRD, GR_TITLE_FULL, GR_TITLE_TICKER, GR_TITLE_SCORE, GR_TITLE_CLOCK, GR_TITLE_BUG, GR_TITLE_KINDS } GrTitleKind;
-typedef enum GrBlend { GR_BLEND_NORMAL, GR_BLEND_ADD, GR_BLEND_MULTIPLY, GR_BLEND_SCREEN, GR_BLEND_LUMA_KEY, GR_BLEND_CHROMA_KEY, GR_BLEND_KINDS } GrBlend;
+/* Saved by name: new modes go anywhere in the list */
+typedef enum GrBlend {
+    GR_BLEND_NORMAL, GR_BLEND_ADD, GR_BLEND_MULTIPLY, GR_BLEND_SCREEN, GR_BLEND_OVERLAY, GR_BLEND_SOFT_LIGHT, GR_BLEND_HARD_LIGHT,
+    GR_BLEND_DARKEN, GR_BLEND_LIGHTEN, GR_BLEND_DODGE, GR_BLEND_BURN, GR_BLEND_DIFFERENCE, GR_BLEND_EXCLUSION,
+    GR_BLEND_HUE, GR_BLEND_SATURATION, GR_BLEND_COLOR, GR_BLEND_LUMINOSITY, GR_BLEND_LUMA_KEY, GR_BLEND_CHROMA_KEY, GR_BLEND_KINDS
+} GrBlend;
 typedef enum GrTransKind { GR_TRANS_CUT, GR_TRANS_MIX, GR_TRANS_DIP, GR_TRANS_WIPE, GR_TRANS_PUSH, GR_TRANS_STINGER, GR_TRANS_KINDS } GrTransKind;
 
 typedef struct GrField { char key[24]; wchar_t value[128]; } GrField;      /* a title's text, by name */
@@ -92,22 +97,82 @@ typedef struct GrSource {
     bool        mix_afv;                        /* audio follows video: on air as much as it shows in the programme */
 } GrSource;
 
+/* ---- Design elements (docs/design.md) ---- */
+/* What a layer is: a source, as layers always were, or an element Greedy draws itself */
+typedef enum GrLayerKind { GR_LK_SOURCE, GR_LK_RECT, GR_LK_ELLIPSE, GR_LK_POLYGON, GR_LK_STAR, GR_LK_PATH, GR_LK_TEXT, GR_LK_GROUP, GR_LK_KINDS } GrLayerKind;
+enum { GR_STOPS = 8 };
+typedef enum GrPaintKind { GR_PAINT_NONE, GR_PAINT_SOLID, GR_PAINT_LINEAR, GR_PAINT_RADIAL, GR_PAINT_ANGULAR, GR_PAINT_DIAMOND, GR_PAINT_KINDS } GrPaintKind;
+typedef struct GrStop { float at; GrColor color; } GrStop;             /* at: 0..1 along the gradient */
+typedef struct GrPaint {
+    int32_t kind;                               /* GrPaintKind */
+    GrColor color;                              /* solid */
+    float   angle;                              /* degrees: a linear gradient's direction, an angular one's start */
+    float   cx, cy;                             /* the centre, 0..1 of the box (radial, angular, diamond) */
+    float   scale;                              /* 1: the gradient spans the box (corner to corner for radial) */
+    int32_t stops;                              /* in use, 2..GR_STOPS, in order of at */
+    GrStop  stop[GR_STOPS];
+} GrPaint;
+typedef enum GrStrokeAlign { GR_STROKE_INSIDE, GR_STROKE_CENTER, GR_STROKE_OUTSIDE, GR_STROKE_ALIGNS } GrStrokeAlign;
+typedef enum GrJoin { GR_JOIN_MITER, GR_JOIN_ROUND, GR_JOIN_BEVEL, GR_JOINS } GrJoin;
+typedef enum GrCap { GR_CAP_BUTT, GR_CAP_ROUND, GR_CAP_SQUARE, GR_CAPS } GrCap;
+typedef struct GrStroke { GrPaint paint; float width; int32_t align, join, cap; float miter, dash, gap; } GrStroke;
+/* Layer styles, each from the layer's own coverage (the raw chain): drop shadow, inner shadow, outer and inner glow */
+typedef enum GrFxKind { GR_FX_SHADOW, GR_FX_INNER_SHADOW, GR_FX_GLOW, GR_FX_INNER_GLOW, GR_FX_KINDS } GrFxKind;
+typedef struct GrEffect { bool on; GrColor color; float opacity; int32_t blend; float angle, distance, size, spread; } GrEffect;
+/* A path's point: where it is (0..1 of the box) and its handles, relative to it */
+typedef struct GrPathPt { float x, y, ix, iy, ox, oy; uint32_t flags; } GrPathPt;
+enum { GR_PT_MOVE = 1, GR_PT_CLOSE = 2, GR_PT_SMOOTH = 4 };    /* starts a figure; closes it after this point; handles kept in line */
+typedef enum GrTextAlign { GR_TEXT_LEFT, GR_TEXT_CENTER, GR_TEXT_RIGHT, GR_TEXT_ALIGNS } GrTextAlign;
+typedef enum GrTextVAlign { GR_TEXT_TOP, GR_TEXT_MIDDLE, GR_TEXT_BOTTOM, GR_TEXT_VALIGNS } GrTextVAlign;
+typedef enum GrTextFit { GR_FIT_NONE, GR_FIT_SHRINK, GR_FITS } GrTextFit;
+/* A property whose value comes from an expression (scene/gr_expr) over the parameters in scope */
+typedef struct GrBind { char prop[32]; wchar_t expr[120]; } GrBind;
+typedef struct GrParam { wchar_t name[32]; wchar_t def[96]; } GrParam;   /* a task's; a group's or a scene's: def is its value */
+typedef GR_VEC(GrParam) GrParamList;
+
 typedef struct GrLayer {
+    /* What flattening reads of every layer comes first, together: a few cache lines a layer */
     GrObjId  id, source;
-    wchar_t  name[64];
-    float    x, y, w, h;                        /* on the scene's canvas, in its pixels */
+    int32_t  kind;                              /* GrLayerKind */
+    GrObjId  parent;                            /* the group it is in; 0: the scene */
+    GrObjId  origin;                            /* a draft's layer: the live layer it prepares (0: new) */
+    bool     clipped;                           /* shown only where its base (the unclipped sibling below) is */
+    bool     visible, locked;
+    float    x, y, w, h;                        /* on the scene's canvas (a group's content: in the group's space) */
     float    rot;                               /* degrees, about its centre */
     float    crop_l, crop_t, crop_r, crop_b;    /* of the source, 0..1 each */
     float    opacity;
     GrBlend  blend;
+    /* Kept apart: a path's points, a group's (or a nested scene's given) parameters, bound properties */
+    GR_VEC(GrPathPt) pts;
+    GrParamList      params;
+    GR_VEC(GrBind)   binds;
+    wchar_t  name[64];
     GrColor  key_color;                         /* chroma key */
     float    key_tol;                           /* key tolerance 0..1 */
-    bool     visible, locked;
     float    gain_db, pan;                      /* its sound */
     bool     mute;
     float    delay_ms;                          /* held back on purpose, on top of compensation */
     uint32_t sync;                              /* layers sharing a sync group (not 0) leave together */
     float    in_ms, out_ms;                     /* how long it takes to come in and go out */
+    /* Elements: paint, shape, effects */
+    GrPaint  fill;
+    GrStroke stroke;
+    float    radius[4];                         /* a rectangle's corners: top left, top right, bottom right, bottom left */
+    int32_t  sides;                             /* a polygon's sides, a star's points */
+    float    inner;                             /* a star's inner radius, 0..1 of the outer */
+    GrEffect fx[GR_FX_KINDS];
+    float    blur;                              /* the whole layer blurred, pixels */
+    /* Text */
+    wchar_t* text;                              /* any length (NULL: none) */
+    wchar_t  font[48];
+    float    font_size, line, tracking;         /* px; line height in sizes; letter spacing in thousandths of a size */
+    int32_t  weight, align, valign, fit;
+    bool     italic, upper;
+    /* Groups: a frame for what is in them */
+    bool     clip_content;
+    int32_t  repeat;                            /* the content drawn this many times ... */
+    float    repeat_dx, repeat_dy;              /* ... each copy moved this much in the group's space */
 } GrLayer;
 
 typedef struct GrGuide { bool vertical; float at; } GrGuide;   /* a guide line across a scene's canvas, in its pixels */
@@ -121,6 +186,8 @@ typedef struct GrScene {
     uint32_t sample_rate;
     GR_VEC(GrLayer) layers;                     /* bottom to top */
     GR_VEC(GrGuide) guides;                     /* where layers snap to, set on the rulers */
+    GrParamList     params;                     /* what a layer showing it can give values for */
+    GrObjId  draft_of;                          /* a draft: the scene it prepares, never on air (docs/design.md) */
 } GrScene;
 
 typedef struct GrBank {
@@ -163,12 +230,11 @@ typedef struct GrStep {
 } GrStep;
 float     gr_ease(GrEase e, float t);           /* 0..1 to 0..1 */
 extern const char* const gr_ease_names[GR_EASES];
-typedef struct GrParam { wchar_t name[32]; wchar_t def[96]; } GrParam;
 
 typedef struct GrTask {
     GrObjId id;
     wchar_t name[64];
-    GR_VEC(GrParam) params;
+    GrParamList     params;
     GR_VEC(GrStep)  steps;
 } GrTask;
 
@@ -255,6 +321,46 @@ GrLayer*  gr_layer_add(GrProduction* P, GrScene* sc, GrObjId source);
 GrLayer*  gr_layer_get(GrScene* sc, GrObjId id, size_t* index);
 void      gr_layer_remove(GrProduction* P, GrScene* sc, GrObjId id);
 void      gr_layer_move(GrProduction* P, GrScene* sc, GrObjId id, int to);     /* to a place, bottom 0 */
+/* ---- Elements (docs/design.md) ---- */
+/* Starting values every layer has (a source's too), so files only keep what differs */
+void      gr_layer_defaults(GrLayer* l);
+/* A new element (not a source) on top of a group's content (parent 0: the scene's), at x, y, w, h in the
+   group's space, named after its kind ("Rectangle 2"). The pointer lasts until the next layer is added or removed. */
+GrLayer*  gr_layer_add_kind(GrProduction* P, GrScene* sc, GrLayerKind kind, GrObjId parent, float x, float y, float w, float h);
+/* Into a group (0: the scene), just above sibling `above` (0: on top of them); false: not a group of this
+   scene, or a group into itself */
+bool      gr_layer_place(GrProduction* P, GrScene* sc, GrObjId id, GrObjId parent, GrObjId above);
+/* The layers given, put in a new group standing where the topmost of them was; NULL: nothing to group */
+GrLayer*  gr_layer_group(GrProduction* P, GrScene* sc, const GrObjId* ids, size_t n);
+/* Its content back where the group stood, the group gone */
+void      gr_layer_ungroup(GrProduction* P, GrScene* sc, GrObjId group);
+/* A copy above it (a group with all it holds); returns the copy */
+GrLayer*  gr_layer_duplicate(GrProduction* P, GrScene* sc, GrObjId id);
+bool      gr_layer_in(GrScene* sc, GrObjId id, GrObjId group);   /* is it inside the group, at any depth */
+void      gr_layer_set_text(GrProduction* P, GrLayer* l, const wchar_t* text);
+/* A property drawn from an expression (scene/gr_expr); NULL or empty: its own value again. False: a property
+   that can't be bound (what it is, where it is, its source) */
+bool      gr_layer_bind(GrProduction* P, GrLayer* l, const char* prop, const wchar_t* expr);
+const wchar_t* gr_layer_bound(const GrLayer* l, const char* prop);   /* NULL: not bound */
+/* Parameters of a group, a layer showing a scene, or a scene: set (added if new), removed */
+const wchar_t* gr_param_get(const GrParamList* l, const wchar_t* name);   /* NULL: none */
+bool      gr_param_set(GrProduction* P, GrObjType t, GrObjId id, GrParamList* l, const wchar_t* name, const wchar_t* value);
+void      gr_param_remove(GrProduction* P, GrObjType t, GrObjId id, GrParamList* l, const wchar_t* name);
+extern const char* const gr_layer_kind_names[GR_LK_KINDS];
+extern const wchar_t* const gr_layer_kind_labels[GR_LK_KINDS];     /* "Rectangle"... */
+extern const char* const gr_blend_names[GR_BLEND_KINDS];
+
+/* ---- Live and preparation (docs/design.md) ---- */
+/* The scene's draft, made as a copy of it when asked (NULL: none, or no memory) */
+GrScene*  gr_scene_draft(GrProduction* P, GrObjId scene, bool make);
+/* The draft's content into the scene, in one change; its layers keep their ids. False: no draft */
+bool      gr_scene_send(GrProduction* P, GrObjId scene);
+/* The draft made a copy of the scene again */
+void      gr_scene_discard(GrProduction* P, GrObjId scene);
+/* Does the draft differ from the scene? */
+bool      gr_scene_pending(GrProduction* P, GrObjId scene);
+static inline bool gr_scene_listed(const GrScene* sc) { return !sc->draft_of; }
+
 /* "Scene/Layer", or "Layer" in the scenes on air and in preview first, then the rest */
 GrLayer*  gr_layer_find(GrProduction* P, const wchar_t* path, GrScene** scene);
 
@@ -287,7 +393,7 @@ bool      gr_step_parse(const wchar_t* text, GrStep* out);
 bool      gr_task_run(GrProduction* P, GrObjId task, const wchar_t* const* args, int nargs, GrTime now);
 
 /* ---- Properties, by name ---- */
-typedef enum GrPropType { GR_P_FLOAT, GR_P_INT, GR_P_BOOL, GR_P_COLOR, GR_P_TEXT, GR_P_ENUM, GR_P_ID, GR_P_RATE, GR_P_TIME } GrPropType;
+typedef enum GrPropType { GR_P_FLOAT, GR_P_INT, GR_P_BOOL, GR_P_COLOR, GR_P_TEXT, GR_P_ENUM, GR_P_ID, GR_P_RATE, GR_P_TIME, GR_P_STR /* wchar_t*, any length */ } GrPropType;
 typedef struct GrProp {
     const char*        name;
     GrPropType         type;
@@ -324,9 +430,29 @@ typedef struct GrDrawItem {
     float    clip_x, clip_y, clip_w, clip_h;    /* nested: the part of the top canvas it may cover (w 0: all) */
     int      depth;                             /* 0: a layer of the top scene */
     uint8_t  state;                             /* gr_scene_plan only: GR_ITEM_HIDDEN, GR_ITEM_MISSING */
+    /* Elements, groups and clipping (docs/design.md) */
+    uint8_t  op;                                /* GR_OP_ITEM; GR_OP_BEGIN .. GR_OP_END: drawn apart, then composed */
+    uint8_t  kind;                              /* GrLayerKind */
+    uint8_t  flags;                             /* GR_ITEM_SET, GR_ITEM_CLIPPED, GR_ITEM_BASE, GR_ITEM_FRAME */
+    float    m[6];                              /* the layer's own space (0..lw, 0..lh) onto the top canvas:
+                                                   x' = m0 x + m2 y + m4, y' = m1 x + m3 y + m5 */
+    float    lw, lh;                            /* its own size */
+    const GrLayer* look;                        /* the layer as drawn: itself, or a copy with its bound values
+                                                   (kept with the list, until it is flattened again) */
 } GrDrawItem;
 enum { GR_ITEM_HIDDEN = 1, GR_ITEM_MISSING = 2 };
-typedef GR_VEC(GrDrawItem) GrDrawList;
+enum { GR_OP_ITEM, GR_OP_BEGIN, GR_OP_END };
+/* BEGIN/END of a clipping set (its base's opacity and blend apply to it all); an item drawn only where
+   the set already has coverage; a set's base (drawn plainly: the set takes its opacity and blend); a
+   group's own frame (its fill and stroke) */
+enum { GR_ITEM_SET = 1, GR_ITEM_CLIPPED = 2, GR_ITEM_BASE = 4, GR_ITEM_FRAME = 8 };
+typedef struct GrDrawList {
+    GrDrawItem* items;
+    size_t      count, cap;
+    GR_VEC(GrLayer) looks;                      /* bound or repeated layers as drawn (their memory is the layer's) */
+    GR_VEC(wchar_t) texts;                      /* texts made by expressions, for those */
+} GrDrawList;
+void      gr_drawlist_free(GrDrawList* l);
 typedef GR_VEC(GrTime) GrTimeList;
 /* What a scene shows, bottom to top, into out (grown as needed); returns how many. Hidden layers and
    sources missing with no spare are left out. */
