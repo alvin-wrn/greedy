@@ -74,7 +74,7 @@ It grew out of [RATA](https://github.com/alvin-wrn/rata), my audiovisual playgro
 - **Tasks** are built and run in their own window (see Tasks below). Properties still shows a selected task's parameters and steps as editable lines, and **Run now** with arguments separated by `;`.
 - **Properties edits all of it:** a selected layer shows every property of the layer and of its source, each with the control it needs (numbers scrubbed by dragging, Shift finer, Ctrl coarser, the wheel steps them, a click types; switches; segmented choices; colours with their swatch; a source named instead of numbered). A task shows its parameters and its steps as editable lines (`action | target | property | value`), added and removed in place.
 
-Not yet: the pictures and sound themselves. In the Preview, devices and files are labelled slates and only mattes and titles are drawn; the GPU compositor and the mixer that take every layer's real signal are the next step.
+Not yet: the pictures themselves. In the Preview, devices and files are labelled slates and only mattes and titles are drawn; the GPU compositor that takes every layer's real signal is the next step. The sound is already mixed: see [Mixer](#mixer).
 
 ## Tasks
 
@@ -127,7 +127,7 @@ Nothing is captured or decoded while the Preview isn't on screen (audio files de
 
 ## Sound processing
 
-`src/dsp`, written from scratch, for broadcast and post work: float32, any rate from 8 to 384 kHz, up to 8 channels, blocks of 1 to 4 096 samples. While processing nothing allocates, locks or calls the system; settings change from any thread and glide without clicks. Checked by `build\gr_dsptest.exe` (75 checks) with these results:
+`src/dsp`, written from scratch, for broadcast and post work: float32, any rate from 8 to 384 kHz, up to 8 channels, blocks of 1 to 4 096 samples. While processing nothing allocates, locks or calls the system; settings change from any thread and glide without clicks. Checked by `build\gr_dsptest.exe` (79 checks, with the variable-ratio converter the mixer uses) with these results:
 
 - **Parametric EQ**, 8 bands: bell, shelves, low and high cut at 12/24/48 dB/oct, notch and band-pass. The bands are designed against the analog prototype, so they keep their shape up to Nyquist: a 16 kHz bell at 48 kHz is 12.000 dB at its centre, and across bells from 1 to 18 kHz the worst error is 0.61 dB, against 5.76 dB for the usual bilinear design. Cuts land exactly at −3.01 dB at their corner.
 - **Compressor:** threshold, ratio, soft knee, attack and release, programme-dependent auto release, auto makeup, peak or RMS detection, stereo link, up to 20 ms of look-ahead, and a sidechain with a high-pass so bass doesn't pump it. Its static curve matches theory to 0.00 dB.
@@ -156,7 +156,39 @@ Nothing is captured or decoded while the Preview isn't on screen (audio files de
 - **When narrow**, the meters move under the controls; tabs that don't fit go into a menu.
 - **The measuring** (`media/gr_fxmon`, outside the window) runs the source's strip on what the Preview has received. A check with a −6 dBFS tone and +12 dB of trim reads −6.02 dBFS and −6.01 LUFS in, and −1.00 dBTP out with 6.98 dB of limiting.
 
-Not yet: **the processed sound is measured, not heard.** Greedy has no mixer yet to play the sources through their strips. Until it does, Audio Processing shows what the strip would do; it doesn't change what anyone hears.
+What the window changes is heard through the [Mixer](#mixer).
+
+## Mixer
+
+Every sound source of the production (microphones, inputs, what an output or an app plays, and sound files) gets a channel, and each channel runs through its own strip from Audio Processing. Window menu, Ctrl+Shift+X.
+
+**The engine** (`engine/gr_mixer`, no UI, checked by `build\gr_mixtest.exe`, 34 checks):
+- **Each card on its own clock.** A source's card never runs at exactly the output's rate. The mixer measures each one's real rate from the timestamps of what it delivers, over up to 16 s, and resamples it by that much with a variable-ratio converter (`dsp/gr_asrc`, 1 024 phases), plus a gentle pull that keeps its queue at its target. Measured over 120 s, simulated cards:
+
+  | Card | Steered to | Faults after start | THD+N |
+  |---|---|---|---|
+  | 48 kHz, +200 ppm, bursts of 480 | +200 ppm | 0 | −105.1 dB |
+  | 48 kHz, −300 ppm, bursts of 441 | −300 ppm | 0 | −104.8 dB |
+  | 44.1 kHz, +150 ppm | +150 ppm | 0 | −106.5 dB |
+  | 96 kHz, −1 000 ppm | −1 000 ppm | 0 | −111.8 dB |
+
+- **Per channel:** strip → alignment → fader, pan and mute. Every channel is delayed to the slowest strip's latency, so sounds that meet stay in line (two copies of one sine sum to exactly −3.010 dB). Mono pans at constant power, stereo balances, and 5.1 or 7.1 fold down to stereo at ITU levels. Every change glides over its block: a fader thrown and then muted moves no sample faster than the sine itself.
+- **Audio follows video.** A channel is heard as much as its source shows in the programme scene, faded with the transitions. A sound file that comes on air starts from the top. Turn it off for a channel that should always be in the mix.
+- **Solo** listens before the fader on the monitor; the programme goes on as it is.
+- **Master:** programme fader, a true-peak safety limiter (−1.00 dBTP while taking 8.9 dB in the test) and EBU R128 loudness.
+- **A card that disappears** leaves silence, and the channel comes back by itself when it returns.
+- **Cost:** 64 stereo channels, a third at 44.1 kHz, take 8.2% of each block's time with nothing on and 22.7% with every strip stage on, shared among the cores. The window shows the delay from input to output: 15 ms in the app with no strip stage on.
+
+**Devices** (`engine/gr_mixio`, checked by `build\gr_mixiotest.exe`, 8 checks): the programme goes to one output, event-driven, and that output's clock drives the mixer. With no output chosen it keeps time on its own (2.000 s of sound made in 2.008 s). The monitor can be any other output, on its own clock. Inputs are captured with their timestamps; files are decoded and played from memory (a 44.1 kHz test file plays at its own level and speed).
+
+**The window:**
+- **A strip per channel:** name and state (time for files), pan, M(ute), S(olo), AFV, FX (opens its Audio Processing), ▶ for files, meters and fader. A tally on top shows when it is on air.
+- **The master:** programme out and monitor out, monitor level and DIM, programme meters with the limiter's reduction, programme fader, momentary, short-term and integrated loudness and true peak (click I to reset), the limiter's ceiling, and what the mixer costs.
+- **In a short dock** the buttons stack beside the fader and the master sits beside the strips; when there is height, the master stacks and the faders get a scale. Strips that don't fit scroll sideways.
+- **Saved with the production:** each source's fader, pan, mute and AFV (`mix.fader`...), which tasks can set like any property. The outputs and monitor level are the machine's settings.
+- It is redrawn only while something moves.
+
+Not yet: the sound of video files, and capture through Greedy's ASIO buses. Heard output was not checked in tests, which never open a real output; choose one in the Mixer's Programme out to listen.
 
 
 ## The core
@@ -306,13 +338,13 @@ src/
   io/     live device, loopback, screen, window and camera detection
   media/  the file tree behind the Media Browser, the Preview's sources (screens, windows, cameras, video, image and audio files, audio and its waveform history), colour analysis and scopes, the sound processing's monitor
   asio/   Greedy's buses: the driver DLL, the bus service, the sample-rate converter
-  engine/ the latency solver
-  dsp/    sound processing: EQ, compressor, gate/expander/ducker, true-peak limiter, noise reduction, loudness meters, the channel strip
-  scene/  the production (sources, scenes, layers, banks, tasks, its file), the studio that runs it, grades and their editing, layouts, timeline editing
-  ui/     theme, icons, widgets, tooltips, popups, title bar, menus, docked panels, status bar, the browsers', Preview's, Properties', Scene Composer's, Tasks', Video Processing's, Audio Processing's and monitor's views, scenes drawn, the bus wiring
+  engine/ the latency solver, the mixer and its devices
+  dsp/    sound processing: variable-ratio converter, EQ, compressor, gate/expander/ducker, true-peak limiter, noise reduction, loudness meters, the channel strip
+  scene/  the production (sources, scenes, layers, banks, tasks, its file), the studio that runs it, the sound service that feeds the mixer, grades and their editing, layouts, timeline editing
+  ui/     theme, icons, widgets, tooltips, popups, title bar, menus, docked panels, status bar, the browsers', Preview's, Properties', Scene Composer's, Tasks', Video Processing's, Audio Processing's, Mixer's and monitor's views, scenes drawn, the bus wiring
   app/    start-up, the frameless window, floating panel windows, the loop
 res/      manifest and resources
-tools/    gr_mkicon: builds greedy.ico from the logo with the app's own rasteriser; benches and checks (buses, latency, productions)
+tools/    gr_mkicon: builds greedy.ico from the logo with the app's own rasteriser; benches and checks (buses, latency, productions, sound processing, mixer, mixer devices)
 assets/   logo and screenshot
 ```
 

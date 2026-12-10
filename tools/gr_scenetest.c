@@ -200,6 +200,9 @@ static void studio(void) {
           gr_prop_set(&P, GR_OBJ_SOURCE, snd, gr_prop_find(GR_OBJ_SOURCE, "fx.gate.threshold"), L"-=5"),
           "sound settings set by name, relative ones too");
     CHECK(snd->fx.comp_on && snd->fx.eq[2].gain_db == -4.5f && snd->fx.nr_preset == GR_NR_HVAC && snd->fx.gate_threshold_db == -55.0f, "landing in the strip's settings");
+    CHECK(snd->mix_afv && snd->mix_fader == 0.0f && gr_prop_set(&P, GR_OBJ_SOURCE, snd, gr_prop_find(GR_OBJ_SOURCE, "mix.fader"), L"-6.5") &&
+          gr_prop_set(&P, GR_OBJ_SOURCE, snd, gr_prop_find(GR_OBJ_SOURCE, "mix.afv"), L"false") && snd->mix_fader == -6.5f && !snd->mix_afv,
+          "its place in the mix: following the programme at first, set by name");
 
     /* Saving and loading, byte for byte */
     wchar_t a[MAX_PATH], bb[MAX_PATH];
@@ -223,12 +226,13 @@ static void studio(void) {
         const GrSource* qm = gr_src_get(&Q, mic_id);
         CHECK(qm && qm->fx.comp_on && qm->fx.eq[2].gain_db == -4.5f && qm->fx.nr_preset == GR_NR_HVAC && qm->fx.gate_threshold_db == -55.0f &&
               !qm->fx.lim_on && qm->fx.lim_ceiling_dbtp == -1.0f, "sound settings come back; the rest stays at a new source's");
+        CHECK(qm && qm->mix_fader == -6.5f && !qm->mix_afv && qm->mix_pan == 0.0f && !qm->mix_mute, "and its place in the mix");
         FILE* fs = _wfopen(a, L"rb");
-        int fx_lines = 0;
+        int fx_lines = 0, mix_lines = 0;
         char line[512];
-        while (fs && fgets(line, sizeof line, fs)) if (strstr(line, " fx.")) fx_lines++;
+        while (fs && fgets(line, sizeof line, fs)) { if (strstr(line, " fx.")) fx_lines++; if (strstr(line, " mix.")) mix_lines++; }
         if (fs) fclose(fs);
-        CHECK(fx_lines == 4, "only the four sound settings changed are written");
+        CHECK(fx_lines == 4 && mix_lines == 2, "only the sound settings changed are written");
     }
     CHECK(Q.tasks.count == P.tasks.count && Q.scenes.count == P.scenes.count && Q.next_id == P.next_id, "everything came back");
     const GrTask* qg = gr_task_find(&Q, L"Goal");

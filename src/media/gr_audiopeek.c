@@ -31,6 +31,7 @@ struct GrPeek {
     size_t               conv_cap;
     int64_t              t0, pushed;         /* the clock and what was added: silence fills what didn't come */
     double               freq;
+    bool                 loopback;
     wchar_t              format[64];
 };
 
@@ -153,6 +154,7 @@ GrPeek* gr_peek_open(GrResKind kind, const wchar_t* key, uint32_t pid, const wch
         wf = mix;
         if (kind != GR_RES_AUDIO_IN) flags = AUDCLNT_STREAMFLAGS_LOOPBACK;    /* what the device plays */
     }
+    p->loopback = flags == AUDCLNT_STREAMFLAGS_LOOPBACK;
     if (SUCCEEDED(hr) && !read_format(p, wf)) hr = E_FAIL;
     /* Shared, a fifth of a second of room: read every 10 ms or so */
     if (SUCCEEDED(hr)) hr = p->client->lpVtbl->Initialize(p->client, AUDCLNT_SHAREMODE_SHARED, flags, 2000000, 0, wf, NULL);
@@ -230,6 +232,37 @@ int gr_peek_pump(GrPeek* p, GrScope* s) {
     }
     return added;
 }
+
+int gr_peek_read(GrPeek* p, GrPeekSink sink, void* ctx) {
+    const int n = gr_peek_channels(p);
+    int added = 0;
+    for (;;) {
+        BYTE* data = NULL;
+        UINT32 frames = 0;
+        DWORD flags = 0;
+        UINT64 pos = 0, qpc = 0;
+        const HRESULT hr = p->cap->lpVtbl->GetBuffer(p->cap, &data, &frames, &flags, &pos, &qpc);
+        if (hr == AUDCLNT_S_BUFFER_EMPTY) break;
+        if (FAILED(hr)) return -1;
+        const bool gap = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
+        if (flags & AUDCLNT_BUFFERFLAGS_SILENT) sink(ctx, NULL, (int)frames, (uint64_t)qpc, gap);
+        else {
+            if (p->conv_cap < (size_t)frames * (size_t)n) {
+                float* c = (float*)realloc(p->conv, (size_t)frames * (size_t)n * sizeof(float));
+                if (!c) { p->cap->lpVtbl->ReleaseBuffer(p->cap, frames); return -1; }
+                p->conv = c;
+                p->conv_cap = (size_t)frames * (size_t)n;
+            }
+            convert(p, data, frames, p->conv);
+            sink(ctx, p->conv, (int)frames, (uint64_t)qpc, gap);
+        }
+        p->cap->lpVtbl->ReleaseBuffer(p->cap, frames);
+        added += (int)frames;
+    }
+    return added;
+}
+
+bool gr_peek_is_loopback(const GrPeek* p) { return p->loopback; }
 
 void gr_peek_close(GrPeek* p) {
     if (!p) return;

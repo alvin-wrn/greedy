@@ -86,6 +86,10 @@ typedef struct GrSource {
     GrCurve*    curves;                         /* GR_CURVES of them, made when one is first edited (NULL: all neutral) */
     /* Its sound's processing (dsp/gr_strip): properties named fx.*, saved only where they differ from the start */
     GrStripParams fx;
+    /* In the mixer (engine/gr_mixer): properties named mix.*, saved only where they differ from the start */
+    float       mix_fader, mix_pan;             /* dB (<= -90: closed); -1 left .. +1 right */
+    bool        mix_mute;
+    bool        mix_afv;                        /* audio follows video: on air as much as it shows in the programme */
 } GrSource;
 
 typedef struct GrLayer {

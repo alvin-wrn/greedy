@@ -46,8 +46,14 @@ rem The grade pass on the card against the same grade in memory, and its timings
 gcc %CFLAGS% -o build\gr_gradetest.exe tools\gr_gradetest.c src\gfx\gr_gradepass.c src\gfx\gr_shader.c src\gfx\gr_device.c src\scene\gr_grade.c !BASESRC! -ld3d11 -ldxgi -ldxguid -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
 echo build\gr_gradetest.exe
 rem The audio processors' checks against theory and their timings (tools\gr_dsptest.c)
-gcc %CFLAGS% -o build\gr_dsptest.exe tools\gr_dsptest.c src\dsp\gr_dsp.c src\dsp\gr_fft.c src\dsp\gr_eq.c src\dsp\gr_dyn.c src\dsp\gr_limiter.c src\dsp\gr_loudness.c src\dsp\gr_denoise.c src\dsp\gr_strip.c src\media\gr_scope.c src\media\gr_fxmon.c src\base\gr_clock.c || exit /b 1
+gcc %CFLAGS% -o build\gr_dsptest.exe tools\gr_dsptest.c src\dsp\gr_dsp.c src\dsp\gr_fft.c src\dsp\gr_eq.c src\dsp\gr_dyn.c src\dsp\gr_limiter.c src\dsp\gr_loudness.c src\dsp\gr_denoise.c src\dsp\gr_strip.c src\dsp\gr_asrc.c src\media\gr_scope.c src\media\gr_fxmon.c src\base\gr_clock.c || exit /b 1
 echo build\gr_dsptest.exe
+rem The mixer's checks with every clock simulated, no audio device, and its timings (tools\gr_mixtest.c)
+gcc %CFLAGS% -o build\gr_mixtest.exe tools\gr_mixtest.c src\engine\gr_mixer.c src\dsp\gr_dsp.c src\dsp\gr_fft.c src\dsp\gr_eq.c src\dsp\gr_dyn.c src\dsp\gr_limiter.c src\dsp\gr_loudness.c src\dsp\gr_denoise.c src\dsp\gr_strip.c src\dsp\gr_asrc.c src\base\gr_clock.c src\base\gr_mclock.c || exit /b 1
+echo build\gr_mixtest.exe
+rem The mixer's device engine with no device opened: its own clock, a sound file in (tools\gr_mixiotest.c)
+gcc %CFLAGS% -o build\gr_mixiotest.exe tools\gr_mixiotest.c src\engine\gr_mixio.c src\engine\gr_mixer.c src\media\gr_audiopeek.c src\media\gr_audiofile.c src\media\gr_scope.c src\dsp\gr_dsp.c src\dsp\gr_fft.c src\dsp\gr_eq.c src\dsp\gr_dyn.c src\dsp\gr_limiter.c src\dsp\gr_loudness.c src\dsp\gr_denoise.c src\dsp\gr_strip.c src\dsp\gr_asrc.c !BASESRC! -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion -lmfplat -lmfreadwrite -lmfuuid || exit /b 1
+echo build\gr_mixiotest.exe
 where i686-w64-mingw32-gcc >nul 2>nul || (echo i686-w64-mingw32-gcc not found: no 32-bit driver & exit /b 0)
 i686-w64-mingw32-gcc -std=c99 -O2 -march=pentium4 -msse2 -mfpmath=sse -Wall -Wextra -Isrc %DEFS% -shared -o bin\GreedyAsio32.dll %DRVSRC% %DRVLIBS% || exit /b 1
 echo bin\GreedyAsio32.dll

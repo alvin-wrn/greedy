@@ -4,6 +4,7 @@
 #include "media/gr_preview.h"
 #include "scene/gr_gradeedit.h"
 #include "scene/gr_studio.h"
+#include "scene/gr_sound.h"
 #include "ui/gr_controls.h"
 #include "ui/gr_popup.h"
 #include "ui/gr_widgets.h"
@@ -737,7 +738,11 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
     if (!inside) return;
     if (id == HIT_ON) set_bool(v, "fx.on", !params(v).on);
     else if (id == HIT_RESET) gr_fxmon_reset(v->mon);
-    else if (id == HIT_LEARN) gr_fxmon_learn(v->mon, 3.0f);
+    else if (id == HIT_LEARN) {
+        gr_fxmon_learn(v->mon, 3.0f);
+        const GrSource* s = source(v, false);                       /* and the mixer's channel, which is what is heard */
+        if (s) gr_sound_learn(s->id, 3.0f);
+    }
     gr_panel_damage_all(p);
 }
 

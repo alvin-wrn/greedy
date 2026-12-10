@@ -49,6 +49,9 @@ static const GrProp kSrcProps[] = {
     P_(GrSource, grade.gamma, GR_P_FLOAT, 0.1f, 10), P_(GrSource, grade.out_black, GR_P_FLOAT, 0, 1), P_(GrSource, grade.out_white, GR_P_FLOAT, 0, 1),
     P_(GrSource, grade.saturation, GR_P_FLOAT, 0, 4), P_(GrSource, grade.wb_r, GR_P_FLOAT, 0.125f, 8), P_(GrSource, grade.wb_g, GR_P_FLOAT, 0.125f, 8),
     P_(GrSource, grade.wb_b, GR_P_FLOAT, 0.125f, 8),
+    /* In the mixer */
+    PN(GrSource, "mix.fader", mix_fader, GR_P_FLOAT, -90, 12), PN(GrSource, "mix.pan", mix_pan, GR_P_FLOAT, -1, 1),
+    PN(GrSource, "mix.mute", mix_mute, GR_P_BOOL, 0, 0), PN(GrSource, "mix.afv", mix_afv, GR_P_BOOL, 0, 0),
     /* Sound processing: the channel strip, stage by stage */
     PN(GrSource, "fx.on", fx.on, GR_P_BOOL, 0, 0), PN(GrSource, "fx.trim", fx.trim_db, GR_P_FLOAT, -24, 24),
     PN(GrSource, "fx.nr.on", fx.nr_on, GR_P_BOOL, 0, 0), PNE(GrSource, "fx.nr.mode", fx.nr_mode, gr_nr_mode_names, 3),
@@ -410,6 +413,7 @@ GrSource* gr_src_add(GrProduction* P, GrSrcKind kind, const wchar_t* name) {
     s.fps = (GrRate){ 0, 1 };
     gr_levels_default(&s.grade);
     gr_strip_defaults(&s.fx);
+    s.mix_afv = true;
     if (!gr_vec_push(&P->sources, s)) { swprintf(P->error, 160, L"Out of memory"); return NULL; }
     added(P, s.id, GR_OBJ_SOURCE, (uint32_t)(P->sources.count - 1), 0, 0, s.name);
     touch(P, GR_OBJ_SOURCE, s.id);
@@ -1331,6 +1335,11 @@ static void out_props(Out* o, const char* indent, GrObjType t, const void* obj) 
         /* A source's sound settings only where they differ from a new source's: the file stays readable */
         if (t == GR_OBJ_SOURCE && p[i].name[0] == 'f' && !strncmp(p[i].name, "fx.", 3) &&
             !memcmp(base, (const char*)&fx0 + (p[i].off - offsetof(GrSource, fx)), p[i].size)) continue;
+        if (t == GR_OBJ_SOURCE && p[i].name[0] == 'm' && !strncmp(p[i].name, "mix.", 4)) {
+            const GrSource* s = (const GrSource*)obj;
+            if ((p[i].off == offsetof(GrSource, mix_fader) && s->mix_fader == 0.0f) || (p[i].off == offsetof(GrSource, mix_pan) && s->mix_pan == 0.0f) ||
+                (p[i].off == offsetof(GrSource, mix_mute) && !s->mix_mute) || (p[i].off == offsetof(GrSource, mix_afv) && s->mix_afv)) continue;
+        }
         out_str(o, indent);
         out_str(o, p[i].name);
         out_mem(o, " = ", 3);

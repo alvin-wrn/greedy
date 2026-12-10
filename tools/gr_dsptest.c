@@ -12,6 +12,7 @@
 #include "dsp/gr_fft.h"
 #include "dsp/gr_strip.h"
 #include "media/gr_fxmon.h"
+#include "dsp/gr_asrc.h"
 #include "base/gr_clock.h"
 #include <math.h>
 #include <stdio.h>
@@ -1097,6 +1098,117 @@ static void fft_checks(void) {
     gr_fft_free(&f);
 }
 
+/* What is left of x after the best sine at f (cycles a sample) and any offset are taken out, against that
+   sine: THD+N, dB */
+static double thdn_db(const float* x, int n, double f) {
+    double ss = 0, sc = 0, cc = 0, s1 = 0, c1 = 0, xs = 0, xc = 0, x1 = 0;
+    for (int i = 0; i < n; ++i) {
+        const double s = sin(2.0 * PI * f * i), c = cos(2.0 * PI * f * i);
+        ss += s * s; sc += s * c; cc += c * c; s1 += s; c1 += c; xs += x[i] * s; xc += x[i] * c; x1 += x[i];
+    }
+    /* Least squares for a, b, d in a sin + b cos + d (3x3, by Cramer) */
+    const double A[3][3] = { { ss, sc, s1 }, { sc, cc, c1 }, { s1, c1, (double)n } }, B[3] = { xs, xc, x1 };
+#define DET3(m) (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]))
+    const double D = DET3(A);
+    double r[3];
+    for (int k = 0; k < 3; ++k) {
+        double M[3][3];
+        memcpy(M, A, sizeof M);
+        for (int i = 0; i < 3; ++i) M[i][k] = B[i];
+        r[k] = DET3(M) / D;
+    }
+#undef DET3
+    double e = 0.0;
+    for (int i = 0; i < n; ++i) { const double d = x[i] - (r[0] * sin(2.0 * PI * f * i) + r[1] * cos(2.0 * PI * f * i) + r[2]); e += d * d; }
+    const double sig = 0.5 * (r[0] * r[0] + r[1] * r[1]) * n;
+    return pdb(e / sig);
+}
+
+/* A tone through the converter, n outputs; corrections (if any) moved every block of blk outputs */
+static void asrc_run(GrAsrc* a, double fin, double in_rate, float* out, int n, int blk, double wobble) {
+    static float in[2][8192];
+    static float o2[8192];
+    float* op[2];
+    const float* ip[2] = { in[0], in[1] };
+    int64_t t = 0;
+    uint32_t seed = 12345;
+    for (int done = 0; done < n; done += blk) {
+        if (wobble > 0.0) { seed = seed * 1664525u + 1013904223u; gr_asrc_correct(a, wobble * ((double)(seed >> 8) / 8388608.0 - 1.0)); }
+        const int m = GR_MIN(blk, n - done), need = gr_asrc_need(a, m);
+        for (int i = 0; i < need; ++i, ++t) in[0][i] = in[1][i] = (float)(0.5 * sin(2.0 * PI * fin * (double)t / in_rate));
+        op[0] = out + done;
+        op[1] = o2;
+        gr_asrc_process(a, ip, op, m);
+    }
+}
+
+static void asrc_checks(void) {
+    printf("Variable-ratio sample rate conversion:\n");
+    enum { N = 48000 };
+    static float y[N];
+    struct { double in, out; double f; int taps; double corr; } cases[] = {
+        { 48000, 48000, 1000, 64, 1e-4 }, { 48000, 48000, 10000, 64, 1e-4 }, { 44100, 48000, 1000, 64, 0 }, { 44100, 48000, 19000, 64, 0 },
+        { 48000, 44100, 1000, 64, 0 }, { 48000, 44100, 19000, 64, 0 }, { 48000, 48000, 1000, 128, 1e-4 }, { 44100, 48000, 19000, 128, 0 },
+    };
+    double worst64 = -999, worst128 = -999;
+    for (size_t k = 0; k < GR_COUNT(cases); ++k) {
+        GrAsrc* a = gr_asrc_create(cases[k].in, cases[k].out, 2, cases[k].taps);
+        gr_asrc_correct(a, cases[k].corr);
+        asrc_run(a, cases[k].f, cases[k].in, y, N, 480, 0.0);
+        const double fo = cases[k].f / cases[k].in * gr_asrc_step(a);            /* cycles per output sample */
+        const double d = thdn_db(y + 4800, N - 4800, fo);
+        printf("  %5.1f -> %5.1f kHz, %5.0f Hz, %3d taps%s: THD+N %.1f dB\n", cases[k].in / 1000, cases[k].out / 1000, cases[k].f, cases[k].taps,
+               cases[k].corr != 0 ? ", +100 ppm" : "", d);
+        if (cases[k].taps == 64) worst64 = fmax(worst64, d); else worst128 = fmax(worst128, d);
+        gr_asrc_free(a);
+    }
+    CHECK(worst64 < -98.0, "64 taps: every tone up to 19 kHz comes through cleaner than -98 dB (-105 dB in the middle of the band)");
+    CHECK(worst128 < -109.0, "128 taps: cleaner than -109 dB");
+    /* The ratio corrected every 10 ms by up to 500 ppm, at random: no clicks, the tone stays clean */
+    {
+        GrAsrc* a = gr_asrc_create(48000, 48000, 2, 64);
+        asrc_run(a, 1000, 48000, y, N, 480, 5e-4);
+        /* A click is a sudden bend: the second difference of a 0.5 sine at 1 kHz is at most 0.5 (2 pi f / fs)^2 */
+        double bend = 0.0;
+        for (int i = 4800; i < N - 1; ++i) bend = fmax(bend, fabs((double)y[i + 1] - 2.0 * y[i] + y[i - 1]));
+        const double most = 0.5 * pow(2.0 * PI * 1000.0 / 48000.0, 2.0);
+        printf("  ratio moved by up to 500 ppm every 10 ms: sharpest bend %.5f, the sine's own %.5f\n", bend, most);
+        const double worst = bend / most;        CHECK(worst < 1.01, "a ratio moved every block makes no click");
+        gr_asrc_free(a);
+    }
+    /* Converting down: what is above the new Nyquist must not fold back */
+    {
+        GrAsrc* a = gr_asrc_create(48000, 44100, 2, 64);
+        asrc_run(a, 23000, 48000, y, N, 480, 0.0);
+        const double alias = db(rms(y + 4800, N - 4800) / (0.5 / sqrt(2.0)));
+        gr_asrc_free(a);
+        a = gr_asrc_create(48000, 44100, 2, 64);
+        asrc_run(a, 18000, 48000, y, N, 480, 0.0);
+        const double pass = db(rms(y + 4800, N - 4800) / (0.5 / sqrt(2.0)));
+        gr_asrc_free(a);
+        printf("  48 -> 44.1 kHz: 23 kHz folds back at %.1f dB, 18 kHz passes at %.3f dB\n", alias, pass);
+        CHECK(alias < -80.0 && fabs(pass) < 0.1, "converting down: nothing folds back, the top of the band passes");
+    }
+    /* Cost */
+    {
+        GrAsrc* a64 = gr_asrc_create(48000, 48000, 2, 64);
+        GrAsrc* a128 = gr_asrc_create(48000, 48000, 2, 128);
+        gr_asrc_correct(a64, 1e-4);
+        gr_asrc_correct(a128, 1e-4);
+        static float big[48000 * 4];
+        int64_t t0 = gr_clock_ticks();
+        asrc_run(a64, 1000, 48000, big, 48000 * 4, 480, 0.0);
+        const double ms64 = gr_clock_ticks_ms(gr_clock_ticks() - t0);
+        t0 = gr_clock_ticks();
+        asrc_run(a128, 1000, 48000, big, 48000 * 4, 480, 0.0);
+        const double ms128 = gr_clock_ticks_ms(gr_clock_ticks() - t0);
+        printf("  bench: stereo 48 kHz, 64 taps %.1f ns a stereo sample (%.2f%% of a core), 128 taps %.1f ns (%.2f%%)\n",
+               ms64 * 1e6 / (48000 * 4), ms64 / 40.0, ms128 * 1e6 / (48000 * 4), ms128 / 40.0);
+        gr_asrc_free(a64);
+        gr_asrc_free(a128);
+    }
+}
+
 /* The monitor: what a source's history (media/gr_scope) receives, through the strip, measured before and after */
 static void fxmon_checks(void) {
     enum { RATE = 48000 };
@@ -1156,6 +1268,7 @@ int main(void) {
     lufs_checks();
     strip_checks();
     fxmon_checks();
+    asrc_checks();
     benches();
     if (failures) printf("%d of %d checks FAILED\n", failures, checks); else printf("all %d checks ok\n", checks);
     return failures != 0;

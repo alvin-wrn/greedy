@@ -20,6 +20,13 @@ double  gr_peek_rate(const GrPeek* p);
 /* What arrived since the last call, into the history (silence where nothing plays, so time keeps going).
    Frames added, or -1 when the source is gone. */
 int     gr_peek_pump(GrPeek* p, GrScope* s);
+/* Or, for the mixer: what arrived since the last call, packet by packet, as it came (no silence made up),
+   with when each packet's first frame was caught on the performance counter (100 ns units, as Windows
+   gives it; 0 if it didn't say). frames NULL: that much silence. A packet that follows a gap says so.
+   Returns the frames handed over, or -1 when the source is gone. */
+typedef void (*GrPeekSink)(void* ctx, const float* frames, int count, uint64_t qpc100, bool gap);
+int     gr_peek_read(GrPeek* p, GrPeekSink sink, void* ctx);
+bool    gr_peek_is_loopback(const GrPeek* p);   /* it delivers nothing while nothing plays */
 void    gr_peek_close(GrPeek* p);
 const wchar_t* gr_peek_format(const GrPeek* p);   /* "2 ch · 48 kHz · 32-bit float", for the stats */
 
