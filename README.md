@@ -74,6 +74,21 @@ It grew out of [RATA](https://github.com/alvin-wrn/rata), my audiovisual playgro
 - **Tasks** are built and run in their own window (see Tasks below). Properties still shows a selected task's parameters and steps as editable lines, and **Run now** with arguments separated by `;`.
 - **Properties edits all of it:** a selected layer shows every property of the layer and of its source, each with the control it needs (numbers scrubbed by dragging, Shift finer, Ctrl coarser, the wheel steps them, a click types; switches; segmented choices; colours with their swatch; a source named instead of numbered). A task shows its parameters and its steps as editable lines (`action | target | property | value`), added and removed in place.
 
+**Live and Preparation.** Over the stage, **Live** edits the scene as it is shown: every change is seen at once. **Preparation** edits a copy no one sees (the stage says **PREPARING · NOT LIVE**, the scene list marks it ●) and **Send to live** swaps it in at once, in one step; **Discard** drops it. Copies never show up in lists, tasks or Properties' choices. The model is `scene/gr_scene` (draft, send, discard), checked apart from the interface.
+
+**Design elements**, drawn in the scene itself:
+
+- **Shapes and text:** rectangles (each corner its own radius), ellipses, polygons, stars and text, drawn with their tools (**V** select, **R**, **E**, **P**, **S**, **T**) by dragging on the stage; the new shape lands inside the selected group.
+- **Layers as a tree:** groups fold, each row has its eye and lock, rows are dragged to reorder or onto a group to go inside it. Ctrl+click adds to the selection, Shift+click a range, a drag on empty stage selects by area; a click picks a group, a double click reaches inside. Ctrl+G groups, Ctrl+Shift+G ungroups, Delete removes, Ctrl+A selects all.
+- **Aligning and spacing** to the selection, to the container or to a reference layer (**To ▾**), rotated layers included.
+- **Paint:** fill and stroke each none, a colour or a gradient (linear, radial, angle, diamond; up to 8 stops; angle, centre, scale). Strokes inside, centred or outside, with joins, caps, miter and dashes. Blend modes, opacity, blur.
+- **Effects:** drop and inner shadow, outer and inner glow. Each is made from the shape itself, never from another effect's output, so a chain never processes an already processed signal.
+- **Clipping:** **Clip to below** makes a layer show only inside the one under it, following its real shape and its gradient's transparency; a group can clip its content to its frame.
+- **Groups with parameters:** a group holds named values, and any property inside can be bound to an expression of them: directly (`{size}`), as a choice (`{team | home: #E33, else: #888}` or `c ? a : b`), or as a repeat count (**Repeat** `{n}`, each copy offset, `{i}` its number). Tasks set them live (`set Scene/Group param.name value`).
+- **Properties for each element:** sections for the layer, shape, fill, stroke, text, effects, parameters and bound properties. A gradient bar shows the blend as drawn: click to add a stop, drag to move it, drag off to remove. The colour picker has a saturation/brightness square, hue and opacity strips, typed values and recent colours. A property's name, clicked, binds it to an expression.
+
+The arithmetic (arranging, picking, aligning, colours, gradients) is `scene/gr_arrange` and `scene/gr_paint`, checked by `build\gr_scenetest.exe`. A scene of 620 elements (1 000 items once its groups repeat), with gradients, strokes, shadows and glows, draws in the composer in 4.2 ms of CPU a frame on average (6.8 ms at worst) while a layer is dragged; 116 MB in all.
+
 Not yet: the pictures themselves. In the Preview, devices and files are labelled slates and only mattes and titles are drawn; the GPU compositor that takes every layer's real signal is the next step. The sound is already mixed: see [Mixer](#mixer).
 
 ## Tasks
@@ -206,7 +221,7 @@ Everything below the interface is a set of services with no interface of their o
 | Latency compensation | When every signal of a live graph arrives and how long each must wait so that what meets lines up, adding no more delay than the meeting needs. Policies as for the buses (coordinated, fast: never waits nor makes others wait, delayed by a set time) and sync groups (a scene's picture and sound delivered together). One pass, linear: 0.04 ms for 1 000 nodes, 0.8 ms for 10 000, 27 ms for 100 000 (`build\gr_latbench.exe`, which also checks a production worked by hand) |
 | Budgets | Deadlines per task (a frame, a pass), with misses counted and reported |
 | Selection | What the operator has selected, one thing Greedy-wide; browsers and the composer set it, Properties shows it, a change is an event |
-| Production | Sources, scenes, layers, banks, tasks: every property by name and type, so tasks, Properties and files share one table. Found by id or name through an index: flattening a 1 000-layer scene three scenes deep for drawing takes 7.7 µs, its latency 0.035 ms; 1 000 tasks waking together advance in 0.12 ms; a 13.4 MB production (33 000 layers) saves in 75 ms and loads in 82 ms (`build\gr_scenetest.exe`, which also runs 44 checks of a studio) |
+| Production | Sources, scenes, layers, banks, tasks: every property by name and type, so tasks, Properties and files share one table. Found by id or name through an index: flattening a 1 000-layer scene three scenes deep for drawing takes 52 µs, its latency 0.035 ms; 1 000 tasks waking together advance in 0.11 ms; a 3.8 MB production (33 000 layers) saves in 36 ms and loads in 43 ms (`build\gr_scenetest.exe`, which also runs 220 checks: a studio, design elements, live and preparation, arranging, paints) |
 | Settings | Per workspace (`-workspace <name>`): each position (playout, ingest...) keeps its own panels and choices |
 
 ## I/O Browser
