@@ -6,6 +6,7 @@
 #include "ui/gr_scenedraw.h"
 #include "ui/gr_buswire.h"
 #include "ui/gr_controls.h"
+#include "ui/gr_gradeui.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,9 @@ typedef struct View {
     bool            over;
     int             sub_studio;
     GrDrawList      scratch;                /* a scene's draw list, kept between frames */
+    GrGradeUi*      grade;                  /* the colour tools: tabs in the bar, tools over the picture */
+    GrRectF         shown;                  /* where the picture went, fitted */
+    GrRectF         tabs_at;                /* where the colour tools' tabs went in the bar */
 } View;
 
 enum { HIT_LIVE = 1, HIT_WAVE, HIT_PIC, HIT_FIT, HIT_ONE, HIT_PLAY, HIT_BACK, HIT_FWD, HIT_TRACK };
@@ -286,7 +290,7 @@ static void clamp_picture(View* v, GrRectF s) {
     v->cy = hh >= 0.5 ? 0.5 : fmin(fmax(v->cy, hh), 1.0 - hh);
 }
 
-static void draw_picture(View* v, GrUi* ui, GrRectF s, ID3D11ShaderResourceView* srv, int pw, int ph) {
+static void draw_picture(View* v, GrUi* ui, GrRectF s, ID3D11ShaderResourceView* srv, int pw, int ph, bool tools) {
     GrPanel* p = &v->panel;
     GrCanvas* c = ui->canvas;
     v->pic = s;
@@ -304,6 +308,7 @@ static void draw_picture(View* v, GrUi* ui, GrRectF s, ID3D11ShaderResourceView*
         kx = w / (double)pw;
         ky = h / (double)ph;
         gr_canvas_image(c, (GrRectF){ (float)ox, (float)oy, w, h }, srv, (GrRectF){ 0.0f, 0.0f, 1.0f, 1.0f }, 1.0f);
+        v->shown = (GrRectF){ (float)ox, (float)oy, w, h };
     } else {
         /* Only the part in view, so a huge zoom keeps its precision; sharp pixels from 2x */
         const double x0 = s.x + s.w * 0.5 - v->cx * pw * k, y0 = s.y + s.h * 0.5 - v->cy * ph * k;
@@ -326,6 +331,7 @@ static void draw_picture(View* v, GrUi* ui, GrRectF s, ID3D11ShaderResourceView*
             }
         }
     }
+    if (!tools) return;                                 /* the colour tools are over it: theirs is the room */
     GrFont* small = gr_font_get(ui->fonts, GR_FONT_UI, 400, 11.0f * ui->scale);
     /* Under the pointer: which pixel, and its colour (read back from the card a frame late) */
     if (v->over && small && gr_rectf_has(s, v->mx, v->my)) {
@@ -377,6 +383,20 @@ static bool is_picture(int kind) {
     return kind == GR_PREVIEW_SCREEN || kind == GR_PREVIEW_WINDOW || kind == GR_PREVIEW_CAMERA || kind == GR_PREVIEW_VIDEO || kind == GR_PREVIEW_IMAGE;
 }
 
+/* A picture with its grade: the colour tools take their room, the source's grade is applied on the card at the
+   size it is seen, and the tools are drawn over it */
+static void show_picture(View* v, GrUi* ui, GrRectF s, ID3D11ShaderResourceView* srv, int pw, int ph, uint64_t frame) {
+    if (!v->grade) { draw_picture(v, ui, s, srv, pw, ph, true); return; }
+    const GrRectF pic = gr_gradeui_layout(v->grade, ui, s);
+    const bool fitted = gr_gradeui_fitted(v->grade);
+    if (fitted) v->zoom = 0.0f;
+    const float scale = v->zoom > 0.0f ? v->zoom : fminf(pic.w / (float)pw, pic.h / (float)ph);
+    ID3D11ShaderResourceView* shown = gr_gradeui_picture(v->grade, ui, &v->src, srv, pw, ph, frame, scale);
+    v->shown = (GrRectF){ 0 };
+    draw_picture(v, ui, pic, shown, pw, ph, !fitted);
+    gr_gradeui_draw(v->grade, ui, &v->panel, v->shown);
+}
+
 /* Zoom by k around a point of the view: the picture point under it stays under it */
 static void zoom_at(View* v, float x, float y, float k) {
     const GrRectF s = v->pic;
@@ -410,6 +430,7 @@ static void clamp_view(View* v, const GrScope* sc) {
 static bool wheel(GrPanel* p, float x, float y, float dy) {
     View* v = view_of(p);
     if (is_picture(v->src.kind) && v->pw > 0 && gr_rectf_has(v->pic, x, y)) {
+        if (gr_gradeui_fitted(v->grade)) return true;           /* a tool is over it: it stays fitted */
         zoom_at(v, x, y, (float)exp(-(double)dy * 0.006));      /* a notch is 48 px: x1.33 */
         gr_panel_damage(p, v->stage);
         return true;
@@ -450,8 +471,9 @@ static void go_live(View* v) {
 }
 
 static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool shift, bool ctrl) {
-    (void)y; (void)shift; (void)ctrl;
+    (void)shift;
     View* v = view_of(p);
+    if (gr_gradeui_owns(id)) { gr_gradeui_press(v->grade, p, id, x, y, clicks, ctrl); return; }
     if (id == HIT_LIVE) { go_live(v); return; }
     if (id == HIT_FIT) { v->zoom = 0.0f; gr_panel_damage(p, v->stage); return; }
     if (id == HIT_PLAY) { GrPreviewTransport tr; gr_preview_transport(&tr); gr_preview_play(tr.paused); gr_panel_damage(p, v->stage); return; }
@@ -491,8 +513,8 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
 }
 
 static void drag(GrPanel* p, uint32_t id, float x, float y) {
-    (void)y;
     View* v = view_of(p);
+    if (gr_gradeui_owns(id)) { gr_gradeui_drag(v->grade, p, id, x, y); return; }
     if (id == HIT_TRACK && v->scrubbing) { seek_at(v, x); gr_panel_damage(p, v->stage); return; }
     if (id == HIT_PIC && v->pic_pan && v->zoom > 0.0f) {
         v->cx = v->pan_cx - (x - v->pan_px) / (v->zoom * v->pw);
@@ -514,6 +536,7 @@ static void drag(GrPanel* p, uint32_t id, float x, float y) {
 
 static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
     (void)id; (void)x; (void)y; (void)inside;
+    gr_gradeui_release(view_of(p)->grade);
     view_of(p)->panning = false;
     view_of(p)->pic_pan = false;
     if (view_of(p)->scrubbing) {
@@ -531,11 +554,13 @@ static void move(GrPanel* p, float x, float y, bool inside) {
     v->my = y;
     const bool now = inside && gr_rectf_has(v->pic, x, y);
     if (is_picture(v->src.kind) && v->pw > 0 && (was || now)) gr_panel_damage(p, v->pic);
+    if (is_picture(v->src.kind) && gr_gradeui_move(v->grade, x, y, now)) gr_panel_damage(p, v->stage);
 }
 
 static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
     (void)ctrl; (void)shift;
     View* v = view_of(p);
+    if (is_picture(v->src.kind) && gr_gradeui_key(v->grade, p, vk)) return true;
     if (v->src.kind == GR_PREVIEW_VIDEO) {
         GrPreviewTransport tr;
         gr_preview_transport(&tr);
@@ -676,6 +701,7 @@ static void on_studio(void* ctx, const GrEvent* e) {
     (void)e;
     View* v = (View*)ctx;
     if (v->src.kind == GR_PREVIEW_SCENE) { gr_panel_damage(&v->panel, v->stage); gr_panel_damage(&v->panel, v->bar); }
+    else if (is_picture(v->src.kind)) gr_panel_damage(&v->panel, v->stage);     /* its grade may have changed */
 }
 
 static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
@@ -705,8 +731,12 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     GrPreviewStats st;
     gr_preview_stats(&st);
 
-    /* What it is, and how it arrives */
+    /* What it is, and how it arrives. Hit regions are recorded again with every drawing, of any part: when the
+       bar isn't drawn, the tabs keep the place they were last drawn at */
+    const float tabs_w = srv && is_picture(v->src.kind) && v->grade ? gr_gradeui_tabs_width(v->grade, ui) : 0.0f;
+    GrRectF tabs_at = tabs_w > 0.0f ? v->tabs_at : (GrRectF){ 0 };
     if (gr_canvas_visible(c, bar)) {
+        tabs_at = (GrRectF){ 0 };
         gr_canvas_rect(c, (GrRectF){ bar.x, bar.y + bar.h - fmaxf(1.0f, gr_px(ui, 1.0f)), bar.w, fmaxf(1.0f, gr_px(ui, 1.0f)) }, GR_C_LINE, 0.0f);
         wchar_t right[128] = L"";
         if (st.status[0]) swprintf(right, 128, L"%ls", st.status);
@@ -724,10 +754,18 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
         const float rw = right[0] ? fminf(gr_font_width(small, right, -1), bar.w * 0.55f) : 0.0f;
         const float base = roundf(bar.y + bar.h * 0.5f + gr_font_cap(f) * 0.5f);
         const wchar_t* name = v->src.kind == GR_PREVIEW_NONE ? L"Nothing to preview" : v->src.name;
-        const float nw = gr_text(c, f, bar.x + pad, base, name, v->src.kind == GR_PREVIEW_NONE ? GR_C_TEXT_FAINT : GR_C_TEXT, bar.w - 2.0f * pad - rw - gr_px(ui, 12.0f));
-        if (v->src.detail[0]) gr_text(c, small, bar.x + pad + nw + gr_px(ui, 8.0f), base, v->src.detail, GR_C_TEXT_FAINT, bar.w - 3.0f * pad - nw - rw - gr_px(ui, 12.0f));
+        /* The colour tools' tabs follow the name, for a picture: the name and detail give way first */
+        const bool tabs = srv && is_picture(v->src.kind) && v->grade;
+        const float tw = tabs ? tabs_w + gr_px(ui, 12.0f) : 0.0f;
+        const float room = bar.w - 2.0f * pad - rw - gr_px(ui, 12.0f) - tw;
+        const float nw = gr_text(c, f, bar.x + pad, base, name, v->src.kind == GR_PREVIEW_NONE ? GR_C_TEXT_FAINT : GR_C_TEXT, fmaxf(gr_px(ui, 40.0f), room));
+        float dw = 0.0f;
+        if (v->src.detail[0] && room - nw - gr_px(ui, 8.0f) > gr_px(ui, 24.0f)) dw = gr_px(ui, 8.0f) + gr_text(c, small, bar.x + pad + nw + gr_px(ui, 8.0f), base, v->src.detail, GR_C_TEXT_FAINT, room - nw - gr_px(ui, 8.0f));
+        if (tabs) tabs_at = (GrRectF){ roundf(bar.x + pad + nw + dw + gr_px(ui, 12.0f)), bar.y, tw - gr_px(ui, 12.0f), bar.h - fmaxf(1.0f, gr_px(ui, 1.0f)) };
         if (right[0]) gr_text(c, small, bar.x + bar.w - pad - rw, base, right, st.status[0] ? GR_C_WARN : GR_C_TEXT_FAINT, rw);
     }
+    v->tabs_at = tabs_at;
+    if (tabs_at.w > 0.0f) gr_gradeui_tabs(v->grade, ui, p, tabs_at);
 
     const GrRectF s = v->stage;
     if (!gr_canvas_visible(c, s)) return;
@@ -748,11 +786,11 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
                     ps.h -= th;
                     draw_transport(v, ui, (GrRectF){ s.x, s.y + s.h - th, s.w, th }, &tr);
                     const GrRectI keep = gr_canvas_clip_push(c, gr_recti_of(ps));
-                    draw_picture(v, ui, ps, srv, pw, ph);
+                    show_picture(v, ui, ps, srv, pw, ph, st.frames);
                     gr_canvas_clip(c, keep);
                 } else {
                     v->track = (GrRectF){ 0 };
-                    draw_picture(v, ui, ps, srv, pw, ph);
+                    show_picture(v, ui, ps, srv, pw, ph, st.frames);
                 }
             } else {
                 centered(ui, s, NULL, st.status[0] ? st.status : v->src.kind == GR_PREVIEW_SCREEN ? L"Waiting for the screen\x2026" :
@@ -811,6 +849,7 @@ GrPanel* gr_preview_panel_create(void) {
     v->panel.move = move;
     v->span = SPAN_DEFAULT;
     v->gain = 1.0f;
+    v->grade = gr_gradeui_create();
     gr_preview_get(&v->src);
     v->sub = gr_event_subscribe(gr_preview_topic(), on_preview, v);
     v->sub_meter = gr_event_subscribe(gr_buses_topic(), on_meter, v);
@@ -825,6 +864,7 @@ void gr_preview_panel_destroy(GrPanel* p) {
     gr_event_unsubscribe(v->sub_meter);
     gr_event_unsubscribe(v->sub_studio);
     gr_vec_free(&v->scratch);
+    gr_gradeui_destroy(v->grade);
     if (v->watching) gr_preview_watch(false);
     if (v->bus_watch) gr_buses_watch(false);
     gr_panel_free(p);

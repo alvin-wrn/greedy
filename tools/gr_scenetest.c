@@ -3,6 +3,8 @@
    compensation per scene, then big productions: flattening, running tasks, saving and loading. */
 
 #include "scene/gr_scene.h"
+#include "scene/gr_gradeedit.h"
+#include "media/gr_colorscope.h"
 #include "base/gr_clock.h"
 #include <math.h>
 #include <stdio.h>
@@ -305,9 +307,151 @@ static void scale(void) {
     gr_prod_free(&P);
 }
 
+/* Grading: curves through their points without overshoot, hue curves around the wheel, the tables */
+static void grading(void) {
+    printf("Grading (curves, hue curves, levels, tables):\n");
+    GrGrade g;
+    gr_grade_default(&g);
+    static float lut[GR_LUT_ROWS * GR_LUT_N];
+    gr_grade_luts(&g, lut);
+    float worst = 0.0f;
+    for (int c = 0; c < 3; ++c) for (int i = 0; i < GR_LUT_N; ++i) worst = fmaxf(worst, fabsf(lut[c * GR_LUT_N + i] - (float)i / (GR_LUT_N - 1)));
+    for (int c = 3; c < 6; ++c) for (int i = 0; i < GR_LUT_N; ++i) worst = fmaxf(worst, fabsf(lut[c * GR_LUT_N + i] - 0.5f));
+    CHECK(worst < 1e-5f && gr_grade_neutral(&g) && !gr_grade_hue_active(&g), "a new grade changes nothing");
+    GrCurve* m = &g.curve[GR_CURVE_MASTER];
+    const int i = gr_curve_add(m, false, 0.25f, 0.4f);
+    CHECK(m->n == 3 && i == 1 && m->x[0] == 0.0f && m->x[2] == 1.0f, "a first point brings the two ends");
+    CHECK(fabsf(gr_curve_eval(m, false, 0.25f) - 0.4f) < 1e-5f, "the curve goes through its point");
+    float lo = 1.0f, prev = -1.0f;
+    bool mono = true;
+    for (int k = 0; k <= 1000; ++k) { const float y = gr_curve_eval(m, false, k / 1000.0f); mono &= y >= prev - 1e-6f; prev = y; lo = fminf(lo, y); }
+    CHECK(mono && lo >= 0.0f, "rising points make a rising curve: no overshoot");
+    CHECK(gr_curve_move(m, false, 1, 0.99f, 0.5f) == 1 && m->x[1] < m->x[2], "a point never passes its neighbour");
+    gr_curve_remove(m, false, 1);
+    gr_curve_remove(m, false, 0);
+    CHECK(m->n == 0, "taking the ends away straightens it");
+    /* Hue: pure red sits at 0, the colour of a hue comes back with it */
+    float ch, y;
+    { const float hr = gr_hue_of(1, 0, 0, &ch, &y); CHECK(fminf(hr, 1.0f - hr) < 1e-4f, "red is where the hue axis starts"); }
+    float rgb[3];
+    const float h = gr_hue_of(0.2f, 0.6f, 0.9f, &ch, &y);
+    gr_hue_color(h, ch, y, rgb);
+    CHECK(fabsf(rgb[0] - 0.2f) + fabsf(rgb[1] - 0.6f) + fabsf(rgb[2] - 0.9f) < 1e-4f, "hue, chroma and luma give the colour back");
+    GrCurve* hs = &g.curve[GR_CURVE_HUE_SAT];
+    gr_curve_add(hs, true, 0.98f, 0.9f);
+    CHECK(hs->n == 7, "a hue curve starts from the six primaries and secondaries");
+    const float a = gr_curve_eval(hs, true, 0.999f), b = gr_curve_eval(hs, true, 0.001f);
+    CHECK(fabsf(a - b) < 0.02f, "a hue curve joins itself across the ends");
+    CHECK(gr_grade_hue_active(&g), "a raised hue curve turns the hue part on");
+    /* Levels: the input white at 0.5 makes 0.5 full */
+    GrGrade l;
+    gr_grade_default(&l);
+    l.lv.in_white = 0.5f;
+    gr_grade_luts(&l, lut);
+    CHECK(fabsf(lut[GR_LUT_N / 2] - 1.0f) < 0.01f && fabsf(lut[GR_LUT_N / 4] - 0.5f) < 0.01f, "levels stretch the input range");
+    /* Timing: a grade with every curve in use */
+    for (int c = 0; c < GR_CURVES; ++c) for (int k = 0; k < 8; ++k) gr_curve_add(&g.curve[c], gr_curve_periodic(c), (k + 0.5f) / 8.0f, 0.3f + 0.05f * k);
+    const uint64_t t0 = gr_clock_ticks();
+    for (int r = 0; r < 100; ++r) gr_grade_luts(&g, lut);
+    printf("  the six tables of a grade with every curve in use: %.1f us\n", gr_clock_ticks_ms(gr_clock_ticks() - t0) * 10.0);
+    /* Kept in the production's file */
+    GrProduction P;
+    gr_prod_init(&P);
+    GrSource* s = gr_src_add(&P, GR_SRC_DEVICE, L"Cam");
+    s->grade = g.lv;
+    s->grade.gamma = 1.3f;
+    memcpy(gr_src_curves(s), g.curve, sizeof g.curve);
+    wchar_t path[MAX_PATH];
+    GetTempPathW(MAX_PATH, path);
+    wcscat(path, L"gr_scenetest_grade.greedy");
+    gr_prod_save(&P, path);
+    GrProduction Q;
+    gr_prod_init(&Q);
+    gr_prod_load(&Q, path);
+    DeleteFileW(path);
+    GrGrade ga, gb;
+    gr_src_grade(&P.sources.items[0], &ga);
+    if (Q.sources.count) gr_src_grade(&Q.sources.items[0], &gb);
+    CHECK(Q.sources.count == 1 && !memcmp(&ga, &gb, sizeof ga), "a grade comes back from the file exactly");
+    gr_prod_free(&Q);
+    gr_prod_free(&P);
+}
+
+/* Editing a grade apart from any interface: which source keeps it, and every change in bounds */
+static void grade_editing(void) {
+    GrProduction P;
+    gr_prod_init(&P);
+    CHECK(gr_grade_source(&P, 0, L"C:\\clips\\a.mov", false) == 0, "no source is made just to look");
+    const GrObjId s = gr_grade_source(&P, 0, L"C:\\clips\\a.mov", true);
+    CHECK(s && gr_grade_source(&P, 0, L"c:\\CLIPS\\A.MOV", true) == s && P.sources.count == 1, "a file keeps one source, whatever its case");
+    GrGrade g;
+    gr_grade_of(&P, s, &g);
+    CHECK(gr_grade_neutral(&g), "a new source's grade changes nothing");
+    gr_grade_set_level(&P, s, GR_LEVEL_IN_WHITE, 0.3f);
+    gr_grade_set_level(&P, s, GR_LEVEL_IN_BLACK, 0.9f);
+    gr_grade_of(&P, s, &g);
+    CHECK(g.lv.in_black < g.lv.in_white && fabsf(g.lv.in_white - 0.3f) < 1e-6f, "an input black never passes its white");
+    gr_grade_set_level(&P, s, GR_LEVEL_GAMMA, 50.0f);
+    gr_grade_set_level(&P, s, GR_LEVEL_SATURATION, -1.0f);
+    gr_grade_of(&P, s, &g);
+    CHECK(g.lv.gamma <= 10.0f && g.lv.saturation == 0.0f, "gamma and saturation kept in bounds");
+    CHECK(fabsf(gr_level_gamma_pos(gr_level_gamma_at(0.3f)) - 0.3f) < 1e-4f && fabsf(gr_level_gamma_at(0.5f) - 1.0f) < 1e-5f,
+          "the gamma handle's place and its gamma agree");
+    gr_grade_set_bypass(&P, s, true);
+    gr_grade_reset_levels(&P, s);
+    gr_grade_of(&P, s, &g);
+    CHECK(!g.lv.on && g.lv.in_white == 1.0f && g.lv.gamma == 1.0f, "a reset keeps the bypass as it was");
+    const int i = gr_grade_point_add(&P, s, GR_CURVE_MASTER, 0.5f, 0.7f);
+    gr_grade_of(&P, s, &g);
+    CHECK(i >= 0 && g.curve[GR_CURVE_MASTER].n == 3 && fabsf(gr_curve_eval(&g.curve[GR_CURVE_MASTER], false, 0.5f) - 0.7f) < 1e-4f,
+          "a point added lies on the curve, its ends seeded");
+    const int j = gr_grade_point_move(&P, s, GR_CURVE_MASTER, i, 0.25f, 0.4f);
+    gr_grade_point_remove(&P, s, GR_CURVE_MASTER, j);
+    gr_grade_of(&P, s, &g);
+    CHECK(j >= 0 && g.curve[GR_CURVE_MASTER].n == 2, "a point moved and taken away");
+    CHECK(gr_grade_point_add(&P, s, GR_CURVES, 0.5f, 0.5f) == -1 && gr_grade_point_add(&P, 9999, GR_CURVE_MASTER, 0.5f, 0.5f) == -1,
+          "no curve or no source: nothing changes");
+    gr_prod_free(&P);
+}
+
+/* Histograms and scopes of a known picture: a red half and a grey half */
+static void color_scopes(void) {
+    enum { W = 64, H = 32 };
+    static uint32_t px[W * H];
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) px[y * W + x] = x < W / 2 ? 0xFFFF0000u : 0xFF808080u;
+    GrColorStats st;
+    gr_color_stats(px, W * H, &st);
+    CHECK(st.r[255] == W * H / 2 && st.r[128] == W * H / 2 && st.g[0] == W * H / 2, "the channel histograms count every pixel where it falls");
+    float hue_total = 0.0f;
+    const float red = st.hue[0] + st.hue[GR_CSCOPE_BINS - 1];
+    for (int i = 0; i < GR_CSCOPE_BINS; ++i) hue_total += st.hue[i];
+    CHECK(hue_total > 0.0f && red / hue_total > 0.99f, "the hue histogram holds the red and none of the grey");
+    int sw, sh;
+    gr_cscope_size(GR_CSCOPE_PARADE, &sw, &sh);
+    uint32_t* out = (uint32_t*)malloc((size_t)sw * sh * 4);
+    gr_cscope_size(GR_CSCOPE_WAVEFORM, &sw, &sh);
+    gr_cscope_render(GR_CSCOPE_WAVEFORM, px, W, H, out);
+    const int ry = sh - 1 - (int)(0.2126f * (sh - 1) + 0.5f), gy = sh - 1 - (int)(128.0f / 255.0f * (sh - 1) + 0.5f);
+    CHECK((out[ry * sw + 10] >> 24) > 0 && (out[gy * sw + sw - 10] >> 24) > 0 && out[(sh / 2 - 40) * sw + 10] == 0,
+          "the waveform puts each half at its luma, clear elsewhere");
+    gr_cscope_render(GR_CSCOPE_VECTOR, px, W, H, out);
+    CHECK((out[(sh / 2) * sw + sw / 2] >> 24) > 0, "grey falls in the vectorscope's middle");
+    bool premul = true;
+    for (int i = 0; i < sw * sh; ++i) {
+        const uint32_t a = out[i] >> 24;
+        if (((out[i] >> 16) & 255) > a || ((out[i] >> 8) & 255) > a || (out[i] & 255) > a) premul = false;
+    }
+    CHECK(premul, "scope images are premultiplied, to lie over the picture");
+    free(out);
+}
+
 int main(void) {
     gr_clock_init();
     studio();
+    grading();
+    grade_editing();
+    color_scopes();
     scale();
     if (failures) printf("%d of %d checks FAILED\n", failures, checks); else printf("all %d checks ok\n", checks);
     return failures != 0;

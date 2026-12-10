@@ -20,7 +20,7 @@
 
 #define GR_HIT_NONE 0u
 
-typedef enum GrCursor { GR_CURSOR_ARROW, GR_CURSOR_HAND, GR_CURSOR_IBEAM, GR_CURSOR_SIZEWE } GrCursor;
+typedef enum GrCursor { GR_CURSOR_ARROW, GR_CURSOR_HAND, GR_CURSOR_IBEAM, GR_CURSOR_SIZEWE, GR_CURSOR_CROSS, GR_CURSOR_SIZENS } GrCursor;
 
 typedef struct GrHit { uint32_t id; GrRectF r; uint8_t cursor; } GrHit;
 

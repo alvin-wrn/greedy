@@ -40,8 +40,11 @@ rem The latency solver's bench (tools\gr_latbench.c): a production worked by han
 gcc %CFLAGS% -o build\gr_latbench.exe tools\gr_latbench.c src\engine\gr_latency.c src\base\gr_clock.c || exit /b 1
 echo build\gr_latbench.exe
 rem The production model's checks and timings (tools\gr_scenetest.c)
-gcc %CFLAGS% -o build\gr_scenetest.exe tools\gr_scenetest.c src\scene\gr_scene.c src\engine\gr_latency.c !BASESRC! -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
+gcc %CFLAGS% -o build\gr_scenetest.exe tools\gr_scenetest.c src\scene\gr_scene.c src\scene\gr_grade.c src\scene\gr_gradeedit.c src\media\gr_colorscope.c src\engine\gr_latency.c !BASESRC! -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
 echo build\gr_scenetest.exe
+rem The grade pass on the card against the same grade in memory, and its timings (tools\gr_gradetest.c)
+gcc %CFLAGS% -o build\gr_gradetest.exe tools\gr_gradetest.c src\gfx\gr_gradepass.c src\gfx\gr_shader.c src\gfx\gr_device.c src\scene\gr_grade.c !BASESRC! -ld3d11 -ldxgi -ldxguid -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
+echo build\gr_gradetest.exe
 where i686-w64-mingw32-gcc >nul 2>nul || (echo i686-w64-mingw32-gcc not found: no 32-bit driver & exit /b 0)
 i686-w64-mingw32-gcc -std=c99 -O2 -march=pentium4 -msse2 -mfpmath=sse -Wall -Wextra -Isrc %DEFS% -shared -o bin\GreedyAsio32.dll %DRVSRC% %DRVLIBS% || exit /b 1
 echo bin\GreedyAsio32.dll

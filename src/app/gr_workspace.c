@@ -1279,7 +1279,7 @@ bool gr_ws_key(GrWorkspace* ws, UINT vk, bool ctrl, bool shift) { return ws->foc
 bool gr_ws_char(GrWorkspace* ws, wchar_t c) { return ws->focus && gr_panel_char(ws->focus, c); }
 
 bool gr_ws_set_cursor(GrWorkspace* ws, float x, float y) {
-    static const LPCWSTR ids[] = { IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE };
+    static const LPCWSTR ids[] = { IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDC_CROSS, IDC_SIZENS };
     if (!ws->sizing && !ws->body && (ws->corner_press >= 0 || corner_at(ws, x, y) >= 0)) { SetCursor(LoadCursorW(NULL, IDC_HAND)); return true; }
     GrWsSplit s;
     if (ws->sizing || (!ws->body && split_at(ws, x, y, &s))) {
@@ -1294,7 +1294,7 @@ bool gr_ws_set_cursor(GrWorkspace* ws, float x, float y) {
     GrPanel* p = gr_group_panel(&G->g);
     if (!p) return false;
     const GrCursor c = gr_panel_cursor(p, x, y);
-    SetCursor(LoadCursorW(NULL, ids[(int)c < 4 ? (int)c : 0]));
+    SetCursor(LoadCursorW(NULL, ids[(int)c < 6 ? (int)c : 0]));
     return true;
 }
 

@@ -26,6 +26,9 @@ static const GrProp kSrcProps[] = {
     P_(GrSource, w, GR_P_INT, 0, 65536), P_(GrSource, h, GR_P_INT, 0, 65536), P_(GrSource, fps, GR_P_RATE, 0, 0),
     P_(GrSource, fourcc, GR_P_INT, 0, 0), P_(GrSource, channels, GR_P_INT, 0, 1024), P_(GrSource, rate, GR_P_INT, 0, 768000),
     P_(GrSource, latency, GR_P_TIME, 0, 0), P_(GrSource, auto_spare, GR_P_BOOL, 0, 0), P_(GrSource, using_spare, GR_P_ID, 0, 0),
+    P_(GrSource, grade.on, GR_P_BOOL, 0, 0), P_(GrSource, grade.in_black, GR_P_FLOAT, 0, 1), P_(GrSource, grade.in_white, GR_P_FLOAT, 0, 1),
+    P_(GrSource, grade.gamma, GR_P_FLOAT, 0.1f, 10), P_(GrSource, grade.out_black, GR_P_FLOAT, 0, 1), P_(GrSource, grade.out_white, GR_P_FLOAT, 0, 1),
+    P_(GrSource, grade.saturation, GR_P_FLOAT, 0, 4),
 };
 static const GrProp kSceneProps[] = {
     P_(GrScene, name, GR_P_TEXT, 0, 0), P_(GrScene, w, GR_P_INT, 16, 16384), P_(GrScene, h, GR_P_INT, 16, 16384),
@@ -183,7 +186,18 @@ void gr_prod_init(GrProduction* P) {
     P->next_id = 1;
 }
 
-static void free_source(GrSource* s) { gr_vec_free(&s->fields); gr_vec_free(&s->marks); gr_vec_free(&s->spares); }
+static void free_source(GrSource* s) { gr_vec_free(&s->fields); gr_vec_free(&s->marks); gr_vec_free(&s->spares); free(s->curves); s->curves = NULL; }
+
+GrCurve* gr_src_curves(GrSource* s) {
+    if (!s->curves) s->curves = (GrCurve*)calloc(GR_CURVES, sizeof(GrCurve));
+    return s->curves;
+}
+
+void gr_src_grade(const GrSource* s, GrGrade* out) {
+    out->lv = s->grade;
+    if (s->curves) memcpy(out->curve, s->curves, sizeof out->curve);
+    else memset(out->curve, 0, sizeof out->curve);
+}
 static void free_task(GrTask* t) { gr_vec_free(&t->params); gr_vec_free(&t->steps); }
 
 void gr_prod_free(GrProduction* P) {
@@ -337,6 +351,7 @@ GrSource* gr_src_add(GrProduction* P, GrSrcKind kind, const wchar_t* name) {
     s.replay_speed = 0.5f;
     s.play_mark = -1;
     s.fps = (GrRate){ 0, 1 };
+    gr_levels_default(&s.grade);
     if (!gr_vec_push(&P->sources, s)) { swprintf(P->error, 160, L"Out of memory"); return NULL; }
     added(P, s.id, GR_OBJ_SOURCE, (uint32_t)(P->sources.count - 1), 0, 0, s.name);
     touch(P, GR_OBJ_SOURCE, s.id);
@@ -1185,6 +1200,14 @@ bool gr_prod_save(GrProduction* P, const wchar_t* path) {
         for (size_t k = 0; k < s->fields.count; ++k) { out_str(&o, "  field."); out_str(&o, s->fields.items[k].key); out_mem(&o, " = ", 3); out_text(&o, s->fields.items[k].value); out_chr(&o, '\n'); }
         for (size_t k = 0; k < s->spares.count; ++k) { out_str(&o, "  spare = "); out_u64(&o, s->spares.items[k]); out_chr(&o, '\n'); }
         for (size_t k = 0; k < s->marks.count; ++k) { out_str(&o, "  mark = "); out_i64(&o, s->marks.items[k]); out_chr(&o, '\n'); }
+        for (int k = 0; k < GR_CURVES; ++k) {
+            /* a curve: its number and its points, x y after x y */
+            const GrCurve* cv = s->curves ? &s->curves[k] : NULL;
+            if (!cv || !cv->n) continue;
+            out_str(&o, "  curve = "); out_u64(&o, (uint64_t)k);
+            for (int q = 0; q < cv->n; ++q) { out_chr(&o, ' '); out_num(&o, cv->x[q], true); out_chr(&o, ' '); out_num(&o, cv->y[q], true); }
+            out_chr(&o, '\n');
+        }
         out_str(&o, "end\n");
     }
     for (size_t i = 0; i < P->scenes.count; ++i) {
@@ -1393,6 +1416,22 @@ bool gr_prod_load(GrProduction* P, const wchar_t* path) {
             } else if (t == GR_OBJ_SOURCE && !strcmp(s, "spare")) {
                 const GrObjId sid = (GrObjId)strtoul(val, NULL, 10);
                 gr_vec_push(&((GrSource*)obj)->spares, sid);
+            } else if (t == GR_OBJ_SOURCE && !strcmp(s, "curve")) {
+                char* end;
+                const long k = strtol(val, &end, 10);
+                if (k < 0 || k >= GR_CURVES) continue;
+                GrCurve* cv = gr_src_curves((GrSource*)obj);
+                if (!cv) continue;
+                cv += k;
+                cv->n = 0;
+                while (cv->n < GR_CURVE_PTS) {
+                    char* e2;
+                    const float x = strtof(end, &e2);
+                    if (e2 == end) break;
+                    const float y = strtof(e2, &end);
+                    if (end == e2) break;
+                    cv->x[cv->n] = x; cv->y[cv->n] = y; cv->n++;
+                }
             } else if (t == GR_OBJ_SOURCE && !strcmp(s, "mark")) {
                 const GrTime m = (GrTime)_strtoi64(val, NULL, 10);
                 gr_vec_push(&((GrSource*)obj)->marks, m);

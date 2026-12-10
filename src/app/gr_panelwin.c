@@ -110,8 +110,8 @@ static void set_hover(GrPanelWin* p, GrDockHit h, int tab) {
 }
 
 static void cursor_for(GrCursor c) {
-    static const LPCWSTR ids[] = { IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE };
-    SetCursor(LoadCursorW(NULL, ids[(int)c < 4 ? (int)c : 0]));
+    static const LPCWSTR ids[] = { IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDC_CROSS, IDC_SIZENS };
+    SetCursor(LoadCursorW(NULL, ids[(int)c < 6 ? (int)c : 0]));
 }
 
 static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {

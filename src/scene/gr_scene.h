@@ -28,6 +28,7 @@
 #include "base/gr_mclock.h"
 #include "base/gr_res.h"
 #include "base/gr_vec.h"
+#include "scene/gr_grade.h"
 #include <windows.h>
 
 typedef uint32_t GrObjId;                       /* every object of a production has one; 0 = none */
@@ -77,6 +78,9 @@ typedef struct GrSource {
     GR_VEC(GrObjId) spares;                     /* in order of preference */
     bool        auto_spare;                     /* take the first present spare when this one is lost */
     GrObjId     using_spare;                    /* 0: itself */
+    /* Its picture's processing, from the raw signal (scene/gr_grade) */
+    GrLevels    grade;                          /* bypass, levels, saturation: properties like any other */
+    GrCurve*    curves;                         /* GR_CURVES of them, made when one is first edited (NULL: all neutral) */
 } GrSource;
 
 typedef struct GrLayer {
@@ -194,6 +198,9 @@ GrSource* gr_src_add(GrProduction* P, GrSrcKind kind, const wchar_t* name);
 GrSource* gr_src_get(GrProduction* P, GrObjId id);
 GrSource* gr_src_find(GrProduction* P, const wchar_t* name);
 void      gr_src_remove(GrProduction* P, GrObjId id);          /* with every layer that shows it */
+/* Its curves to edit, made neutral the first time (NULL: no memory); its whole grade, as the card takes it */
+GrCurve*  gr_src_curves(GrSource* s);
+void      gr_src_grade(const GrSource* s, GrGrade* out);
 /* The source actually shown: itself, or the spare it is using */
 GrSource* gr_src_live(GrProduction* P, GrObjId id);
 bool      gr_src_field(GrProduction* P, GrSource* s, const char* key, const wchar_t* value);

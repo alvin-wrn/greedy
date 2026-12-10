@@ -87,6 +87,15 @@ Not yet: the pictures and sound themselves. In the Preview, devices and files ar
 
 Every picture (screens, windows, cameras, videos, images) starts fitted whole and centered, shrunk with trilinear filtering from its mip levels. The wheel zooms around the pointer up to 6400 %, dragging moves it, **Fit** and **1:1** (or a double click to fit) sit at the bottom right with the zoom; from 200 % pixels are sharp squares, and from 1200 % a grid shows between them and the one under the pointer is outlined. Under the pointer, at the bottom left: that pixel's position and colour (R, G, B, alpha when not opaque, hex), read back from the card one frame later so the view never waits for it.
 
+**Grading (experimental).** Pictures get tabs beside their name: **Picture** (clean), **Curves**, **Hue**, **Levels**, **Scopes**. The grade belongs to the source in the production (a device or a file gets one the first time something is changed), is saved with it and runs on the card as lookup tables: 0.50 ms for a 1080p frame, 0.59 ms for 4K at fit on an integrated GPU, within 1/255 of the same grade computed in memory. The picture keeps all of the Preview in every tab; each tool is a card over a corner of it, as big as the Preview allows (on a small one it uses the bars around the picture and covers more of it rather than shrink past use), so the picture is watched, clean around the card, while it is edited:
+- **Curves:** luma, red, green and blue, square so the diagonal reads as unchanged; monotone (no overshoot), up to 32 points, the histogram of that channel behind, the other curves in use faint. Click the curve to add a point, drag it, double-click or Delete to remove. **Drag on the picture** to bend the curve at that pixel's value (the pixel's place on the curve shows as you point).
+- **Hue:** hue vs hue, hue vs saturation, hue vs luma, on a wheel that wraps around (red at both ends), with the picture's colours as a histogram weighted by how colourful each pixel is. Its first point seeds the six primaries and secondaries; dragging on the picture works here too.
+- **Levels:** input black, gamma and white over the picture's histogram (what is cut is shaded), output black and white, and saturation in the strip (a notch and double-click at 100%).
+- **Scopes:** waveform, RGB parade, vectorscope (75% targets and the skin tone line) and histogram, of the graded picture, as a dark card at the bottom right.
+- **Bypass**, **Split** (the original left of a line you drag, the grade right of it) and **Reset** in the strip at the top.
+
+The grade lives in `scene/gr_grade` (curves and tables) and `scene/gr_gradeedit` (every change, kept in bounds), the analysis in `media/gr_colorscope`, the processing in `gfx/gr_gradepass`; `ui/gr_gradeui` only draws and routes input, so any other tool can drive the same grade. The Scene Composer doesn't show it yet: it doesn't draw real pictures.
+
 Nothing is captured or decoded while the Preview isn't on screen (audio files decode once, whole). ASIO drivers are not opened just to look (that would take the device). Still to come: the cursor in screen captures.
 
 **Bus wiring (experimental).** A bus as two maps side by side: programs playing into the bus's outputs, and Greedy's sends (the inputs) reaching every program. The channels are Greedy's, so the wires end there, facing each other in the middle. A wire is as opaque and as thick as the sound in it right now. Channels are grouped as the height allows (256 outputs read as 15 groups of 18 in a 1600 × 920 window), each group as loud as its loudest channel. It reads levels the bus service keeps per program and per channel only while it is shown, apart from the editor's meters. Not editable; it may change or go.
@@ -234,12 +243,12 @@ On a Ryzen 7 4800H with a Radeon iGPU and an RTX 3050, Windows 11 25H2:
 src/
   base/   containers, clocks, log, incidents, faults, events, resources, budgets, settings, worker pool
   hw/     hardware detection and live performance sampling
-  gfx/    device, swap chain, canvas, atlas, shaders, text, SVG
+  gfx/    device, swap chain, canvas, atlas, shaders, text, SVG, the grade pass
   io/     live device, loopback, screen, window and camera detection
-  media/  the file tree behind the Media Browser, the Preview's sources (screens, windows, cameras, video, image and audio files, audio and its waveform history)
+  media/  the file tree behind the Media Browser, the Preview's sources (screens, windows, cameras, video, image and audio files, audio and its waveform history), colour analysis and scopes
   asio/   Greedy's buses: the driver DLL, the bus service, the sample-rate converter
   engine/ the latency solver
-  scene/  the production (sources, scenes, layers, banks, tasks, its file) and the studio that runs it
+  scene/  the production (sources, scenes, layers, banks, tasks, its file), the studio that runs it, grades and their editing
   ui/     theme, icons, widgets, title bar, menus, docked panels, status bar, the browsers', Preview's, Properties', Scene Composer's and monitor's views, scenes drawn, the bus wiring
   app/    start-up, the frameless window, floating panel windows, the loop
 res/      manifest and resources
@@ -255,7 +264,7 @@ Needs [w64devkit](https://github.com/skeeto/w64devkit) (GCC and windres) on `PAT
 build.bat
 ```
 
-The result is `bin\greedy.exe`, the latency bench `build\gr_latbench.exe`, the production checks `build\gr_scenetest.exe`, the buses' bench `build\gr_busbench.exe` (`gr_busbench [in] [out] [buffer] [programs] [seconds] [timing] [mix] [rate] [sounding] [programs' rate] [format]`) and the bus drivers `bin\GreedyAsio64.dll` and `bin\GreedyAsio32.dll` (the 32-bit one needs w64devkit's `i686-w64-mingw32-gcc`). It targets x86-64-v2 (SSE4.2, POPCNT), which Windows 11 24H2 itself already requires.
+The result is `bin\greedy.exe`, the latency bench `build\gr_latbench.exe`, the production checks `build\gr_scenetest.exe`, the grade pass against memory and its timings `build\gr_gradetest.exe`, the buses' bench `build\gr_busbench.exe` (`gr_busbench [in] [out] [buffer] [programs] [seconds] [timing] [mix] [rate] [sounding] [programs' rate] [format]`) and the bus drivers `bin\GreedyAsio64.dll` and `bin\GreedyAsio32.dll` (the 32-bit one needs w64devkit's `i686-w64-mingw32-gcc`). It targets x86-64-v2 (SSE4.2, POPCNT), which Windows 11 24H2 itself already requires.
 
 ## License
 
