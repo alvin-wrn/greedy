@@ -34,6 +34,7 @@ typedef struct GrLevels {
     float   in_black, in_white, gamma;          /* levels: the input range and its midtone */
     float   out_black, out_white;
     float   saturation;                         /* all of it, 1 = as it is */
+    float   wb_r, wb_g, wb_b;                   /* white balance: gains in linear light, first of all; 1 = as it is */
 } GrLevels;
 
 typedef struct GrGrade {
@@ -59,6 +60,16 @@ void  gr_curve_remove(GrCurve* c, bool periodic, int i);
 /* The six tables: rows 0..2 red, green, blue output for each input; rows 3..5 hue shift (turns, + 0.5),
    saturation (x 2), luma (+ 0.5) for each hue */
 void  gr_grade_luts(const GrGrade* g, float* out);
+
+/* White balance from a colour that should be neutral (a grey card, a white wall), as the picture has it
+   (0..1, sRGB-encoded): the gains, in linear light, that make it grey of the same luminance. False when it
+   is too dark or too saturated to stand for neutral (a channel near black). */
+bool  gr_balance_from(const float rgb[3], float gains[3]);
+/* The gains read as a colour temperature shift and a tint: how far toward blue (+) or amber (-), toward
+   magenta (+) or green (-), in stops; for a readout */
+void  gr_balance_describe(const float gains[3], float* temp, float* tint);
+float gr_srgb_decode(float v);
+float gr_srgb_encode(float v);
 
 /* The hue of a colour as the pass sees it (0..1 from red), its chroma and its luma (Rec. 709); and back */
 float gr_hue_of(float r, float g, float b, float* chroma, float* luma);

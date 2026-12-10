@@ -409,6 +409,33 @@ static void grade_editing(void) {
     gr_grade_point_remove(&P, s, GR_CURVE_MASTER, j);
     gr_grade_of(&P, s, &g);
     CHECK(j >= 0 && g.curve[GR_CURVE_MASTER].n == 2, "a point moved and taken away");
+    /* White balance: a warm grey picked comes out neutral through the tables, its luminance kept */
+    const float warm[3] = { 0.62f, 0.50f, 0.38f };
+    CHECK(gr_grade_balance_pick(&P, s, warm), "a warm grey stands for neutral");
+    const float red[3] = { 0.9f, 0.05f, 0.02f };
+    CHECK(!gr_grade_balance_pick(&P, s, red), "a saturated red can't stand for neutral");
+    gr_grade_reset_curve(&P, s, GR_CURVE_MASTER);
+    gr_grade_set_bypass(&P, s, false);
+    gr_grade_of(&P, s, &g);
+    {
+        static float lut[GR_LUT_ROWS * GR_LUT_N];
+        gr_grade_luts(&g, lut);
+        float o[3], yin = 0.0f, yout = 0.0f;
+        const float k709[3] = { 0.2126f, 0.7152f, 0.0722f };
+        for (int c = 0; c < 3; ++c) {
+            const float fi = warm[c] * (GR_LUT_N - 1);
+            const int i0 = (int)fi;
+            o[c] = lut[c * GR_LUT_N + i0] + (lut[c * GR_LUT_N + i0 + 1] - lut[c * GR_LUT_N + i0]) * (fi - i0);
+            yin += k709[c] * gr_srgb_decode(warm[c]);
+            yout += k709[c] * gr_srgb_decode(o[c]);
+        }
+        CHECK(fabsf(o[0] - o[1]) < 2.0f / 255.0f && fabsf(o[2] - o[1]) < 2.0f / 255.0f, "the picked grey comes out grey");
+        CHECK(fabsf(yin - yout) < 0.005f, "with its luminance");
+        float temp, tint;
+        const float gains[3] = { g.lv.wb_r, g.lv.wb_g, g.lv.wb_b };
+        gr_balance_describe(gains, &temp, &tint);
+        CHECK(temp > 0.0f, "a warm picture is balanced cooler");
+    }
     CHECK(gr_grade_point_add(&P, s, GR_CURVES, 0.5f, 0.5f) == -1 && gr_grade_point_add(&P, 9999, GR_CURVE_MASTER, 0.5f, 0.5f) == -1,
           "no curve or no source: nothing changes");
     gr_prod_free(&P);

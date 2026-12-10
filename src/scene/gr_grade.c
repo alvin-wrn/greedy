@@ -31,6 +31,7 @@ void gr_levels_default(GrLevels* l) {
     memset(l, 0, sizeof *l);
     l->on = true;
     l->in_white = l->gamma = l->out_white = l->saturation = 1.0f;
+    l->wb_r = l->wb_g = l->wb_b = 1.0f;
 }
 
 void gr_grade_default(GrGrade* g) {
@@ -42,6 +43,7 @@ bool gr_grade_neutral(const GrGrade* g) {
     const GrLevels* l = &g->lv;
     if (!l->on) return true;
     if (l->in_black != 0.0f || l->in_white != 1.0f || l->gamma != 1.0f || l->out_black != 0.0f || l->out_white != 1.0f || l->saturation != 1.0f) return false;
+    if (l->wb_r != 1.0f || l->wb_g != 1.0f || l->wb_b != 1.0f) return false;
     for (int c = 0; c < GR_CURVES; ++c) {
         const GrCurve* k = &g->curve[c];
         const float neutral = gr_curve_periodic(c) ? 0.5f : -1.0f;
@@ -181,13 +183,17 @@ void gr_grade_luts(const GrGrade* g, float* out) {
     sample(&g->curve[GR_CURVE_MASTER], false, master, GR_LUT_N);
     const GrLevels* l = &g->lv;
     const float span = fmaxf(l->in_white - l->in_black, 1e-4f), inv_gamma = 1.0f / fmaxf(l->gamma, 0.01f);
+    const float wb[3] = { l->wb_r, l->wb_g, l->wb_b };
     for (int c = 0; c < 3; ++c) {
         float* row = out + c * GR_LUT_N;
         const GrCurve* k = &g->curve[GR_CURVE_R + c];
         if (k->n >= 2) sample(k, false, ch, GR_LUT_N);
         for (int i = 0; i < GR_LUT_N; ++i) {
-            /* levels, then the master curve, then the channel's: each a lookup into the one before */
-            float v = ((float)i / (GR_LUT_N - 1) - l->in_black) / span;
+            /* white balance in linear light, then levels, then the master curve, then the channel's: each a
+               lookup into the one before */
+            float v = (float)i / (GR_LUT_N - 1);
+            if (wb[c] != 1.0f) v = gr_srgb_encode(GR_CLAMP(gr_srgb_decode(v) * wb[c], 0.0f, 1.0f));
+            v = (v - l->in_black) / span;
             v = powf(GR_CLAMP(v, 0.0f, 1.0f), inv_gamma);
             v = l->out_black + v * (l->out_white - l->out_black);
             const float fi = GR_CLAMP(v, 0.0f, 1.0f) * (GR_LUT_N - 1);
@@ -202,4 +208,27 @@ void gr_grade_luts(const GrGrade* g, float* out) {
         }
     }
     for (int c = 0; c < 3; ++c) sample(&g->curve[GR_CURVE_HUE_HUE + c], true, out + (3 + c) * GR_LUT_N, GR_LUT_N);
+}
+
+/* ---- White balance ------------------------------------------------------------------------------------- */
+
+float gr_srgb_decode(float v) { return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f); }
+float gr_srgb_encode(float v) { return v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f; }
+
+bool gr_balance_from(const float rgb[3], float gains[3]) {
+    float lin[3];
+    for (int c = 0; c < 3; ++c) lin[c] = gr_srgb_decode(GR_CLAMP(rgb[c], 0.0f, 1.0f));
+    const float y = 0.2126f * lin[0] + 0.7152f * lin[1] + 0.0722f * lin[2];
+    const float lo = fminf(lin[0], fminf(lin[1], lin[2]));
+    /* A reference must hold some of every channel: near black, or one channel all but gone, says nothing */
+    if (y < 0.002f || lo < y * 0.12f) return false;
+    for (int c = 0; c < 3; ++c) gains[c] = GR_CLAMP(y / lin[c], 0.125f, 8.0f);
+    return true;
+}
+
+void gr_balance_describe(const float gains[3], float* temp, float* tint) {
+    /* Blue against red for temperature, green against both for tint, in stops */
+    const float r = log2f(fmaxf(gains[0], 1e-6f)), g = log2f(fmaxf(gains[1], 1e-6f)), b = log2f(fmaxf(gains[2], 1e-6f));
+    if (temp) *temp = (b - r) * 0.5f;
+    if (tint) *tint = (r + b) * 0.5f - g;
 }

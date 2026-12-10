@@ -75,6 +75,21 @@ void gr_grade_set_level(GrProduction* P, GrObjId src, GrLevel which, float v) {
     done(P, s);
 }
 
+void gr_grade_set_balance(GrProduction* P, GrObjId src, const float gains[3]) {
+    GrSource* s = edit(P, src);
+    if (!s) return;
+    float* d[3] = { &s->grade.wb_r, &s->grade.wb_g, &s->grade.wb_b };
+    for (int c = 0; c < 3; ++c) *d[c] = isfinite(gains[c]) ? GR_CLAMP(gains[c], 0.125f, 8.0f) : 1.0f;
+    done(P, s);
+}
+
+bool gr_grade_balance_pick(GrProduction* P, GrObjId src, const float rgb[3]) {
+    float g[3];
+    if (!gr_balance_from(rgb, g)) return false;
+    gr_grade_set_balance(P, src, g);
+    return true;
+}
+
 void gr_grade_set_bypass(GrProduction* P, GrObjId src, bool bypass) {
     GrSource* s = edit(P, src);
     if (!s) return;

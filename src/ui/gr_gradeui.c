@@ -23,7 +23,7 @@ static const wchar_t* const kScopes[GR_CSCOPES] = { L"Waveform", L"Parade", L"Ve
 
 /* Hit kinds: from 0x40, so the Preview's own ids (small numbers) never meet them */
 enum { K_TAB = 0x41, K_CHAN, K_HUEM, K_SCOPE, K_BTN, K_PLOT, K_SPLIT, K_LEVEL, K_SAT, K_PICK };
-enum { BTN_BYPASS, BTN_SPLIT, BTN_RESET };
+enum { BTN_BYPASS, BTN_SPLIT, BTN_RESET, BTN_WB };
 enum { DRAG_NONE, DRAG_POINT, DRAG_SPLIT, DRAG_LEVEL, DRAG_SAT, DRAG_TAT };
 
 #define TOOL_H   38.0f
@@ -33,6 +33,7 @@ static const uint32_t kChanRgb[4] = { 0xE9E9EF, 0xF0645A, 0x5AD27A, 0x5A9AF0 };
 struct GrGradeUi {
     int tab, chan, huem, scope;
     bool split;
+    bool wb_arm;                                /* the next click on the picture picks what should be neutral */
     float split_k;                              /* where the line is, 0..1 across the picture */
     GrGradePass* pass;
     float lut[GR_LUT_ROWS * GR_LUT_N];
@@ -296,6 +297,9 @@ static void draw_toolbar(GrGradeUi* g, GrUi* ui, GrPanel* p) {
         const float kw = gr_px(ui, 10.0f);
         gr_canvas_rect(c, (GrRectF){ roundf(x + sw * k - kw * 0.5f), cy - kw * 0.5f, kw, kw }, GR_C_TEXT, kw * 0.5f);
         x += sw + gr_px(ui, 14.0f);
+        const float ww = gr_button_width(ui, L"Pick neutral", GR_ICON_COUNT);
+        gr_button(ui, p, gr_id(K_BTN, BTN_WB), (GrRectF){ x, by, ww, bh }, L"Pick neutral", GR_ICON_COUNT, g->wb_arm, true);
+        x += ww + gr_px(ui, 10.0f);
     }
     if (g->tab != TAB_SCOPES) {
         const float wb = gr_button_width(ui, L"Bypass", GR_ICON_COUNT), ws = gr_button_width(ui, L"Split", GR_ICON_COUNT), wr = gr_button_width(ui, L"Reset", GR_ICON_COUNT);
@@ -323,8 +327,16 @@ static void draw_toolbar(GrGradeUi* g, GrUi* ui, GrPanel* p) {
         } else swprintf(s, 112, L"Click the curve: a point  \x00B7  Double-click: remove  \x00B7  Drag on the picture: bend it there");
     } else if (g->tab == TAB_LEVELS) {
         const GrLevels* l = &g->grade.lv;
-        swprintf(s, 112, L"Input %d \x00B7 %.2f \x00B7 %d    Output %d \x00B7 %d", (int)lrintf(l->in_black * 255.0f), l->gamma, (int)lrintf(l->in_white * 255.0f),
-                 (int)lrintf(l->out_black * 255.0f), (int)lrintf(l->out_white * 255.0f));
+        const int n = swprintf(s, 112, L"Input %d \x00B7 %.2f \x00B7 %d    Output %d \x00B7 %d", (int)lrintf(l->in_black * 255.0f), l->gamma,
+                               (int)lrintf(l->in_white * 255.0f), (int)lrintf(l->out_black * 255.0f), (int)lrintf(l->out_white * 255.0f));
+        if (g->wb_arm) swprintf(s, 112, L"Click something that should be grey or white  \x00B7  Esc: cancel");
+        else if (n > 0 && (l->wb_r != 1.0f || l->wb_g != 1.0f || l->wb_b != 1.0f)) {
+            float temp, tint;
+            const float gains[3] = { l->wb_r, l->wb_g, l->wb_b };
+            gr_balance_describe(gains, &temp, &tint);
+            swprintf(s + n, 112 - n, L"    Balance %.2f stop %ls, %.2f %ls", fabsf(temp), temp >= 0.0f ? L"cooler" : L"warmer", fabsf(tint),
+                     tint >= 0.0f ? L"magenta" : L"green");
+        }
     }
     const float tw = gr_font_width(f, s, -1);
     if (s[0] && t.x + t.w - pad - tw > x) gr_text(c, f, t.x + t.w - pad - tw, roundf(t.y + t.h * 0.5f + gr_font_cap(f) * 0.5f), s, GR_C_TEXT_DIM, 0.0f);
@@ -407,6 +419,7 @@ static void handle(GrCanvas* c, GrUi* ui, GrPanel* p, uint32_t id, float x, floa
 
 static void draw_levels(GrGradeUi* g, GrUi* ui, GrPanel* p) {
     GrCanvas* c = ui->canvas;
+    if (g->wb_arm) gr_hit_add(p, gr_id(K_PICK, 1), g->shown, GR_CURSOR_CROSS);
     /* A card in the corner like the curves', wide for the histogram: the picture stays clean around it */
     g->extra = card(g, ui, 2.4f, false);
     const GrRectF e = g->extra;
@@ -584,6 +597,27 @@ static bool picked(const GrGradeUi* g, float x, float y, float* value) {
     return true;
 }
 
+/* The colour of the picture as it came, averaged over 5 x 5 pixels of the copy read back (each already the
+   mean of many of the picture's) around a point of the picture shown */
+static bool avg_under(const GrGradeUi* g, float x, float y, float rgb[3]) {
+    if (!g->have_probe || g->shown.w <= 0.0f || !gr_rectf_has(g->shown, x, y)) return false;
+    const int cx = (int)((x - g->shown.x) / g->shown.w * g->pw), cy = (int)((y - g->shown.y) / g->shown.h * g->ph);
+    float acc[3] = { 0 };
+    int n = 0;
+    for (int dy = -2; dy <= 2; ++dy)
+        for (int dx = -2; dx <= 2; ++dx) {
+            const int px = cx + dx, py = cy + dy;
+            if (px < 0 || py < 0 || px >= g->pw || py >= g->ph) continue;
+            float c[3];
+            gr_color_px(g->before[(size_t)py * g->pw + px], c);
+            for (int k = 0; k < 3; ++k) acc[k] += gr_srgb_decode(c[k]);     /* averaged as light, not as code values */
+            n++;
+        }
+    if (!n) return false;
+    for (int k = 0; k < 3; ++k) rgb[k] = gr_srgb_encode(acc[k] / n);
+    return true;
+}
+
 static void level_at(GrGradeUi* g, int which, float x) {
     const GrRectF b = which >= GR_LEVEL_OUT_BLACK ? g->band_out : g->band_in;
     const float v = GR_CLAMP((x - b.x) / b.w, 0.0f, 1.0f);
@@ -608,13 +642,16 @@ void gr_gradeui_press(GrGradeUi* g, GrPanel* p, uint32_t id, float x, float y, i
     g->drag = DRAG_NONE;
     switch (kind) {
         case K_TAB:
-            if ((int)i != g->tab) { g->tab = (int)i; g->pt = -1; g->probe_key = 0; }
+            if ((int)i != g->tab) { g->tab = (int)i; g->pt = -1; g->probe_key = 0; g->wb_arm = false; }
             break;
         case K_CHAN: g->chan = (int)i; g->pt = -1; break;
         case K_HUEM: g->huem = (int)i; g->pt = -1; break;
         case K_SCOPE: g->scope = (int)i; g->probe_key = 0; break;
         case K_BTN:
-            if (i == BTN_SPLIT) g->split = !g->split;
+            if (i == BTN_WB) {
+                if (clicks == 2) { const float one[3] = { 1, 1, 1 }; gr_grade_set_balance(P, target(g, true), one); g->wb_arm = false; }
+                else g->wb_arm = !g->wb_arm;
+            } else if (i == BTN_SPLIT) g->split = !g->split;
             else if (i == BTN_BYPASS) gr_grade_set_bypass(P, target(g, true), g->grade.lv.on);
             else if (g->tab == TAB_LEVELS) gr_grade_reset_levels(P, target(g, true));
             else { gr_grade_reset_curve(P, target(g, true), cur_curve(g)); g->pt = -1; }
@@ -636,6 +673,13 @@ void gr_gradeui_press(GrGradeUi* g, GrPanel* p, uint32_t id, float x, float y, i
             g->handle = (int)i;
             break;
         case K_PICK: {
+            if (i == 1) {
+                /* White balance: what is under the pointer, a few pixels around, of the picture as it came */
+                float rgb[3];
+                if (avg_under(g, x, y, rgb)) gr_grade_balance_pick(P, target(g, true), rgb);
+                g->wb_arm = false;
+                break;
+            }
             /* The value under the pointer gets a point (or takes the one already there), and dragging up or down
                bends the curve there: the picture is the control */
             if (g->plot.w <= 0.0f) break;
@@ -715,6 +759,7 @@ bool gr_gradeui_move(GrGradeUi* g, float x, float y, bool inside) {
 }
 
 bool gr_gradeui_key(GrGradeUi* g, GrPanel* p, UINT vk) {
+    if (vk == VK_ESCAPE && g->wb_arm) { g->wb_arm = false; gr_panel_damage_all(p); return true; }
     if ((vk == VK_DELETE || vk == VK_BACK) && (g->tab == TAB_CURVES || g->tab == TAB_HUE) && g->pt >= 0) {
         gr_grade_point_remove(gr_studio(), target(g, true), cur_curve(g), g->pt);
         g->pt = -1;

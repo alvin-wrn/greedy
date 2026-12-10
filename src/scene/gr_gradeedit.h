@@ -22,6 +22,10 @@ void    gr_grade_set_level(GrProduction* P, GrObjId src, GrLevel which, float v)
 /* The gamma that puts the input midtone at position t (0..1) between the input black and white */
 float   gr_level_gamma_at(float t);
 float   gr_level_gamma_pos(float gamma);    /* and back */
+/* White balance: gains as gr_balance_from gives them; or from a colour of the picture (sRGB 0..1) that should
+   be neutral, false if it can't stand for neutral */
+void    gr_grade_set_balance(GrProduction* P, GrObjId src, const float gains[3]);
+bool    gr_grade_balance_pick(GrProduction* P, GrObjId src, const float rgb[3]);
 void    gr_grade_set_bypass(GrProduction* P, GrObjId src, bool bypass);
 void    gr_grade_reset_levels(GrProduction* P, GrObjId src);           /* bypass is left as it is */
 void    gr_grade_reset_curve(GrProduction* P, GrObjId src, int curve);

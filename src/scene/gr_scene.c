@@ -28,7 +28,8 @@ static const GrProp kSrcProps[] = {
     P_(GrSource, latency, GR_P_TIME, 0, 0), P_(GrSource, auto_spare, GR_P_BOOL, 0, 0), P_(GrSource, using_spare, GR_P_ID, 0, 0),
     P_(GrSource, grade.on, GR_P_BOOL, 0, 0), P_(GrSource, grade.in_black, GR_P_FLOAT, 0, 1), P_(GrSource, grade.in_white, GR_P_FLOAT, 0, 1),
     P_(GrSource, grade.gamma, GR_P_FLOAT, 0.1f, 10), P_(GrSource, grade.out_black, GR_P_FLOAT, 0, 1), P_(GrSource, grade.out_white, GR_P_FLOAT, 0, 1),
-    P_(GrSource, grade.saturation, GR_P_FLOAT, 0, 4),
+    P_(GrSource, grade.saturation, GR_P_FLOAT, 0, 4), P_(GrSource, grade.wb_r, GR_P_FLOAT, 0.125f, 8), P_(GrSource, grade.wb_g, GR_P_FLOAT, 0.125f, 8),
+    P_(GrSource, grade.wb_b, GR_P_FLOAT, 0.125f, 8),
 };
 static const GrProp kSceneProps[] = {
     P_(GrScene, name, GR_P_TEXT, 0, 0), P_(GrScene, w, GR_P_INT, 16, 16384), P_(GrScene, h, GR_P_INT, 16, 16384),
