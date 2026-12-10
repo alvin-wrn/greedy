@@ -158,6 +158,7 @@ static void draw_wave(View* v, GrUi* ui, GrRectF s, const GrScope* sc) {
     const bool can = file ? !v->whole : v->paused;
     const float bw = gr_button_width(ui, lb, GR_ICON_COUNT);
     gr_button(ui, p, HIT_LIVE, (GrRectF){ s.x + pad, by, bw, bh }, lb, GR_ICON_COUNT, can, can);
+    gr_hit_tip(p, file ? L"Whole file\nAll of it in view (or double-click the waveform)" : L"Live\nBack to following the present after looking back (dragging the waveform, or Space)");
     wchar_t t[160];
     const double sp = v->span;
     if (file) {
@@ -178,11 +179,13 @@ static void draw_wave(View* v, GrUi* ui, GrRectF s, const GrScope* sc) {
                  v->gain < 10.0f ? 1 : 0, v->gain, db_of(v->gain), keep);
     }
     const float base = roundf(s.y + bar_h * 0.5f + gr_font_cap(small) * 0.5f);
-    gr_text(c, small, s.x + pad + bw + gr_px(ui, 12.0f), base, t, GR_C_TEXT_DIM, s.w * 0.6f);
     const wchar_t* hint = file ? L"Wheel: time  \x00B7  Shift+wheel: amplitude  \x00B7  Drag: move  \x00B7  Double-click: whole file"
                                : L"Wheel: time  \x00B7  Shift+wheel: amplitude  \x00B7  Drag: look back  \x00B7  Space: pause";
-    const float hw = gr_font_width(small, hint, -1);
-    if (hw < s.w * 0.38f) gr_text(c, small, s.x + s.w - pad - hw, base, hint, GR_C_TEXT_FAINT, 0.0f);
+    /* The readout and, at the right, the hint while both fit: never over each other */
+    const float hw = gr_font_width(small, hint, -1), tx = s.x + pad + bw + gr_px(ui, 12.0f), tw = gr_font_width(small, t, -1);
+    const bool show_hint = tx + tw + gr_px(ui, 24.0f) + hw <= s.x + s.w - pad;
+    gr_text(c, small, tx, base, t, GR_C_TEXT_DIM, fmaxf(0.0f, s.x + s.w - pad - tx));
+    if (show_hint) gr_text(c, small, s.x + s.w - pad - hw, base, hint, GR_C_TEXT_FAINT, 0.0f);
 
     /* Lanes: the channel's number, its waveform, its levels of the last moment */
     const float ruler_h = gr_px(ui, 24.0f), label_w = gr_px(ui, 30.0f), read_w = gr_px(ui, 92.0f), gap = gr_px(ui, 4.0f);
@@ -368,8 +371,10 @@ static void draw_picture(View* v, GrUi* ui, GrRectF s, ID3D11ShaderResourceView*
     const float by2 = s.y + s.h - m - bh;
     float x = s.x + s.w - m - w1;
     gr_button(ui, p, HIT_ONE, (GrRectF){ x, by2, w1, bh }, L"1:1", GR_ICON_COUNT, false, fabsf(k - 1.0f) > 1e-3f);
+    gr_hit_tip(p, L"1:1\nOne picture pixel on one screen pixel: to judge focus, noise and compression");
     x -= wf + gr_px(ui, 6.0f);
     gr_button(ui, p, HIT_FIT, (GrRectF){ x, by2, wf, bh }, L"Fit", GR_ICON_COUNT, false, v->zoom > 0.0f);
+    gr_hit_tip(p, L"Fit\nThe whole picture in view. The wheel zooms around the pointer; drag to move around");
     if (small) {
         wchar_t t[48];
         swprintf(t, 48, k >= 10.0f ? L"%.0f%%" : L"%.1f%%", k * 100.0f);
@@ -383,18 +388,13 @@ static bool is_picture(int kind) {
     return kind == GR_PREVIEW_SCREEN || kind == GR_PREVIEW_WINDOW || kind == GR_PREVIEW_CAMERA || kind == GR_PREVIEW_VIDEO || kind == GR_PREVIEW_IMAGE;
 }
 
-/* A picture with its grade: the colour tools take their room, the source's grade is applied on the card at the
-   size it is seen, and the tools are drawn over it */
+/* A picture as it leaves its source's processing (its grade, applied on the card at the size it is seen). The
+   Preview is a monitor: the processing is edited in the Video Processing window, never over this picture. */
 static void show_picture(View* v, GrUi* ui, GrRectF s, ID3D11ShaderResourceView* srv, int pw, int ph, uint64_t frame) {
     if (!v->grade) { draw_picture(v, ui, s, srv, pw, ph, true); return; }
-    const GrRectF pic = gr_gradeui_layout(v->grade, ui, s);
-    const bool fitted = gr_gradeui_fitted(v->grade);
-    if (fitted) v->zoom = 0.0f;
-    const float scale = v->zoom > 0.0f ? v->zoom : fminf(pic.w / (float)pw, pic.h / (float)ph);
+    const float scale = v->zoom > 0.0f ? v->zoom : fminf(s.w / (float)pw, s.h / (float)ph);
     ID3D11ShaderResourceView* shown = gr_gradeui_picture(v->grade, ui, &v->src, srv, pw, ph, frame, scale);
-    v->shown = (GrRectF){ 0 };
-    draw_picture(v, ui, pic, shown, pw, ph, !fitted);
-    gr_gradeui_draw(v->grade, ui, &v->panel, v->shown);
+    draw_picture(v, ui, s, shown, pw, ph, true);
 }
 
 /* Zoom by k around a point of the view: the picture point under it stays under it */
@@ -631,10 +631,13 @@ static void draw_transport(View* v, GrUi* ui, GrRectF r, const GrPreviewTranspor
     const float cy = r.y + r.h * 0.5f;
     float x = r.x + pad;
     gr_icon_button(ui, p, HIT_BACK, (GrRectF){ x, roundf(cy - b * 0.5f), b, b }, GR_ICON_STEP_BACK, false);
+    gr_hit_tip(p, L"A frame back (Left; Shift: ten)");
     x += b + gap;
     gr_icon_button(ui, p, HIT_PLAY, (GrRectF){ x, roundf(cy - b * 0.5f), b, b }, tr->paused ? GR_ICON_PLAY : GR_ICON_PAUSE, false);
+    gr_hit_tip(p, tr->paused ? L"Play (Space)" : L"Pause (Space)");
     x += b + gap;
     gr_icon_button(ui, p, HIT_FWD, (GrRectF){ x, roundf(cy - b * 0.5f), b, b }, GR_ICON_STEP_FWD, false);
+    gr_hit_tip(p, L"A frame on (Right; Shift: ten)");
     x += b + gr_px(ui, 12.0f);
     /* Where it is, how long, which frame */
     wchar_t now[24], len[24], t[64];
@@ -658,6 +661,7 @@ static void draw_transport(View* v, GrUi* ui, GrRectF r, const GrPreviewTranspor
     if (tw < gr_px(ui, 40.0f)) { v->track = (GrRectF){ 0 }; return; }
     v->track = (GrRectF){ tx, r.y, tw, r.h };
     gr_hit_add(p, HIT_TRACK, v->track, GR_CURSOR_HAND);
+    gr_hit_tip(p, L"Timeline\nClick or drag to go to a moment (Home, End: start and end)");
     const float th = gr_px(ui, 4.0f);
     const float k = tr->dur > 0 ? (float)fmin(fmax((double)tr->pos / (double)tr->dur, 0.0), 1.0) : 0.0f;
     gr_canvas_rect(c, (GrRectF){ tx, roundf(cy - th * 0.5f), tw, th }, GR_RGB(0x2A2A31), th * 0.5f);
@@ -733,7 +737,7 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
 
     /* What it is, and how it arrives. Hit regions are recorded again with every drawing, of any part: when the
        bar isn't drawn, the tabs keep the place they were last drawn at */
-    const float tabs_w = srv && is_picture(v->src.kind) && v->grade ? gr_gradeui_tabs_width(v->grade, ui) : 0.0f;
+    const float tabs_w = 0.0f;                          /* the colour tools moved to Video Processing */
     GrRectF tabs_at = tabs_w > 0.0f ? v->tabs_at : (GrRectF){ 0 };
     if (gr_canvas_visible(c, bar)) {
         tabs_at = (GrRectF){ 0 };

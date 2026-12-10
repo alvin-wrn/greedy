@@ -35,6 +35,9 @@ static const uint32_t kChanRgb[4] = { 0xE9E9EF, 0xF0645A, 0x5AD27A, 0x5A9AF0 };
 struct GrGradeUi {
     int tab, chan, huem, scope;
     bool split;
+    bool docked;                                /* in a panel of its own: the tools beside the picture, never over it */
+    GrRectF dock, tabs_r;                       /* docked: the tools' area and the tabs' row */
+    int rows;                                   /* the strip's rows as last laid: it wraps when narrow */
     bool wb_arm;                                /* the next click on the picture picks what should be neutral */
     float split_k;                              /* where the line is, 0..1 across the picture */
     GrGradePass* pass;
@@ -195,7 +198,49 @@ float gr_gradeui_tabs_width(GrGradeUi* g, GrUi* ui) {
     return w;
 }
 
-void gr_gradeui_tabs(GrGradeUi* g, GrUi* ui, GrPanel* p, GrRectF r) { gr_tabs(ui, p, K_TAB, r, kTabs, TABS, g->tab); }
+void gr_gradeui_tabs(GrGradeUi* g, GrUi* ui, GrPanel* p, GrRectF r) {
+    /* Docked there is no clean-picture tab: the Preview is the clean picture */
+    static const wchar_t* const kTips[TABS] = {
+        L"Picture\nThe source as it is, clean",
+        L"Curves\nTone: the luma curve and each channel's. Click to add a point, drag it, double-click to remove; drag on the picture to bend the curve at that tone",
+        L"Hue\nHue against hue, saturation or luma: turn, saturate or brighten one range of colours without touching the rest",
+        L"Levels\nBlack and white points, gamma, output range, saturation, and a neutral picked on the picture for white balance",
+        L"Scopes\nWaveform, RGB parade, vectorscope and histogram of the processed picture: measure, don't trust the eye" };
+    const int first = g->docked ? 1 : 0;
+    gr_tabs(ui, p, K_TAB, r, kTabs + first, TABS - first, g->tab - first);
+    for (int i = first; i < TABS; ++i) gr_hit_tip_id(p, gr_id(K_TAB, (uint32_t)(i - first)), kTips[i]);
+}
+
+void gr_gradeui_dock(GrGradeUi* g) {
+    g->docked = true;
+    if (g->tab == TAB_PICTURE) g->tab = TAB_CURVES;
+}
+
+GrRectF gr_gradeui_layout_docked(GrGradeUi* g, GrUi* ui, GrRectF b) {
+    const float th = gr_px(ui, GR_TAB_H) + gr_px(ui, 6.0f), tool = gr_px(ui, TOOL_H), m = gr_px(ui, 8.0f);
+    g->tabs_r = (GrRectF){ b.x + m, b.y + gr_px(ui, 4.0f), fminf(b.w - m * 2.0f, gr_gradeui_tabs_width(g, ui)), gr_px(ui, GR_TAB_H) };
+    const float tool_h = tool * (float)GR_MAX(1, g->rows);
+    g->tool = (GrRectF){ b.x, b.y + th, b.w, tool_h };
+    const GrRectF rest = { b.x, b.y + th + tool_h, b.w, fmaxf(0.0f, b.h - th - tool_h) };
+    g->stage = rest;
+    /* The picture and the tool side by side when there is width, one above the other otherwise; the tool's
+       share follows its shape (a square curve, a wide levels strip, a scope) */
+    const bool hue = g->tab == TAB_HUE, lev = g->tab == TAB_LEVELS;
+    const float aspect = g->tab == TAB_SCOPES ? (g->scope == GR_CSCOPE_VECTOR ? 1.0f : g->scope == GR_CSCOPE_PARADE ? 1.9f : 1.5f) : hue ? 2.0f : lev ? 2.4f : 1.0f;
+    GrRectF pic;
+    if (rest.w > rest.h * 1.25f) {
+        const float tw = fminf(rest.w * 0.5f, fmaxf(rest.w * 0.36f, fminf(rest.h - m * 2.0f, gr_px(ui, 560.0f)) * aspect + m * 2.0f));
+        g->dock = (GrRectF){ rest.x + rest.w - tw, rest.y, tw, rest.h };
+        pic = (GrRectF){ rest.x, rest.y, rest.w - tw, rest.h };
+    } else {
+        const float thh = fminf(rest.h * 0.55f, fmaxf(rest.h * 0.36f, (rest.w - m * 2.0f) / aspect + m * 2.0f));
+        g->dock = (GrRectF){ rest.x, rest.y + rest.h - thh, rest.w, thh };
+        pic = (GrRectF){ rest.x, rest.y, rest.w, rest.h - thh };
+    }
+    return pic;
+}
+
+GrRectF gr_gradeui_tabs_rect(const GrGradeUi* g) { return g->tabs_r; }
 
 GrRectF gr_gradeui_layout(GrGradeUi* g, GrUi* ui, GrRectF s) {
     g->tool = (GrRectF){ 0 };
@@ -216,6 +261,15 @@ static GrRectF usable(const GrGradeUi* g) {
 /* A card in a corner of the picture, of a given shape, as big as the stage allows without hiding most of it:
    the picture stays clean around it */
 static GrRectF card(const GrGradeUi* g, GrUi* ui, float aspect, bool right) {
+    if (g->docked) {
+        /* In its own area beside the picture: as large as the area allows, kept to its shape, centred */
+        const float m = gr_px(ui, 12.0f);
+        const GrRectF d = g->dock;
+        float w = d.w - m * 2.0f, h = w / aspect;
+        if (h > d.h - m * 2.0f) { h = d.h - m * 2.0f; w = h * aspect; }
+        if (w < 60.0f || h < 40.0f) return (GrRectF){ 0 };
+        return (GrRectF){ roundf(d.x + (d.w - w) * 0.5f), roundf(d.y + (d.h - h) * 0.5f), roundf(w), roundf(h) };
+    }
     /* Laid in all of the stage below the strip, bars included: on a small one it covers more of the picture
        rather than shrink past use */
     const GrRectF s = g->stage;
@@ -289,13 +343,18 @@ static void draw_toolbar(GrGradeUi* g, GrUi* ui, GrPanel* p) {
     const GrRectF t = g->tool;
     if (t.w <= 0.0f) return;
     gr_canvas_rect(c, t, GR_RGBA(0x0B0B0E, 0xB8), 0.0f);
-    const float pad = gr_px(ui, 10.0f), bh = gr_px(ui, 24.0f), by = roundf(t.y + (t.h - bh) * 0.5f);
+    const float pad = gr_px(ui, 10.0f), bh = gr_px(ui, 24.0f), row = gr_px(ui, TOOL_H);
+    float by = roundf(t.y + (row - bh) * 0.5f);
     float x = t.x + pad;
+    int rows = 1;
+    /* Each control goes after the last, or starts a new row when it doesn't fit: nothing overlaps when narrow */
+#define FLOW(cw_) do { if (x > t.x + pad && x + (cw_) > t.x + t.w - pad) { x = t.x + pad; by += row; rows++; } } while (0)
     if (g->tab == TAB_CURVES || g->tab == TAB_HUE || g->tab == TAB_SCOPES) {
         const wchar_t* const* labels = g->tab == TAB_CURVES ? kChans : g->tab == TAB_HUE ? kHueModes : kScopes;
         const int n = g->tab == TAB_CURVES ? 4 : g->tab == TAB_HUE ? 3 : GR_CSCOPES;
         const int sel = g->tab == TAB_CURVES ? g->chan : g->tab == TAB_HUE ? g->huem : g->scope;
-        const float w = seg_width(ui, labels, n);
+        const float w = fminf(seg_width(ui, labels, n), t.w - pad * 2.0f);
+        FLOW(w);
         gr_segmented(ui, p, g->tab == TAB_CURVES ? K_CHAN : g->tab == TAB_HUE ? K_HUEM : K_SCOPE, (GrRectF){ x, by, w, bh }, labels, n, sel, true);
         x += w + gr_px(ui, 10.0f);
     } else if (g->tab == TAB_LEVELS) {
@@ -303,7 +362,8 @@ static void draw_toolbar(GrGradeUi* g, GrUi* ui, GrPanel* p) {
         GrFont* f = small_font(ui);
         wchar_t s[32];
         swprintf(s, 32, L"Saturation %.0f%%", g->grade.lv.saturation * 100.0f);
-        if (f) x += gr_text(c, f, x, roundf(t.y + t.h * 0.5f + gr_font_cap(f) * 0.5f), s, GR_C_TEXT_DIM, 0.0f) + gr_px(ui, 10.0f);
+        FLOW((f ? gr_font_width(f, s, -1) : 0.0f) + gr_px(ui, 160.0f));
+        if (f) x += gr_text(c, f, x, roundf(by + bh * 0.5f + gr_font_cap(f) * 0.5f), s, GR_C_TEXT_DIM, 0.0f) + gr_px(ui, 10.0f);
         const float sw = gr_px(ui, 150.0f), th = gr_px(ui, 4.0f);
         g->sat = (GrRectF){ x, by, sw, bh };
         gr_hit_add(p, gr_id(K_SAT, 0), g->sat, GR_CURSOR_SIZEWE);
@@ -315,21 +375,31 @@ static void draw_toolbar(GrGradeUi* g, GrUi* ui, GrPanel* p) {
         gr_canvas_rect(c, (GrRectF){ roundf(x + sw * k - kw * 0.5f), cy - kw * 0.5f, kw, kw }, GR_C_TEXT, kw * 0.5f);
         x += sw + gr_px(ui, 14.0f);
         const float ww = gr_button_width(ui, L"Pick neutral", GR_ICON_COUNT);
+        FLOW(ww);
         gr_button(ui, p, gr_id(K_BTN, BTN_WB), (GrRectF){ x, by, ww, bh }, L"Pick neutral", GR_ICON_COUNT, g->wb_arm, true);
+        gr_hit_tip(p, L"Pick neutral\nThen click something on the picture that should be grey or white: the balance is set from it. Double-click: no balance");
         x += ww + gr_px(ui, 10.0f);
     }
     if (g->tab != TAB_SCOPES) {
         const float wb = gr_button_width(ui, L"Bypass", GR_ICON_COUNT), ws = gr_button_width(ui, L"Split", GR_ICON_COUNT), wr = gr_button_width(ui, L"Reset", GR_ICON_COUNT);
+        FLOW(wb);
         gr_button(ui, p, gr_id(K_BTN, BTN_BYPASS), (GrRectF){ x, by, wb, bh }, L"Bypass", GR_ICON_COUNT, !g->grade.lv.on, true);
+        gr_hit_tip(p, L"Bypass\nThe source without its processing, everywhere it is used, until turned back on");
         x += wb + gr_px(ui, 6.0f);
+        FLOW(ws);
         gr_button(ui, p, gr_id(K_BTN, BTN_SPLIT), (GrRectF){ x, by, ws, bh }, L"Split", GR_ICON_COUNT, g->split, true);
+        gr_hit_tip(p, L"Split\nBefore on the left of a line, after on its right; drag the line");
         x += ws + gr_px(ui, 6.0f);
         if (g->tab != TAB_PICTURE) {
+            FLOW(wr);
             gr_button(ui, p, gr_id(K_BTN, BTN_RESET), (GrRectF){ x, by, wr, bh }, L"Reset", GR_ICON_COUNT, false, true);
+            gr_hit_tip(p, L"Reset\nThis tab's adjustment back to neutral");
             x += wr + gr_px(ui, 6.0f);
         }
     }
     /* The readout, at the right: the point held, or under the pointer */
+#undef FLOW
+    if (rows != g->rows) { g->rows = rows; if (g->docked) gr_panel_damage_all(p); }
     GrFont* f = small_font(ui);
     if (!f) return;
     wchar_t s[112] = L"";
@@ -358,7 +428,7 @@ static void draw_toolbar(GrGradeUi* g, GrUi* ui, GrPanel* p) {
         }
     }
     const float tw = gr_font_width(f, s, -1);
-    if (s[0] && t.x + t.w - pad - tw > x) gr_text(c, f, t.x + t.w - pad - tw, roundf(t.y + t.h * 0.5f + gr_font_cap(f) * 0.5f), s, GR_C_TEXT_DIM, 0.0f);
+    if (s[0] && t.x + t.w - pad - tw > x) gr_text(c, f, t.x + t.w - pad - tw, roundf(by + bh * 0.5f + gr_font_cap(f) * 0.5f), s, GR_C_TEXT_DIM, 0.0f);
 }
 
 static void draw_plot(GrGradeUi* g, GrUi* ui, GrPanel* p) {
@@ -678,7 +748,7 @@ void gr_gradeui_press(GrGradeUi* g, GrPanel* p, uint32_t id, float x, float y, i
     g->drag = DRAG_NONE;
     switch (kind) {
         case K_TAB:
-            if ((int)i != g->tab) { g->tab = (int)i; g->pt = -1; g->probe_key = 0; g->wb_arm = false; }
+            if ((int)i + (g->docked ? 1 : 0) != g->tab) { g->tab = (int)i + (g->docked ? 1 : 0); g->pt = -1; g->probe_key = 0; g->wb_arm = false; }
             break;
         case K_CHAN: g->chan = (int)i; g->pt = -1; break;
         case K_HUEM: g->huem = (int)i; g->pt = -1; break;

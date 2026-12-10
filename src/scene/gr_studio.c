@@ -13,6 +13,7 @@ static GrTime g_changed_at;
 static wchar_t g_path[MAX_PATH];
 static int g_sub;
 static GrObjId g_rec;               /* the task being recorded */
+static GrTime  g_rec_t0;            /* when recording began: steps land at their moment from it */
 static uint32_t g_seen;             /* the version last told */
 
 static void changed(void* ctx, GrObjType what, GrObjId id) {
@@ -66,10 +67,7 @@ GrProduction* gr_studio(void) { return &g_prod; }
 uint32_t gr_studio_topic(void) { return g_topic; }
 const wchar_t* gr_studio_path(void) { return g_path; }
 
-bool gr_studio_busy(void) {
-    for (size_t i = 0; i < g_prod.banks.count; ++i) if (g_prod.banks.items[i].running && !g_prod.banks.items[i].manual) return true;
-    return g_prod.runs.count > 0;
-}
+bool gr_studio_busy(void) { return gr_prod_moving(&g_prod); }
 
 bool gr_studio_tick(void) {
     const GrTime now = gr_now();
@@ -78,6 +76,9 @@ bool gr_studio_tick(void) {
     if (g_prod.version != g_seen) {
         g_seen = g_prod.version;
         if (!g_posted) g_posted = gr_event_post(g_topic, GR_OBJ_BANK, 0, NULL);
+    } else if (g_prod.runs.count && !g_posted) {
+        /* A task waiting for its next moment changes nothing, but its timeline's playhead moves */
+        g_posted = gr_event_post(g_topic, GR_OBJ_TASK, 0, NULL);
     }
     if (g_prod.dirty && g_path[0] && now - g_changed_at > GR_TIME_SECOND) {
         if (!gr_prod_save(&g_prod, g_path)) { gr_log("Studio   %ls", g_prod.error); g_changed_at = now; }
@@ -90,6 +91,7 @@ GrObjId gr_studio_record_start(void) {
     for (int n = 1;; ++n) { swprintf(name, 64, L"Recorded %d", n); if (!gr_task_find(&g_prod, name)) break; }
     GrTask* t = gr_task_add(&g_prod, name);
     g_rec = t ? t->id : 0;
+    g_rec_t0 = gr_now();
     return g_rec;
 }
 
@@ -104,11 +106,12 @@ void gr_studio_record(GrActKind act, const wchar_t* target, const char* prop, co
         GrStep* last = &t->steps.items[t->steps.count - 1];
         if (act == GR_ACT_SET && last->act == GR_ACT_SET && !wcscmp(last->target, target) && !strcmp(last->prop, prop ? prop : "")) {
             wcsncpy(last->value, value ? value : L"", GR_COUNT(last->value) - 1);
+            last->at_ms = (float)((double)(gr_now() - g_rec_t0) / 1e6);
             changed(NULL, GR_OBJ_TASK, t->id);
             return;
         }
     }
-    gr_task_step(t, act, target, prop, value);
+    if (gr_task_step(t, act, target, prop, value)) t->steps.items[t->steps.count - 1].at_ms = (float)((double)(gr_now() - g_rec_t0) / 1e6);
     g_prod.dirty = true;
     changed(NULL, GR_OBJ_TASK, t->id);
 }

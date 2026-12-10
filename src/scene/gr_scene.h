@@ -16,9 +16,11 @@
      on air, and transitions between them (cut, mix, dip, wipe, push, stinger) run automatically or by a
      T-bar. A production may have as many banks as it has programme outputs (main, clean feed, a screen in
      the studio...).
-   - Tasks are sequences of steps (switch, show, hide, set any property, fill a title's field, take a spare,
-     mark or play a replay, wait, run another task) with named parameters ($name) given when they are run
-     live: one "Goal" task shows the score with whatever team and minute it is called with.
+   - Tasks are timelines of steps (switch, show, hide, set any property, fill a title's field, take a spare,
+     mark or play a replay, run another task), each at its moment from the start; a number set over a
+     duration moves there along an easing curve (a fade, a move, a gain ride). Named parameters ($name) are
+     given when a task is run live: one "Goal" task shows the score with whatever team and minute it is
+     called with. Older productions' waits become moments when they are read.
 
    Every property of every object has a name and a type in one table: the same names are saved to the
    production file, set by tasks ("+=10" and "-=0.5" move a number), and listed by the interface. Nothing has
@@ -101,6 +103,8 @@ typedef struct GrLayer {
     float    in_ms, out_ms;                     /* how long it takes to come in and go out */
 } GrLayer;
 
+typedef struct GrGuide { bool vertical; float at; } GrGuide;   /* a guide line across a scene's canvas, in its pixels */
+
 typedef struct GrScene {
     GrObjId  id;
     wchar_t  name[64];
@@ -109,6 +113,7 @@ typedef struct GrScene {
     GrColor  bg;
     uint32_t sample_rate;
     GR_VEC(GrLayer) layers;                     /* bottom to top */
+    GR_VEC(GrGuide) guides;                     /* where layers snap to, set on the rulers */
 } GrScene;
 
 typedef struct GrBank {
@@ -137,12 +142,20 @@ typedef enum GrActKind {
     GR_ACT_SPARE,                               /* target: a source; value: a spare's name, empty for the next */
     GR_ACT_MARK,                                /* target: a replay */
     GR_ACT_REPLAY,                              /* target: a replay; value: the mark (-1 live, empty the last); prop "speed" */
-    GR_ACT_WAIT,                                /* value: milliseconds */
+    GR_ACT_WAIT,                                /* value: milliseconds (older tasks; read as moments) */
     GR_ACT_RUN,                                 /* target: a task; value: its arguments, separated by | */
     GR_ACT_KINDS
 } GrActKind;
 
-typedef struct GrStep { GrActKind act; wchar_t target[96]; char prop[24]; wchar_t value[160]; } GrStep;
+typedef enum GrEase { GR_EASE_LINEAR, GR_EASE_INOUT, GR_EASE_IN, GR_EASE_OUT, GR_EASE_HOLD, GR_EASES } GrEase;
+typedef struct GrStep {
+    GrActKind act; wchar_t target[96]; char prop[24]; wchar_t value[160];
+    float     at_ms;                            /* when, from the task's start */
+    float     dur_ms;                           /* GR_ACT_SET of a number: how long it takes to get there (0: at once) */
+    uint8_t   ease;                             /* GrEase */
+} GrStep;
+float     gr_ease(GrEase e, float t);           /* 0..1 to 0..1 */
+extern const char* const gr_ease_names[GR_EASES];
 typedef struct GrParam { wchar_t name[32]; wchar_t def[96]; } GrParam;
 
 typedef struct GrTask {
@@ -157,10 +170,22 @@ typedef struct GrRun {
     GrObjId  task;
     size_t   step;
     GrTime   wake;
+    GrTime   t0;                                /* its start: steps fire at t0 + at_ms */
     int      depth;                             /* tasks run by tasks */
     wchar_t  args[8][96];
     int      nargs;
 } GrRun;
+
+/* A number moving under a running task, toward its value along an easing curve */
+typedef struct GrAnim {
+    GrObjType type;
+    GrObjId   obj, scene;                       /* scene: a layer's */
+    const struct GrProp* prop;
+    double    from, to;
+    GrTime    t0, dur;
+    uint8_t   ease;
+    GrObjId   task;
+} GrAnim;
 
 typedef struct GrProduction {
     GR_VEC(GrSource) sources;
@@ -168,6 +193,8 @@ typedef struct GrProduction {
     GR_VEC(GrBank)   banks;
     GR_VEC(GrTask)   tasks;
     GR_VEC(GrRun)    runs;
+    /* Numbers moving under a running task: one per object and property (a new one takes over) */
+    GR_VEC(GrAnim)   anims;
     GrObjId  next_id;
     uint32_t version;                           /* changes with every change */
     bool     dirty;                             /* not saved since */
@@ -192,6 +219,7 @@ bool      gr_prod_load(GrProduction* P, const wchar_t* path);   /* replaces what
 void      gr_prod_resolve(GrProduction* P);
 /* Advances transitions and running tasks to `now`; true if anything changed */
 bool      gr_prod_tick(GrProduction* P, GrTime now);
+bool      gr_prod_moving(const GrProduction* P);    /* transitions, runs or moves going on */
 
 /* ---- Objects ---- */
 GrSource* gr_src_add(GrProduction* P, GrSrcKind kind, const wchar_t* name);
@@ -235,6 +263,11 @@ GrTask*   gr_task_find(GrProduction* P, const wchar_t* name);
 void      gr_task_remove(GrProduction* P, GrObjId id);
 bool      gr_task_step(GrTask* t, GrActKind act, const wchar_t* target, const char* prop, const wchar_t* value);
 bool      gr_task_param(GrTask* t, const wchar_t* name, const wchar_t* def);
+/* Steps in time order (stable); older waits made into moments. Called on load and before a run. */
+void      gr_task_sort(GrTask* t);
+float     gr_task_length(const GrTask* t);      /* ms: the end of its last step */
+void      gr_task_stop(GrProduction* P, GrObjId task);           /* its runs and moves end where they are */
+bool      gr_task_running(const GrProduction* P, GrObjId task, GrTime now, float* at_ms);   /* where it is */
 /* After changing an object's steps, params or fields directly: saved and told like any other change */
 void      gr_prod_touch(GrProduction* P, GrObjType t, GrObjId id);
 /* A step as one line, "act | target | prop | value", and back; false: an action it does not know */

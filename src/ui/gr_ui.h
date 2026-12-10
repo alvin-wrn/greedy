@@ -18,6 +18,7 @@ typedef struct GrUi {
     bool      active;           /* the window has the focus */
     bool      reduced_motion;   /* Windows' animations are off, or battery saver is on */
     GrDevice* dev;              /* the device it draws with: for pictures made on the card */
+    const void* window;         /* which window it draws: tooltips go to the one their control is in */
 } GrUi;
 
 /* DIPs to whole pixels */

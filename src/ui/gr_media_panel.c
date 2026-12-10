@@ -355,9 +355,13 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     /* Search, filters, read again */
     v->r_search = (GrRectF){ x, y, w - (bh + gap) * 3.0f, bh };
     gr_textbox(ui, p, HIT_SEARCH, v->r_search, &v->search, L"Search files", GR_ICON_SEARCH, v->typing && p->focused);
+    gr_hit_tip(p, L"Search\nFiles whose name contains these words, in every folder added");
     gr_icon_button(ui, p, HIT_ADD, (GrRectF){ x + w - bh * 3.0f - gap * 2.0f, y, bh, bh }, GR_ICON_PLUS, false);
+    gr_hit_tip(p, L"Add a folder\nIts media files (and its subfolders') are listed here, read in the background");
     gr_icon_button(ui, p, HIT_FILTERS, (GrRectF){ x + w - bh * 2.0f - gap, y, bh, bh }, GR_ICON_FILTER, v->filters_open || filtering(v));
+    gr_hit_tip(p, L"Filters\nBy type, extension and size");
     gr_icon_button(ui, p, HIT_REFRESH, (GrRectF){ x + w - bh, y, bh, bh }, GR_ICON_REFRESH, false);
+    gr_hit_tip(p, L"Read again\nThe folders read from disk once more, for files added or removed outside Greedy");
     y += bh;
     if (v->filters_open) y = draw_filters(v, ui, x, y, w);
     /* What is shown, of what is loaded */
@@ -374,9 +378,10 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
         else if (reading) wcscpy(state, L" \x00B7 reading\x2026");
         if (filtering(v)) swprintf(line, 128, L"%ls of %ls files%ls", b, a, state);
         else swprintf(line, 128, L"%ls files%ls", a, state);
-        gr_text(ui->canvas, f, x, y, line, GR_C_TEXT_FAINT, w - gr_px(ui, 60.0f));
+        const wchar_t* clear = L"Clear filters";
+        const float cw = filtering(v) ? gr_font_width(f, clear, -1) + gr_px(ui, 10.0f) : 0.0f;
+        gr_text(ui->canvas, f, x, y, line, GR_C_TEXT_FAINT, fmaxf(gr_px(ui, 30.0f), w - cw));
         if (filtering(v)) {
-            const wchar_t* clear = L"Clear filters";
             const float cw = gr_font_width(f, clear, -1);
             const GrRectF cr = { x + w - cw, y - gr_px(ui, 12.0f), cw, gr_px(ui, 16.0f) };
             gr_hit_add(p, HIT_CLEAR, cr, GR_CURSOR_HAND);

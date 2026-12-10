@@ -1,3 +1,4 @@
+#include "ui/gr_tooltip.h"
 #include "app/gr_panelwin.h"
 #include "app/gr_frame.h"
 #include "base/gr_log.h"
@@ -11,7 +12,7 @@ static const wchar_t kClass[] = L"GreedyPanel";
 static float scale_of(const GrPanelWin* p) { return (float)p->dpi / 96.0f; }
 
 static GrUi ui_of(GrPanelWin* p) {
-    GrUi ui = { p->host.canvas, p->host.fonts, p->host.icons, scale_of(p), 1.0f / 60.0f, p->active, p->reduced_motion, p->host.dev };
+    GrUi ui = { p->host.canvas, p->host.fonts, p->host.icons, scale_of(p), 1.0f / 60.0f, p->active, p->reduced_motion, p->host.dev, p };
     return ui;
 }
 
@@ -61,6 +62,7 @@ void gr_panelwin_render(GrPanelWin* p) {
             gr_panel_draw(panel, &ui, dk->body);
             gr_canvas_clip(c, outer);
         }
+        gr_tooltip_draw(&ui, (float)p->w, (float)p->h);
         if (gr_canvas_end(c, d)) break;
     }
     /* As in the main window: this frame's changes and the last one's go to the buffer, the compositor
@@ -174,6 +176,9 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_MOUSELEAVE: {
+#ifdef GR_TEST_HOVER
+            return 0;           /* test builds driven by posted moves: the real cursor is elsewhere */
+#endif
             p->tracking = false;
             set_hover(p, GR_DOCK_NONE, -1);
             GrPanel* panel = gr_group_panel(p->group);

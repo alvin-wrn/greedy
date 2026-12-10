@@ -20,6 +20,11 @@ void       gr_gradeui_lost(GrGradeUi* g);                     /* the drawing dev
 bool       gr_gradeui_owns(uint32_t id);                       /* a hit id of these tools */
 bool       gr_gradeui_fitted(const GrGradeUi* g);              /* a tool shows: the picture is fitted, not zoomed */
 
+/* In a panel of its own (Video Processing): no clean-picture tab, and the tools get an area beside the
+   picture instead of lying over it. layout_docked gives the picture's place in body, the tabs go in tabs_rect. */
+void       gr_gradeui_dock(GrGradeUi* g);
+GrRectF    gr_gradeui_layout_docked(GrGradeUi* g, GrUi* ui, GrRectF body);
+GrRectF    gr_gradeui_tabs_rect(const GrGradeUi* g);
 /* The tabs' width, and the tabs drawn in r (the Preview's bar) */
 float      gr_gradeui_tabs_width(GrGradeUi* g, GrUi* ui);
 void       gr_gradeui_tabs(GrGradeUi* g, GrUi* ui, GrPanel* p, GrRectF r);

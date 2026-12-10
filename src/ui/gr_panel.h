@@ -22,7 +22,7 @@
 
 typedef enum GrCursor { GR_CURSOR_ARROW, GR_CURSOR_HAND, GR_CURSOR_IBEAM, GR_CURSOR_SIZEWE, GR_CURSOR_CROSS, GR_CURSOR_SIZENS } GrCursor;
 
-typedef struct GrHit { uint32_t id; GrRectF r; uint8_t cursor; } GrHit;
+typedef struct GrHit { uint32_t id; GrRectF r; uint8_t cursor; int32_t tip; } GrHit;   /* tip: offset in the panel's tips, -1 none */
 
 typedef struct GrPanel GrPanel;
 
@@ -47,17 +47,23 @@ struct GrPanel {
     void           (*damage)(void* host, GrPanel* p, GrRectF r);   /* r empty: the whole body */
     /* Kept by the workspace and the helpers below */
     GR_VEC(GrHit)  hits;
+    GR_VEC(wchar_t) tips;               /* the hits' tooltips, made again with them at each draw */
     uint32_t       hot, active;         /* under the mouse; held down */
     bool           focused;             /* takes the keyboard */
     bool           shown;               /* visible now */
     int            clicks;              /* of the press going on: 2 = double click */
     GrRectF        body;                /* where it was last drawn */
-    GrUi           ui;                  /* what it was last drawn with: for measuring between draws */
+    GrUi           ui;                  /* what it was last drawn with: for measuring between draws (ui.window: where) */
 };
 
 /* ---- For the panel, while drawing ---- */
 void     gr_hit_add(GrPanel* p, uint32_t id, GrRectF r, GrCursor cursor);
 GrRectF  gr_hit_rect(const GrPanel* p, uint32_t id);              /* empty if it isn't there */
+/* A tooltip for the hit just added, or for the last one with this id: what it is and what it does, shown when
+   the mouse rests on it (ui/gr_tooltip). The text is copied. */
+void     gr_hit_tip(GrPanel* p, const wchar_t* text);
+void     gr_hit_tip_id(GrPanel* p, uint32_t id, const wchar_t* text);
+const wchar_t* gr_hit_tip_of(const GrPanel* p, uint32_t id);      /* NULL: none */
 void     gr_panel_damage(GrPanel* p, GrRectF r);
 void     gr_panel_damage_all(GrPanel* p);
 void     gr_panel_damage_hit(GrPanel* p, uint32_t id);

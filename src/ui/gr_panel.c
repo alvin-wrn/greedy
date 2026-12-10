@@ -1,5 +1,7 @@
 #include "ui/gr_panel.h"
 #include "base/gr_fault.h"
+#include "ui/gr_tooltip.h"
+#include <wchar.h>
 
 /* Every call into a panel runs inside its component's guard: a panel that crashes is stopped and
    shows that it stopped; the window and the other panels go on */
@@ -39,7 +41,7 @@ void gr_hit_add(GrPanel* p, uint32_t id, GrRectF r, GrCursor cursor) {
     const float x0 = fmaxf(r.x, b.x), y0 = fmaxf(r.y, b.y);
     const float x1 = fminf(r.x + r.w, b.x + b.w), y1 = fminf(r.y + r.h, b.y + b.h);
     if (x1 <= x0 || y1 <= y0) return;
-    GrHit h = { id, { x0, y0, x1 - x0, y1 - y0 }, (uint8_t)cursor };
+    GrHit h = { id, { x0, y0, x1 - x0, y1 - y0 }, (uint8_t)cursor, -1 };
     gr_vec_push(&p->hits, h);
 }
 
@@ -59,6 +61,28 @@ GrRectF gr_hit_rect(const GrPanel* p, uint32_t id) {
     return (GrRectF){ 0, 0, 0, 0 };
 }
 
+static void tip_on(GrPanel* p, GrHit* h, const wchar_t* text) {
+    if (!text || !text[0]) return;
+    const size_t n = wcslen(text) + 1, at = p->tips.count;
+    for (size_t i = 0; i < n; ++i) gr_vec_push(&p->tips, text[i]);
+    if (p->tips.count == at + n) h->tip = (int32_t)at;
+}
+
+void gr_hit_tip(GrPanel* p, const wchar_t* text) {
+    if (p->hits.count) tip_on(p, &p->hits.items[p->hits.count - 1], text);
+}
+
+void gr_hit_tip_id(GrPanel* p, uint32_t id, const wchar_t* text) {
+    for (size_t i = p->hits.count; i-- > 0;)
+        if (p->hits.items[i].id == id) { tip_on(p, &p->hits.items[i], text); return; }
+}
+
+const wchar_t* gr_hit_tip_of(const GrPanel* p, uint32_t id) {
+    for (size_t i = p->hits.count; i-- > 0;)
+        if (p->hits.items[i].id == id) return p->hits.items[i].tip >= 0 ? p->tips.items + p->hits.items[i].tip : NULL;
+    return NULL;
+}
+
 void gr_panel_damage(GrPanel* p, GrRectF r) {
     if (p->damage && p->shown && r.w > 0.0f && r.h > 0.0f) p->damage(p->host, p, r);
 }
@@ -73,6 +97,7 @@ void gr_panel_damage_hit(GrPanel* p, uint32_t id) {
 
 void gr_panel_draw(GrPanel* p, GrUi* ui, GrRectF body) {
     gr_vec_clear(&p->hits);
+    gr_vec_clear(&p->tips);
     p->body = body;
     p->ui = *ui;
     if (!gr_comp_ok(p->comp)) {
@@ -101,13 +126,16 @@ void gr_panel_mouse_move(GrPanel* p, float x, float y) {
     if (p->active != GR_HIT_NONE) {
         if (p->drag) { Call c = { .p = p, .kind = C_DRAG, .id = p->active, .x = x, .y = y }; call(&c); }
         set_hot(p, gr_hit_at(p, x, y, NULL) == p->active ? p->active : GR_HIT_NONE);
+        gr_tooltip_hide();
         return;
     }
     set_hot(p, gr_hit_at(p, x, y, NULL));
+    gr_tooltip_track(p, p->hot, x, y);
 }
 
 void gr_panel_mouse_down(GrPanel* p, float x, float y, int clicks, bool shift, bool ctrl) {
     const uint32_t id = gr_hit_at(p, x, y, NULL);
+    gr_tooltip_hide();
     p->focused = true;
     p->clicks = clicks;
     p->active = id;
@@ -129,6 +157,7 @@ void gr_panel_mouse_up(GrPanel* p, float x, float y) {
 void gr_panel_mouse_leave(GrPanel* p) {
     if (p->move) { Call c = { .p = p, .kind = C_MOVE, .flag = false }; call(&c); }
     if (p->active == GR_HIT_NONE) set_hot(p, GR_HIT_NONE);
+    gr_tooltip_forget(p);
 }
 
 bool gr_panel_wheel(GrPanel* p, float x, float y, float dy) {
@@ -161,4 +190,4 @@ void gr_panel_set_visible(GrPanel* p, bool on) {
     if (p->visible) { Call c = { .p = p, .kind = C_VISIBLE, .flag = on }; if (!on || gr_comp_ok(p->comp)) { if (gr_comp_ok(p->comp)) call(&c); else run_call(&c); } }
 }
 
-void gr_panel_free(GrPanel* p) { gr_vec_free(&p->hits); }
+void gr_panel_free(GrPanel* p) { gr_tooltip_forget(p); gr_vec_free(&p->hits); gr_vec_free(&p->tips); }

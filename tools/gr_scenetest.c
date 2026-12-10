@@ -4,6 +4,8 @@
 
 #include "scene/gr_scene.h"
 #include "scene/gr_gradeedit.h"
+#include "scene/gr_layout.h"
+#include "scene/gr_taskedit.h"
 #include "media/gr_colorscope.h"
 #include "base/gr_clock.h"
 #include "base/gr_hdr.h"
@@ -209,7 +211,8 @@ static void studio(void) {
     CHECK(same, "what was loaded saves to the same bytes");
     CHECK(Q.tasks.count == P.tasks.count && Q.scenes.count == P.scenes.count && Q.next_id == P.next_id, "everything came back");
     const GrTask* qg = gr_task_find(&Q, L"Goal");
-    CHECK(qg && qg->steps.count == 7 && qg->params.count == 2 && !wcscmp(qg->steps.items[3].value, L"$minute'"), "tasks come back with their steps and parameters");
+    CHECK(qg && qg->steps.count == 6 && qg->params.count == 2 && !wcscmp(qg->steps.items[3].value, L"$minute'") && qg->steps.items[5].at_ms == 3000.0f,
+          "tasks come back with their steps and parameters (the wait as the next step's moment)");
     DeleteFileW(a);
     DeleteFileW(bb);
     gr_prod_free(&Q);
@@ -526,9 +529,214 @@ static void hdr_math(void) {
     CHECK(fabsf(out / in - 0.5f) < 0.01f, "on a PQ signal the white balance halves the light, as asked");
 }
 
+/* Tasks as timelines: steps at their moments, numbers moved over a duration along their curve */
+static void timelines(void) {
+    printf("Task timelines:\n");
+    GrProduction P;
+    gr_prod_init(&P);
+    GrScene* sc = gr_scene_add(&P, L"Show", 1920, 1080, (GrRate){ 60, 1 });
+    GrSource* s = gr_src_add(&P, GR_SRC_COLOR, L"Bug");
+    const GrObjId sid = s->id;
+    GrBank* b = gr_bank_add(&P, L"Program");
+    const GrObjId bid = b->id;
+    GrLayer* l = gr_layer_add(&P, sc, sid);
+    const GrObjId lid = l->id;
+    l->opacity = 1.0f;
+    GrTask* t = gr_task_add(&P, L"Fade out");
+    gr_task_step(t, GR_ACT_SET, L"Show/Bug", "opacity", L"0");
+    t->steps.items[0].at_ms = 500.0f; t->steps.items[0].dur_ms = 1000.0f; t->steps.items[0].ease = GR_EASE_LINEAR;
+    gr_task_step(t, GR_ACT_HIDE, L"Show/Bug", "", L"");
+    t->steps.items[1].at_ms = 1500.0f;
+    gr_task_step(t, GR_ACT_PREVIEW, L"Show", "", L"");       /* written last, at the start: sorted first */
+    const GrObjId tid = t->id;
+    CHECK(gr_task_length(t) == 1500.0f, "a task is as long as its last step's end");
+    CHECK(gr_task_run(&P, tid, NULL, 0, MS(0)), "runs");
+    l = gr_layer_get(gr_scene_get(&P, sc->id), lid, NULL);
+    CHECK(gr_task_get(&P, tid)->steps.items[0].act == GR_ACT_PREVIEW && gr_bank_get(&P, bid)->preview == sc->id, "the step at 0 ms ran at once");
+    gr_prod_tick(&P, MS(400));
+    CHECK(l->opacity == 1.0f, "before its moment a move has not begun");
+    gr_prod_tick(&P, MS(500));
+    gr_prod_tick(&P, MS(1000));
+    CHECK(fabsf(l->opacity - 0.5f) < 1e-4f, "half way through a linear move, half way there");
+    float at = 0.0f;
+    CHECK(gr_task_running(&P, tid, MS(1000), &at) && fabsf(at - 1000.0f) < 0.01f, "where a running task is");
+    gr_prod_tick(&P, MS(1600));
+    CHECK(l->opacity == 0.0f && !l->visible, "a move lands exactly on its value; a later step runs at its moment");
+    CHECK(!gr_prod_moving(&P), "nothing left moving at the end");
+    /* An eased move: still at both ends, half way in the middle */
+    GrStep* st = &gr_task_get(&P, tid)->steps.items[1];
+    st->ease = GR_EASE_INOUT; st->value[0] = L'1'; st->value[1] = 0;
+    CHECK(fabsf(gr_ease(GR_EASE_INOUT, 0.5f) - 0.5f) < 1e-6f && gr_ease(GR_EASE_INOUT, 0.1f) < 0.1f && gr_ease(GR_EASE_INOUT, 0.9f) > 0.9f, "ease in and out: slow at both ends");
+    /* A relative move, and a stop half way */
+    l->opacity = 0.2f;
+    GrTask* r = gr_task_add(&P, L"Up");
+    gr_task_step(r, GR_ACT_SET, L"Show/Bug", "opacity", L"+=0.6");
+    r->steps.items[0].dur_ms = 200.0f;
+    const GrObjId rid = r->id;
+    gr_task_run(&P, rid, NULL, 0, MS(2000));
+    l = gr_layer_get(gr_scene_get(&P, sc->id), lid, NULL);
+    gr_prod_tick(&P, MS(2100));
+    CHECK(fabsf(l->opacity - 0.5f) < 1e-4f, "a relative move counts from where the number was");
+    gr_task_stop(&P, rid);
+    gr_prod_tick(&P, MS(2300));
+    CHECK(fabsf(l->opacity - 0.5f) < 1e-4f && !gr_prod_moving(&P), "stopped, a move stays where it was");
+    /* Older tasks: waits become moments */
+    GrTask* o = gr_task_add(&P, L"Old");
+    gr_task_step(o, GR_ACT_SHOW, L"Show/Bug", "", L"");
+    gr_task_step(o, GR_ACT_WAIT, L"", "", L"250");
+    gr_task_step(o, GR_ACT_HIDE, L"Show/Bug", "", L"");
+    gr_task_step(o, GR_ACT_WAIT, L"", "", L"100");
+    gr_task_step(o, GR_ACT_SHOW, L"Show/Bug", "", L"");
+    gr_task_sort(o);
+    CHECK(o->steps.count == 3 && o->steps.items[1].at_ms == 250.0f && o->steps.items[2].at_ms == 350.0f, "an older task's waits become its steps' moments");
+    /* Saved and read back with moments, durations and curves */
+    wchar_t path[MAX_PATH];
+    GetTempPathW(MAX_PATH, path);
+    wcscat(path, L"gr_scenetest_tl.greedy");
+    CHECK(gr_prod_save(&P, path), "saved");
+    GrProduction Q;
+    gr_prod_init(&Q);
+    CHECK(gr_prod_load(&Q, path), "loaded");
+    const GrTask* q = gr_task_find(&Q, L"Fade out");
+    CHECK(q && q->steps.count == 3 && q->steps.items[1].at_ms == 500.0f && q->steps.items[1].dur_ms == 1000.0f && q->steps.items[1].ease == GR_EASE_INOUT, "moments, durations and curves come back");
+    DeleteFileW(path);
+    gr_prod_free(&Q);
+    /* 1 000 moves at once, ticked like a 60 Hz loop */
+    for (int i = 0; i < 1000; ++i) {
+        wchar_t n[32];
+        swprintf(n, 32, L"M%d", i);
+        GrSource* m = gr_src_add(&P, GR_SRC_COLOR, n);
+        gr_layer_add(&P, gr_scene_get(&P, sc->id), m->id);
+    }
+    GrTask* many = gr_task_add(&P, L"Many");
+    for (int i = 0; i < 1000; ++i) {
+        wchar_t n[48];
+        swprintf(n, 48, L"Show/M%d", i);
+        gr_task_step(many, GR_ACT_SET, n, "x", L"+=500");
+        many->steps.items[many->steps.count - 1].dur_ms = 1000.0f;
+        many->steps.items[many->steps.count - 1].ease = GR_EASE_INOUT;
+    }
+    const GrObjId mid = many->id;
+    int64_t c0 = gr_clock_ticks();
+    gr_task_run(&P, mid, NULL, 0, MS(10000));
+    int ticks = 0;
+    for (GrTime now = MS(10000); gr_prod_moving(&P) && ticks < 200; now += MS(16.7), ++ticks) gr_prod_tick(&P, now);
+    printf("  1 000 eased moves: %.3f ms a 60 Hz tick (%d ticks)\n", gr_clock_ticks_ms(gr_clock_ticks() - c0) / ticks, ticks);
+    CHECK(!gr_prod_moving(&P), "every move ended");
+    gr_prod_free(&P);
+}
+
+/* Layouts: cells inside the margins, apart by the gap, pictures kept to their shape or filling with even crops */
+static GrStep mk(GrActKind act, const wchar_t* target, const char* prop, const wchar_t* value, float at, float dur) {
+    GrStep s;
+    memset(&s, 0, sizeof s);
+    s.act = act;
+    wcsncpy(s.target, target, 95);
+    strncpy(s.prop, prop, 23);
+    wcsncpy(s.value, value, 159);
+    s.at_ms = at;
+    s.dur_ms = dur;
+    return s;
+}
+
+static void taskedits(void) {
+    printf("Task timelines, edited:\n");
+    GrProduction P;
+    gr_prod_init(&P);
+    const GrObjId id = gr_task_add(&P, L"Open")->id;
+    GrStep s = mk(GR_ACT_SHOW, L"Main/Logo", "", L"", 2000, 0);
+    CHECK(gr_task_add_at(&P, id, &s) == 0, "the first step");
+    s = mk(GR_ACT_CUT, L"", "", L"", 500, 0);
+    CHECK(gr_task_add_at(&P, id, &s) == 0, "an earlier step goes before it");
+    s = mk(GR_ACT_SET, L"Main/Logo", "opacity", L"1", 2000, 800);
+    const int fade = gr_task_add_at(&P, id, &s);
+    CHECK(fade == 2, "a step at the same moment goes after those already there");
+    int i = gr_task_retime(&P, id, fade, 100, 800);
+    GrTask* t = gr_task_get(&P, id);
+    CHECK(i == 0 && t->steps.items[0].act == GR_ACT_SET && t->steps.items[0].at_ms == 100.0f, "retimed: found again where it went");
+    i = gr_task_retime(&P, id, i, -50, -10);
+    CHECK(t->steps.items[i].at_ms == 0.0f && t->steps.items[i].dur_ms == 0.0f, "no moment before the start, no negative duration");
+    int lane_of[8];
+    wchar_t labels[8][64];
+    const int n = gr_task_lanes(t, lane_of, labels, 8);
+    CHECK(n == 3, "three lanes: logo opacity, switcher, logo visibility");
+    CHECK(lane_of[0] != lane_of[1] && lane_of[1] != lane_of[2] && lane_of[0] != lane_of[2], "each step in its own thing's lane");
+    s = mk(GR_ACT_HIDE, L"Main/Logo", "", L"", 5000, 0);
+    i = gr_task_add_at(&P, id, &s);
+    int lane2[8];
+    gr_task_lanes(t, lane2, labels, 8);
+    CHECK(lane2[i] == lane2[2], "showing and hiding a layer share a lane");
+    CHECK(gr_step_cat(&t->steps.items[i]) == GR_CAT_LAYERS && gr_step_cat(&t->steps.items[1]) == GR_CAT_SWITCHER, "categories");
+    GrStep g = mk(GR_ACT_SET, L"Main/Mic", "gain_db", L"-60", 0, 2000);
+    CHECK(gr_step_cat(&g) == GR_CAT_SOUND, "a gain move is sound");
+    wchar_t sum[120];
+    gr_step_summary(&g, sum, 120);
+    CHECK(wcsstr(sum, L"-60") && wcsstr(sum, L"2"), "the summary says where to and how long (its lane names the property)");
+    const uint32_t before = P.version;
+    gr_task_remove_step(&P, id, 0);
+    CHECK(t->steps.count == 3 && P.version != before, "removed, and the production marked changed");
+    gr_prod_free(&P);
+}
+
+static void layouts(void) {
+    printf("Layouts:\n");
+    GrCell c[16];
+    int n = gr_layout_cells(GR_LAYOUT_SIDE, 2, 1920, 1080, 0.05f, 0.02f, c, 16);
+    CHECK(n == 2 && fabsf(c[0].x - 54.0f) < 0.01f && fabsf(c[1].x + c[1].w - (1920.0f - 54.0f)) < 0.01f && fabsf(c[1].x - (c[0].x + c[0].w) - 21.6f) < 0.01f,
+          "side by side: inside the title-safe margins, the gap between them");
+    n = gr_layout_cells(GR_LAYOUT_GRID, 9, 1920, 1080, 0.0f, 0.0f, c, 16);
+    CHECK(n == 9 && fabsf(c[4].x - 640.0f) < 0.01f && fabsf(c[4].y - 360.0f) < 0.01f, "nine pictures: a 3 x 3 grid");
+    n = gr_layout_cells(GR_LAYOUT_GRID, 5, 1920, 1080, 0.0f, 0.0f, c, 16);
+    CHECK(n == 5 && fabsf(c[3].x - 320.0f) < 0.01f, "five: 3 + 2, the short row centred");
+    n = gr_layout_cells(GR_LAYOUT_PIP_BR, 2, 1920, 1080, 0.05f, 0.02f, c, 16);
+    CHECK(n == 2 && c[0].w == 1920.0f && fabsf(c[1].x + c[1].w - 1866.0f) < 0.01f && fabsf(c[1].y + c[1].h - 1026.0f) < 0.01f, "inset: the main full, the inset in its corner inside the margin");
+    float cx, cy;
+    GrCell f = gr_layout_fit((GrCell){ 0, 0, 960, 1080 }, 16.0f / 9.0f, false, &cx, &cy);
+    CHECK(fabsf(f.w - 960.0f) < 0.01f && fabsf(f.h - 540.0f) < 0.01f && fabsf(f.y - 270.0f) < 0.01f, "fitted: kept to its shape, centred");
+    f = gr_layout_fit((GrCell){ 0, 0, 960, 1080 }, 16.0f / 9.0f, true, &cx, &cy);
+    CHECK(f.w == 960.0f && fabsf(cx - (1.0f - (960.0f / 1080.0f) / (16.0f / 9.0f)) * 0.5f) < 1e-5f && cy == 0.0f, "filled: the cell kept, the picture cut evenly at the sides");
+    /* On a scene: picture layers placed, a title left where it was */
+    GrProduction P;
+    gr_prod_init(&P);
+    GrScene* sc = gr_scene_add(&P, L"Talk", 1920, 1080, (GrRate){ 50, 1 });
+    const GrObjId scid = sc->id;
+    for (int i = 0; i < 3; ++i) {
+        wchar_t nm[16];
+        swprintf(nm, 16, L"Cam %d", i + 1);
+        GrSource* s = gr_src_add(&P, GR_SRC_DEVICE, nm);
+        s->w = 1920; s->h = 1080;
+        gr_layer_add(&P, gr_scene_get(&P, scid), s->id);
+    }
+    GrSource* t = gr_src_add(&P, GR_SRC_TITLE, L"Name");
+    GrLayer* tl = gr_layer_add(&P, gr_scene_get(&P, scid), t->id);
+    tl->x = 100; tl->y = 800;
+    const int placed = gr_layout_apply(&P, gr_scene_get(&P, scid), GR_LAYOUT_MAIN_RIGHT, 0.05f, 0.02f, false);
+    sc = gr_scene_get(&P, scid);
+    CHECK(placed == 3 && sc->layers.items[0].w > sc->layers.items[1].w * 2.0f && sc->layers.items[1].x > sc->layers.items[0].x + sc->layers.items[0].w, "main and column: the first camera large, the others to its right");
+    CHECK(sc->layers.items[3].x == 100.0f && sc->layers.items[3].y == 800.0f, "the title is not a picture: left where it was");
+    /* Guides are saved with their scene */
+    GrGuide g = { true, 960.0f };
+    gr_vec_push(&sc->guides, g);
+    wchar_t path[MAX_PATH];
+    GetTempPathW(MAX_PATH, path);
+    wcscat(path, L"gr_scenetest_lay.greedy");
+    gr_prod_save(&P, path);
+    GrProduction Q;
+    gr_prod_init(&Q);
+    gr_prod_load(&Q, path);
+    const GrScene* q = gr_scene_find(&Q, L"Talk");
+    CHECK(q && q->guides.count == 1 && q->guides.items[0].vertical && q->guides.items[0].at == 960.0f && q->layers.count == 4, "guides come back with their scene");
+    DeleteFileW(path);
+    gr_prod_free(&Q);
+    gr_prod_free(&P);
+}
+
 int main(void) {
     gr_clock_init();
     hdr_math();
+    timelines();
+    layouts();
+    taskedits();
     studio();
     grading();
     grade_editing();

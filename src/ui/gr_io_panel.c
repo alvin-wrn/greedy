@@ -228,6 +228,9 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     v->head_h = gr_px(ui, 30.0f);
     static const wchar_t* const tabs[TABS] = { L"ASIO", L"Audio", L"Video" };
     gr_tabs(ui, p, KIND_TAB, (GrRectF){ body.x, body.y, body.w, gr_px(ui, GR_TAB_H) }, tabs, TABS, v->tab);
+    gr_hit_tip_id(p, gr_id(KIND_TAB, 0), L"ASIO\nASIO drivers and Greedy's own buses: the lowest latency audio");
+    gr_hit_tip_id(p, gr_id(KIND_TAB, 1), L"Audio\nMicrophones, line inputs and outputs, and what the computer plays (loopback)");
+    gr_hit_tip_id(p, gr_id(KIND_TAB, 2), L"Video\nScreens, windows and cameras. Double-click one to see it in Preview; drag it into a scene");
     float y = body.y + gr_px(ui, GR_TAB_H) + gr_px(ui, 8.0f);
     const float bh = gr_px(ui, GR_CONTROL_H);
     if (v->tab == TAB_ASIO) {
@@ -237,6 +240,7 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
         const float bw = gr_button_width(ui, label, GR_ICON_PLUS);
         v->r_search = (GrRectF){ x, y, w - bw - gr_px(ui, 6.0f), bh };
         gr_button(ui, p, HIT_NEW_BUS, (GrRectF){ x + w - bw, y, bw, bh }, label, GR_ICON_PLUS, true, cmd && gr_cmd_enabled(cmd));
+        gr_hit_tip(p, L"New bus\nA Greedy bus: a virtual ASIO device other programs can play into and record from, routed by Greedy");
     } else {
         v->r_search = (GrRectF){ x, y, w, bh };
     }

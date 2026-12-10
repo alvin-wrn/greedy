@@ -18,7 +18,7 @@ enum { HIT_SCROLL = 1, HIT_NAME, HIT_REMOVE, HIT_REGISTER, HIT_CONVERT, HIT_APP,
        HIT_OARGS, HIT_ORUN, HIT_OADD_FIELD, HIT_OADD_PARAM, HIT_OADD_STEP,
        HIT_IN = 100, HIT_OUT = 110, HIT_MAXP = 120, HIT_BUF = 130, HIT_RATE = 140, HIT_DELAY = 150 };   /* steppers: id, id+1 (-), id+2 (+) */
 enum { KIND_FOLD = 1, KIND_PROGS, KIND_FMT, KIND_BUFMODE, KIND_NAMES, KIND_TIMING, KIND_PRIO, KIND_ACCESS, KIND_APP,
-       KIND_OBJ0, KIND_OBJ1, KIND_OFIELD, KIND_OPARAM, KIND_OSTEP, KIND_ODEL, KIND_OSEG = 64 /* + slot * OBJ_PROPS + property */ };
+       KIND_OBJ0, KIND_OBJ1, KIND_OFIELD, KIND_OPARAM, KIND_OSTEP, KIND_ODEL, KIND_OTIP = 48, KIND_OSEG = 64 /* + slot * OBJ_PROPS + property */ };
 #define OBJ_PROPS 48                                   /* properties of one type at most */
 enum { ED_PROP, ED_FIELD, ED_NEW_FIELD, ED_PARAM, ED_NEW_PARAM, ED_STEP, ED_NEW_STEP, ED_ARGS };   /* what the text box edits */
 enum { PS_BUS, PS_CHANNELS, PS_ACCESS, PS_FORMAT, PS_TIMING, PS_PROGRAMS, PS_LEVELS, PS_TRANSPORT, PS_DETAILS, PS_FILE,
@@ -596,6 +596,49 @@ static void obj_set_text(Props* v, int slot, int prop, const wchar_t* text) {
 }
 
 /* A row with its label; returns the rect for the control */
+/* What a property is, shown when the pointer rests on its name */
+static const wchar_t* prop_tip(const char* name) {
+    static const struct { const char* name; const wchar_t* tip; } k[] = {
+        { "x", L"X\nThe left edge, in the scene's pixels from its left" }, { "y", L"Y\nThe top edge, in the scene's pixels from its top" },
+        { "w", L"Width\nIn the scene's pixels" }, { "h", L"Height\nIn the scene's pixels" },
+        { "rot", L"Rotation\nIn degrees, clockwise, around the layer's centre" },
+        { "crop_l", L"Crop left\nThe share of the picture cut from its left (0 to 1)" }, { "crop_t", L"Crop top\nThe share cut from its top" },
+        { "crop_r", L"Crop right\nThe share cut from its right" }, { "crop_b", L"Crop bottom\nThe share cut from its bottom" },
+        { "opacity", L"Opacity\n0 transparent, 1 solid. Tasks can move it over time to fade" },
+        { "visible", L"Visible\nShown in the scene. Hidden layers keep their place and settings" },
+        { "locked", L"Locked\nCan't be moved or resized on the stage by accident, nor rearranged by a layout" },
+        { "blend", L"Blend\nHow the layer mixes with what is under it" },
+        { "key", L"Key\nMakes a colour of the picture transparent (green or blue screen)" },
+        { "key_color", L"Key colour\nThe colour made transparent" }, { "key_tol", L"Key tolerance\nHow far from the key colour still goes transparent" },
+        { "gain_db", L"Gain\nThe sound's level in dB: 0 as it comes, \x2212" L"60 silent. Tasks can fade it" },
+        { "mute", L"Mute\nThe sound off, its level kept" }, { "pan", L"Pan\n\x2212" L"1 left, 0 centre, 1 right" },
+        { "delay_ms", L"Delay\nHolds the sound back this many milliseconds, to line it up with a later picture (lip sync)" },
+        { "channels", L"Channels\nThe input channels taken" },
+        { "sync", L"Sync\nWhat this source's timing follows" }, { "latency", L"Latency\nHow late it arrives, measured: used to line sources up" },
+        { "fps", L"Frame rate\nPictures per second of the scene's output" }, { "rate", L"Rate\nSamples or frames per second" },
+        { "sample_rate", L"Sample rate\nThe scene's sound: samples per second" },
+        { "bg", L"Background\nThe colour behind every layer" },
+        { "program", L"Program (PGM)\nThe scene on air now: what the audience sees and hears" },
+        { "preview", L"Preview (PVW)\nThe scene ready to go on air next: Cut or Auto swaps it with Program" },
+        { "trans", L"Transition\nHow Auto takes Preview to air: cut, mix, dip through a colour, wipe or stinger" },
+        { "trans_ms", L"Duration\nHow long Auto's transition takes, in milliseconds" },
+        { "dip", L"Dip colour\nThe colour a dip transition passes through" },
+        { "stinger", L"Stinger\nThe animation played over a stinger transition" },
+        { "in_ms", L"In\nWhere playback starts in the file" }, { "out_ms", L"Out\nWhere playback ends in the file" },
+        { "replay_of", L"Replays\nThe source this replay records continuously" }, { "replay_secs", L"Kept\nSeconds of that source kept ready to replay" },
+        { "replay_speed", L"Speed\nReplay speed: 0.5 is half speed" }, { "play_mark", L"Playing mark\nWhich marked moment plays" },
+        { "auto_spare", L"Auto spare\nSwitches to the spare by itself when this source fails" },
+        { "using_spare", L"Using spare\nThe spare is on now in place of this source" },
+        { "grade", L"Processing\nThe source's picture processing (curves, hue, levels): edited in Video Processing" },
+        { "fourcc", L"Format\nThe pixel format the device delivers" },
+        { "title", L"Graphic\nThe kind of graphic: lower third, score, clock\x2026" }, { "color", L"Colour" },
+        { "source", L"Source\nWhat the layer shows: the same source can be in many layers and scenes" },
+        { "scene", L"Scene\nThe scene nested in this source" }, { "path", L"File\nWhere it is on disk" },
+    };
+    for (size_t i = 0; i < GR_COUNT(k); ++i) if (!strcmp(k[i].name, name)) return k[i].tip;
+    return NULL;
+}
+
 static GrRectF obj_row(GrUi* ui, float x, float y, float w, const wchar_t* label) {
     GrFont* f = font(ui, 400, GR_LABEL_PX);
     const float h = gr_px(ui, GR_CONTROL_H), lw = fminf(w * 0.42f, gr_px(ui, 110.0f));
@@ -668,6 +711,8 @@ static float obj_props(Props* v, GrUi* ui, float x, float y, float w, int slot, 
         label[0] = (wchar_t)towupper(label[0]);
         const GrRectF r = obj_row(ui, x, y, w, label);
         const uint32_t id = gr_id(KIND_OBJ0 + (uint32_t)slot, (uint32_t)i);
+        const wchar_t* tip = prop_tip(pr->name);
+        if (tip) { gr_hit_add(p, gr_id(KIND_OTIP, (uint32_t)(slot * OBJ_PROPS + i)), (GrRectF){ x, r.y, r.x - x, r.h }, GR_CURSOR_ARROW); gr_hit_tip(p, tip); }
         switch (pr->type) {
             case GR_P_BOOL: {
                 const bool on = gr_prop_num(o, pr) != 0.0;
