@@ -41,6 +41,33 @@ typedef enum GrIconId {
     GR_ICON_PAUSE,
     GR_ICON_STEP_BACK,          /* a frame back */
     GR_ICON_STEP_FWD,
+    /* layers */
+    GR_ICON_EYE,
+    GR_ICON_EYE_OFF,
+    GR_ICON_LOCK,
+    GR_ICON_UNLOCK,
+    GR_ICON_TRASH,
+    GR_ICON_ARROW_UP,
+    GR_ICON_ARROW_DOWN,
+    GR_ICON_GROUP,
+    /* drawing tools */
+    GR_ICON_POINTER,
+    GR_ICON_RECT,
+    GR_ICON_ELLIPSE,
+    GR_ICON_POLYGON,
+    GR_ICON_STAR,
+    GR_ICON_TEXT,
+    /* aligning, in GrAlign's order */
+    GR_ICON_ALIGN_LEFT,
+    GR_ICON_ALIGN_HCENTER,
+    GR_ICON_ALIGN_RIGHT,
+    GR_ICON_ALIGN_TOP,
+    GR_ICON_ALIGN_VCENTER,
+    GR_ICON_ALIGN_BOTTOM,
+    GR_ICON_DIST_H,
+    GR_ICON_DIST_V,
+    GR_ICON_SPACE_H,
+    GR_ICON_SPACE_V,
     GR_ICON_COUNT
 } GrIconId;
 

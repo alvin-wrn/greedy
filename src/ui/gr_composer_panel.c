@@ -2,6 +2,7 @@
 #include "base/gr_events.h"
 #include "base/gr_select.h"
 #include "media/gr_preview.h"
+#include "scene/gr_arrange.h"
 #include "scene/gr_compose.h"
 #include "scene/gr_layout.h"
 #include "scene/gr_studio.h"
@@ -25,14 +26,31 @@
 
 enum { HIT_STAGE = 1, HIT_SCENES, HIT_LAYERS, HIT_CUT, HIT_AUTO, HIT_TBAR, HIT_OUT, HIT_NEW_SCENE, HIT_ADD, HIT_UP, HIT_DOWN, HIT_DEL_LAYER,
        HIT_SCROLL_S, HIT_SCROLL_L, HIT_MORE, HIT_LAYOUT, HIT_GUIDES, HIT_SAFE, HIT_RULER_TOP, HIT_RULER_LEFT, HIT_PGM, HIT_PVW,
+       HIT_GROUP, HIT_ALIGN_TO, HIT_SEND, HIT_DISCARD,
        HIT_DUR = 100 /* stepper: +1 -, +2 + */ };
-enum { KIND_SCENE = 1, KIND_LAYER, KIND_EYE, KIND_LOCK, KIND_HANDLE, KIND_TRANS, KIND_GUIDE, KIND_TAB, KIND_SIDETAB, KIND_POP };
-enum { DRAG_NONE, DRAG_MOVE, DRAG_SIZE, DRAG_TBAR, DRAG_SCENE, DRAG_DUR, DRAG_GUIDE };
+enum { KIND_SCENE = 1, KIND_LAYER, KIND_EYE, KIND_LOCK, KIND_HANDLE, KIND_TRANS, KIND_GUIDE, KIND_TAB, KIND_SIDETAB, KIND_POP,
+       KIND_TOOL, KIND_ALIGN, KIND_MODE, KIND_FOLD };
+enum { DRAG_NONE, DRAG_MOVE, DRAG_SIZE, DRAG_TBAR, DRAG_SCENE, DRAG_DUR, DRAG_GUIDE, DRAG_DRAW, DRAG_ROW, DRAG_MARQUEE };
 /* What the popup was opened for, and its commands */
-enum { POP_ADD = 1, POP_MORE, POP_LAYOUT, POP_GUIDES };
+enum { POP_ADD = 1, POP_MORE, POP_LAYOUT, POP_GUIDES, POP_ALIGN };
 enum { CMD_RES = 0x10000, CMD_FILE_SEL = 0x20000, CMD_BROWSE, CMD_MATTE, CMD_TITLE = 0x20100, CMD_NEST = 0x30000,
        CMD_LAYOUT = 0x40000, CMD_FIT = 0x40100, CMD_FILL, CMD_MARGIN, CMD_SHOW_GUIDES = 0x50000, CMD_SNAP, CMD_CENTRE_GUIDES, CMD_THIRDS_GUIDES,
-       CMD_CLEAR_GUIDES, CMD_TRANS = 0x60000, CMD_DUR = 0x60100, CMD_CUT = 0x70000, CMD_AUTO, CMD_OUT, CMD_SAFE };
+       CMD_CLEAR_GUIDES, CMD_TRANS = 0x60000, CMD_DUR = 0x60100, CMD_CUT = 0x70000, CMD_AUTO, CMD_OUT, CMD_SAFE, CMD_ALIGN_TO = 0x80000 };
+/* The drawing tools, and the kind of layer each one draws */
+enum { TOOL_SELECT, TOOL_RECT, TOOL_ELLIPSE, TOOL_POLYGON, TOOL_STAR, TOOL_TEXT, TOOLS };
+static const GrIconId kToolIcon[TOOLS] = { GR_ICON_POINTER, GR_ICON_RECT, GR_ICON_ELLIPSE, GR_ICON_POLYGON, GR_ICON_STAR, GR_ICON_TEXT };
+static const GrLayerKind kToolKind[TOOLS] = { GR_LK_SOURCE, GR_LK_RECT, GR_LK_ELLIPSE, GR_LK_POLYGON, GR_LK_STAR, GR_LK_TEXT };
+static const wchar_t* const kToolTip[TOOLS] = {
+    L"Select (V)\nClick a layer to select it (a group first; double-click to reach inside), Ctrl+click to add or take away, drag on empty canvas to select a box of them",
+    L"Rectangle (R)\nDrag on the stage to draw one: Shift makes it square, Alt draws it from its centre",
+    L"Ellipse (E)\nDrag on the stage to draw one: Shift makes it round, Alt draws it from its centre",
+    L"Polygon (P)\nDrag on the stage to draw one (six sides; change them in Properties): Shift keeps it even, Alt from its centre",
+    L"Star (S)\nDrag on the stage to draw one (five points; change them in Properties): Shift keeps it even, Alt from its centre",
+    L"Text (T)\nClick for a text box, or drag to size it; type its words in Properties",
+};
+static const GrIconId kAlignIcon[GR_ALIGNS] = { GR_ICON_ALIGN_LEFT, GR_ICON_ALIGN_HCENTER, GR_ICON_ALIGN_RIGHT, GR_ICON_ALIGN_TOP, GR_ICON_ALIGN_VCENTER,
+                                                GR_ICON_ALIGN_BOTTOM, GR_ICON_DIST_H, GR_ICON_DIST_V, GR_ICON_SPACE_H, GR_ICON_SPACE_V };
+#define SEL_MAX 512
 
 #define BAR_DIP    38.0f
 #define TOOL_DIP   32.0f
@@ -67,6 +85,21 @@ typedef struct Comp {
     GrObjId    lat_scene;
     uint32_t   lat_version;
     bool       lat_known;
+    /* Designing */
+    bool       prep;                    /* Preparation: editing the scene's draft, unseen, until it is sent to live */
+    int        tool;
+    GrObjId    sel[SEL_MAX];            /* the selection; `layer` is its key (the last clicked) */
+    int        nsel;
+    GrObjId    closed[256];             /* groups shown closed in the layer list */
+    int        nclosed;
+    GR_VEC(GrLayerRow) rows;            /* the layer list as drawn */
+    int        align_to;                /* GrAlignTo */
+    float      draw_x, draw_y;          /* where a tool's drag began, on the canvas */
+    GrRectF    draw_box;                /* what it draws, on the canvas */
+    float      start_x[SEL_MAX], start_y[SEL_MAX];  /* the selection's places when a move began */
+    GrObjId    row_layer, drop_target;  /* a row dragged in the list, and where it would go */
+    int        drop_where;              /* GrDrop; -1: nowhere */
+    GrDrawList plan;                    /* what the stage shows, for picking */
 } Comp;
 
 static Comp* comp_of(GrPanel* p) { return (Comp*)p->ctx; }
@@ -78,17 +111,65 @@ static GrBank* bank(void) {
     return P->banks.count ? &P->banks.items[0] : gr_bank_add(P, L"Program");
 }
 
-static GrScene* scene_of(Comp* v) {
+/* The scene picked in the list (never a draft) */
+static GrScene* live_scene(Comp* v) {
     GrProduction* P = P_();
     GrScene* sc = gr_scene_get(P, v->scene);
-    if (!sc && P->scenes.count) { sc = &P->scenes.items[0]; v->scene = sc->id; }
+    if (sc && !gr_scene_listed(sc)) { v->scene = sc->draft_of; sc = gr_scene_get(P, v->scene); }
+    if (!sc)
+        for (size_t i = 0; i < P->scenes.count && !sc; ++i)
+            if (gr_scene_listed(&P->scenes.items[i])) { sc = &P->scenes.items[i]; v->scene = sc->id; }
     return sc;
 }
 
+/* The scene being edited: the live one, or in Preparation its draft (made the first time). Pointers into the
+   scenes don't outlive a call that may add one. */
+static GrScene* scene_of(Comp* v) {
+    GrScene* sc = live_scene(v);
+    if (!sc || !v->prep) return sc;
+    const GrObjId id = sc->id;
+    GrScene* d = gr_scene_draft(P_(), id, true);
+    return d ? d : gr_scene_get(P_(), id);
+}
+static GrObjId edited_id(Comp* v) { const GrScene* sc = scene_of(v); return sc ? sc->id : 0; }
+
+/* ---- The selection ---- */
+
+static bool sel_has(const Comp* v, GrObjId id) {
+    for (int i = 0; i < v->nsel; ++i) if (v->sel[i] == id) return true;
+    return false;
+}
+static void sel_tell(Comp* v) {
+    if (v->layer) gr_select_object(GR_OBJ_LAYER, v->layer, edited_id(v));
+    else gr_select_object(GR_OBJ_SCENE, v->scene, 0);
+    gr_panel_damage_all(&v->panel);
+}
 static void select_layer(Comp* v, GrObjId id) {
     v->layer = id;
-    if (id) gr_select_object(GR_OBJ_LAYER, id, v->scene);
+    v->nsel = id ? 1 : 0;
+    v->sel[0] = id;
+    if (id) gr_select_object(GR_OBJ_LAYER, id, edited_id(v));
     gr_panel_damage_all(&v->panel);
+}
+static void sel_toggle(Comp* v, GrObjId id) {
+    for (int i = 0; i < v->nsel; ++i)
+        if (v->sel[i] == id) {
+            v->sel[i] = v->sel[--v->nsel];
+            if (v->layer == id) v->layer = v->nsel ? v->sel[v->nsel - 1] : 0;
+            sel_tell(v);
+            return;
+        }
+    if (v->nsel < SEL_MAX) v->sel[v->nsel++] = id;
+    v->layer = id;
+    sel_tell(v);
+}
+/* Layers gone (removed, another scene) leave the selection */
+static void sel_prune(Comp* v, GrScene* sc) {
+    int o = 0;
+    for (int i = 0; i < v->nsel; ++i) if (gr_layer_get(sc, v->sel[i], NULL)) v->sel[o++] = v->sel[i];
+    v->nsel = o;
+    if (v->layer && !gr_layer_get(sc, v->layer, NULL)) v->layer = o ? v->sel[o - 1] : 0;
+    if (v->layer && !sel_has(v, v->layer) && v->nsel < SEL_MAX) v->sel[v->nsel++] = v->layer;
 }
 
 static void record_layer(Comp* v, GrActKind act, const char* prop, const wchar_t* value) {
@@ -118,7 +199,7 @@ static float snap(Comp* v, const GrScene* sc, float at, bool x, float* guide) {
         if (sc->guides.items[i].vertical == x && fabsf(sc->guides.items[i].at - at) < d) { d = fabsf(sc->guides.items[i].at - at); best = sc->guides.items[i].at; }
     for (size_t i = 0; i < sc->layers.count; ++i) {
         const GrLayer* l = &sc->layers.items[i];
-        if (l->id == v->layer || !l->visible) continue;
+        if (sel_has(v, l->id) || !l->visible || l->parent) continue;
         const float e[3] = { x ? l->x : l->y, x ? l->x + l->w * 0.5f : l->y + l->h * 0.5f, x ? l->x + l->w : l->y + l->h };
         for (int k = 0; k < 3; ++k) if (fabsf(e[k] - at) < d) { d = fabsf(e[k] - at); best = e[k]; }
     }
@@ -126,7 +207,17 @@ static float snap(Comp* v, const GrScene* sc, float at, bool x, float* guide) {
     return best;
 }
 
-static GrRectF layer_screen(Comp* v, const GrLayer* l) { return (GrRectF){ v->r_stage.x + l->x * v->k, v->r_stage.y + l->y * v->k, l->w * v->k, l->h * v->k }; }
+static GrRectF layer_screen(Comp* v, GrScene* sc, const GrLayer* l) {
+    const GrRectF b = gr_arrange_bounds(sc, l);
+    return (GrRectF){ v->r_stage.x + b.x * v->k, v->r_stage.y + b.y * v->k, b.w * v->k, b.h * v->k };
+}
+
+/* Turned on the canvas, itself or through a group: its outline isn't a box, and it has no handles */
+static bool turned(GrScene* sc, const GrLayer* l) {
+    float m[6];
+    gr_arrange_matrix(sc, l, m);
+    return fabsf(m[1]) > 1e-5f || fabsf(m[2]) > 1e-5f;
+}
 
 /* The eight handles: corners 0..3 (TL TR BR BL), edges 4..7 (T R B L) */
 static GrRectF handle_rect(const GrUi* ui, GrRectF r, int h) {
@@ -150,7 +241,7 @@ static void drag_layer(Comp* v, float x, float y) {
     if (!l || l->locked) return;
     const GrLayer s = v->start;
     const float dx = (x - v->px) / v->k, dy = (y - v->py) / v->k;
-    const bool free_snap = !v->snap || GetKeyState(VK_MENU) < 0;           /* Alt: no snapping */
+    const bool free_snap = !v->snap || GetKeyState(VK_MENU) < 0 || l->parent;  /* Alt: no snapping; inside groups, none */
     v->guide_x = v->guide_y = -1.0f;
     if (v->drag == DRAG_MOVE) {
         float nx = s.x + dx, ny = s.y + dy;
@@ -164,7 +255,18 @@ static void drag_layer(Comp* v, float x, float y) {
             for (int i = 0; i < 3; ++i) { const float t = snap(v, sc, ny + offy[i], false, &g); if (g >= 0.0f && fabsf(t - (ny + offy[i])) < bd) { bd = fabsf(t - (ny + offy[i])); best = t - offy[i]; v->guide_y = g; } }
             ny = best;
         }
-        set_rect(l, nx, ny, s.w, s.h);
+        /* the whole selection, by what the key layer moved (in each one's own space); held by a selected group, a layer goes with it */
+        const float mx = nx - s.x, my = ny - s.y;
+        for (int i = 0; i < v->nsel; ++i) {
+            GrLayer* m = gr_layer_get(sc, v->sel[i], NULL);
+            if (!m || m->locked) continue;
+            bool held = false;
+            for (int j = 0; j < v->nsel && !held; ++j) held = j != i && gr_layer_in(sc, m->id, v->sel[j]);
+            if (held) continue;
+            float lx, ly;
+            gr_arrange_delta(sc, m, mx, my, &lx, &ly);
+            set_rect(m, v->start_x[i] + lx, v->start_y[i] + ly, m->w, m->h);
+        }
     } else {
         const int h = v->handle;
         float x0 = s.x, y0 = s.y, x1 = s.x + s.w, y1 = s.y + s.h;
@@ -305,12 +407,18 @@ static void draw_scenes(Comp* v, GrUi* ui, GrRectF r, bool header) {
                      : r.y + gr_px(ui, 4.0f);
     v->r_scenes = (GrRectF){ r.x, y, r.w, fmaxf(0.0f, r.y + r.h - y) };
     v->s_scenes.view = v->r_scenes.h;
-    v->s_scenes.content = rh * (float)P->scenes.count;
+    /* Drafts (scenes being prepared) are no scenes of their own: they show in the stage, in Preparation */
+    size_t listed = 0;
+    for (size_t i = 0; i < P->scenes.count; ++i) listed += gr_scene_listed(&P->scenes.items[i]);
+    v->s_scenes.content = rh * (float)listed;
     gr_scroll_clamp(&v->s_scenes);
     const GrRectI o = gr_canvas_clip_push(c, gr_recti_of(v->r_scenes));
-    for (size_t i = (size_t)(v->s_scenes.pos / rh); i < P->scenes.count; ++i) {
+    size_t row_i = 0;
+    for (size_t i = 0; i < P->scenes.count; ++i) {
         const GrScene* sc = &P->scenes.items[i];
-        const GrRectF row = { r.x, v->r_scenes.y + rh * (float)i - v->s_scenes.pos, r.w, rh };
+        if (!gr_scene_listed(sc)) continue;
+        const GrRectF row = { r.x, v->r_scenes.y + rh * (float)row_i++ - v->s_scenes.pos, r.w, rh };
+        if (row.y + row.h < v->r_scenes.y) continue;
         if (row.y > v->r_scenes.y + v->r_scenes.h) break;
         const uint32_t id = gr_id(KIND_SCENE, (uint32_t)i);
         if (sc->id == v->scene) gr_canvas_rect(c, row, GR_C_SELECTED, 0.0f);
@@ -321,7 +429,8 @@ static void draw_scenes(Comp* v, GrUi* ui, GrRectF r, bool header) {
         if (on || next) gr_canvas_rect(c, (GrRectF){ row.x, row.y + gr_px(ui, 3.0f), gr_px(ui, 3.0f), row.h - gr_px(ui, 6.0f) }, on ? PGM_C : PVW_C, 0.0f);
         gr_text(c, f, row.x + pad, base, sc->name, GR_C_TEXT, row.w - pad * 2.0f - gr_px(ui, 40.0f));
         wchar_t n[16];
-        swprintf(n, 16, L"%zu", sc->layers.count);
+        const GrScene* dr = gr_scene_draft(P, sc->id, false);
+        swprintf(n, 16, dr && gr_scene_pending(P, sc->id) ? L"\x25CF %zu" : L"%zu", sc->layers.count);
         GrFont* fs = font(ui, 400, 10.5f);
         gr_text(c, fs, row.x + row.w - pad - gr_font_width(fs, n, -1), base, n, GR_C_TEXT_FAINT, 0.0f);
         gr_hit_add(p, id, row, GR_CURSOR_ARROW);
@@ -347,71 +456,107 @@ static const wchar_t* kind_label(GrProduction* P, const GrSource* s) {
     }
 }
 
+static const wchar_t* layer_kind_label(GrProduction* P, const GrLayer* l) {
+    static const wchar_t* const kNames[GR_LK_KINDS] = { L"", L"rectangle", L"ellipse", L"polygon", L"star", L"path", L"text", L"group" };
+    if (l->kind != GR_LK_SOURCE && l->kind < GR_LK_KINDS) return kNames[l->kind];
+    return kind_label(P, gr_src_get(P, l->source));
+}
+
 static void draw_layers(Comp* v, GrUi* ui, GrRectF r, bool header) {
     GrProduction* P = P_();
     GrPanel* p = &v->panel;
     GrCanvas* c = ui->canvas;
     GrScene* sc = scene_of(v);
+    if (sc) sel_prune(v, sc);
     const float pad = gr_px(ui, GR_PAD), rh = gr_px(ui, GR_ROW_H + 4.0f), h = gr_px(ui, GR_CONTROL_H);
     GrFont* f = font(ui, 400, GR_LABEL_PX);
-    float y = header ? list_header(v, ui, r, r.y + gr_px(ui, 10.0f), L"LAYERS", 0, NULL) : r.y + gr_px(ui, 6.0f);
+    float y = header ? list_header(v, ui, r, r.y + gr_px(ui, 10.0f), v->prep ? L"LAYERS \x00B7 PREPARING" : L"LAYERS", 0, NULL) : r.y + gr_px(ui, 6.0f);
     /* Adding is one button: everything that can go into a scene, in one list */
     gr_button(ui, p, HIT_ADD, (GrRectF){ r.x + pad, y, r.w - pad * 2.0f, h }, L"Add to scene", GR_ICON_PLUS, true, sc != NULL);
-    gr_hit_tip(p, L"Add to this scene\nScreens, windows, cameras, microphones and other sound, files, Greedy's graphics (lower thirds, scores, clocks...) and other scenes");
+    gr_hit_tip(p, L"Add to this scene\nScreens, windows, cameras, microphones and other sound, files, Greedy's graphics (lower thirds, scores, clocks...) and other scenes. Shapes and text: the drawing tools above the stage.");
     y += h + gr_px(ui, 8.0f);
     const float foot = h + gr_px(ui, 16.0f);
     v->r_layers = (GrRectF){ r.x, y, r.w, fmaxf(0.0f, r.y + r.h - foot - y) };
-    const size_t n = sc ? sc->layers.count : 0;
+    /* The tree as rows: top first, each group followed by what it holds */
+    size_t n = 0;
+    if (sc && sc->layers.count) {
+        if (gr_vec_reserve(&v->rows, sc->layers.count)) n = gr_arrange_rows(sc, v->closed, (size_t)v->nclosed, v->rows.items, sc->layers.count);
+        n = GR_MIN(n, sc->layers.count);
+    }
+    v->rows.count = n;
     v->s_layers.view = v->r_layers.h;
     v->s_layers.content = rh * (float)n;
     gr_scroll_clamp(&v->s_layers);
     const GrRectI o = gr_canvas_clip_push(c, gr_recti_of(v->r_layers));
-    /* Top layer first, as in image editors */
+    const float line = fmaxf(1.0f, gr_px(ui, 1.0f)), ip = gr_px(ui, 12.0f), indent = gr_px(ui, 14.0f);
     for (size_t row_i = (size_t)(v->s_layers.pos / rh); row_i < n; ++row_i) {
-        const size_t i = n - 1 - row_i;
+        const GrLayerRow* rw = &v->rows.items[row_i];
+        const size_t i = rw->index;
         const GrLayer* l = &sc->layers.items[i];
         const GrSource* s = gr_src_get(P, l->source);
         const GrRectF row = { r.x, v->r_layers.y + rh * (float)row_i - v->s_layers.pos, r.w, rh };
         if (row.y > v->r_layers.y + v->r_layers.h) break;
         const uint32_t id = gr_id(KIND_LAYER, (uint32_t)i);
-        if (l->id == v->layer) gr_canvas_rect(c, row, GR_C_SELECTED, 0.0f);
+        const bool picked = sel_has(v, l->id);
+        if (picked) gr_canvas_rect(c, row, l->id == v->layer ? GR_C_SELECTED : GR_C_ACCENT_SOFT, 0.0f);
         else if (p->hot == id) gr_canvas_rect(c, row, GR_C_HOVER, 0.0f);
         gr_hit_add(p, id, row, GR_CURSOR_ARROW);
-        gr_hit_tip(p, L"Select the layer\nThen drag it on the stage to move it, or its handles to resize it (Shift frees the shape, Alt stops snapping). Arrow keys nudge it.");
+        gr_hit_tip(p, L"Select the layer (Ctrl: add or take away, Shift: a run of them)\nDrag it up or down the list to put it elsewhere: between layers, or onto a group to go inside it");
+        /* Being dropped: a line where it would go, or the group it would go into */
+        if (v->drag == DRAG_ROW && v->drop_target == l->id && v->drop_where >= 0) {
+            if (v->drop_where == GR_DROP_INTO) gr_canvas_frame(c, row, GR_C_ACCENT_SOFT, 0.0f, line * 2.0f, GR_C_ACCENT);
+            else gr_canvas_rect(c, (GrRectF){ row.x + pad + indent * rw->depth, v->drop_where == GR_DROP_ABOVE ? row.y - line : row.y + row.h - line, row.w - pad, line * 2.0f }, GR_C_ACCENT, 0.0f);
+        }
         const float base = roundf(row.y + (row.h + gr_font_cap(f)) * 0.5f);
-        /* Shown: a filled dot; locked: the shield lit */
-        const float d = gr_px(ui, 8.0f), cx = row.x + pad;
-        const GrRectF eye = { cx - gr_px(ui, 4.0f), row.y, d + gr_px(ui, 8.0f), row.h };
-        gr_canvas_frame(c, (GrRectF){ cx, row.y + (row.h - d) * 0.5f, d, d }, l->visible ? GR_C_ACCENT : 0, d * 0.5f, fmaxf(1.0f, gr_px(ui, 1.0f)), l->visible ? GR_C_ACCENT : GR_C_TEXT_FAINT);
+        /* Shown and locked, as an eye and a padlock */
+        float x = row.x + gr_px(ui, 6.0f);
+        const GrRectF eye = { x, row.y, ip + gr_px(ui, 8.0f), row.h };
+        gr_draw_icon(ui, l->visible ? GR_ICON_EYE : GR_ICON_EYE_OFF, (GrRectF){ x + gr_px(ui, 4.0f), row.y + (row.h - ip) * 0.5f, ip, ip }, 12.0f, l->visible ? GR_C_TEXT : GR_C_TEXT_FAINT);
         gr_hit_add(p, gr_id(KIND_EYE, (uint32_t)i), eye, GR_CURSOR_HAND);
         gr_hit_tip(p, l->visible ? L"Shown\nClick to hide this layer (it stays in the scene)" : L"Hidden\nClick to show this layer");
-        const float ip = gr_px(ui, 12.0f), lx = cx + d + gr_px(ui, 8.0f);
-        gr_draw_icon(ui, GR_ICON_SHIELD, (GrRectF){ lx, row.y + (row.h - ip) * 0.5f, ip, ip }, 12.0f, l->locked ? GR_C_WARN : GR_RGBA(0x62626E, 0x60));
-        gr_hit_add(p, gr_id(KIND_LOCK, (uint32_t)i), (GrRectF){ lx - gr_px(ui, 3.0f), row.y, ip + gr_px(ui, 6.0f), row.h }, GR_CURSOR_HAND);
-        gr_hit_tip(p, l->locked ? L"Locked\nIt can't be moved or resized on the stage; click to unlock" : L"Unlocked\nClick to lock it in place");
-        const float tx = lx + ip + gr_px(ui, 8.0f);
+        x += eye.w;
+        const GrRectF lock = { x, row.y, ip + gr_px(ui, 8.0f), row.h };
+        gr_draw_icon(ui, l->locked ? GR_ICON_LOCK : GR_ICON_UNLOCK, (GrRectF){ x + gr_px(ui, 4.0f), row.y + (row.h - ip) * 0.5f, ip, ip }, 12.0f, l->locked ? GR_C_WARN : GR_RGBA(0x62626E, 0x90));
+        gr_hit_add(p, gr_id(KIND_LOCK, (uint32_t)i), lock, GR_CURSOR_HAND);
+        gr_hit_tip(p, l->locked ? L"Locked\nIt can't be moved, resized or aligned; click to unlock" : L"Unlocked\nClick to lock it in place");
+        x += lock.w + indent * rw->depth;
+        /* A group opens and closes */
+        if (rw->group) {
+            const GrRectF fold = { x, row.y, ip + gr_px(ui, 4.0f), row.h };
+            if (rw->kids) {
+                gr_draw_icon(ui, rw->open ? GR_ICON_CHEVRON_DOWN : GR_ICON_CHEVRON_RIGHT, (GrRectF){ x, row.y + (row.h - ip) * 0.5f, ip, ip }, 12.0f, GR_C_TEXT_DIM);
+                gr_hit_add(p, gr_id(KIND_FOLD, (uint32_t)i), fold, GR_CURSOR_HAND);
+                gr_hit_tip(p, rw->open ? L"Close the group\nHides what it holds in this list" : L"Open the group\nShows what it holds");
+            }
+            x += fold.w;
+        }
         GrFont* fs = font(ui, 400, 10.0f);
-        const wchar_t* kind = kind_label(P, s);
+        const wchar_t* kind = layer_kind_label(P, l);
         const float kw = gr_font_width(fs, kind, -1);
-        gr_text(c, f, tx, base, l->name, l->visible ? GR_C_TEXT : GR_C_TEXT_DIM, row.x + row.w - pad - kw - gr_px(ui, 8.0f) - tx);
-        gr_text(c, fs, row.x + row.w - pad - kw, base, kind, s && s->kind == GR_SRC_DEVICE && !s->res && !s->using_spare ? GR_C_WARN : GR_C_TEXT_FAINT, 0.0f);
+        const float name_w = row.x + row.w - pad - kw - gr_px(ui, 8.0f) - x;
+        gr_text(c, f, x, base, l->name, l->visible ? GR_C_TEXT : GR_C_TEXT_DIM, name_w);
+        if (name_w > gr_px(ui, 40.0f))
+            gr_text(c, fs, row.x + row.w - pad - kw, base, kind, s && s->kind == GR_SRC_DEVICE && !s->res && !s->using_spare ? GR_C_WARN : GR_C_TEXT_FAINT, 0.0f);
     }
-    if (!n) gr_text(c, font(ui, 400, 11.0f), r.x + pad, v->r_layers.y + gr_px(ui, 14.0f), L"Empty: use Add to scene above", GR_C_TEXT_FAINT, r.w - pad * 2.0f);
+    if (!n) gr_text(c, font(ui, 400, 11.0f), r.x + pad, v->r_layers.y + gr_px(ui, 14.0f), L"Empty: add a source above, or draw with the tools over the stage", GR_C_TEXT_FAINT, r.w - pad * 2.0f);
     gr_canvas_clip(c, o);
     gr_scroll_draw(ui, p, HIT_SCROLL_L, &v->s_layers, v->r_layers);
+    /* Up, down, group and remove, as icons */
     const float fy = r.y + r.h - foot + gr_px(ui, 8.0f);
     const bool has = gr_layer_get(sc, v->layer, NULL) != NULL;
-    const float third = floorf((r.w - pad * 2.0f - gr_px(ui, 8.0f)) / 3.0f);
-    /* Named while they fit, arrows and a cross when the column is narrow */
-    const bool words = third >= gr_button_width(ui, L"Remove", GR_ICON_COUNT);
-    gr_button(ui, p, HIT_UP, (GrRectF){ r.x + pad, fy, third, h }, words ? L"Up" : L"\x2191", GR_ICON_COUNT, false, has);
-    gr_hit_tip(p, L"Up\nThe selected layer one step nearer the top (drawn over more)");
-    gr_button(ui, p, HIT_DOWN, (GrRectF){ r.x + pad + third + gr_px(ui, 4.0f), fy, third, h }, words ? L"Down" : L"\x2193", GR_ICON_COUNT, false, has);
-    gr_hit_tip(p, L"Down\nThe selected layer one step nearer the bottom");
-    gr_button(ui, p, HIT_DEL_LAYER, (GrRectF){ r.x + pad + (third + gr_px(ui, 4.0f)) * 2.0f, fy, third, h }, words ? L"Remove" : L"", words ? GR_ICON_COUNT : GR_ICON_CLOSE, false, has);
-    gr_hit_tip(p, L"Remove (Delete)\nTakes the layer out of this scene; its source stays for other scenes");
+    const float bw = gr_px(ui, 28.0f), gap = gr_px(ui, 4.0f);
+    float bx = r.x + pad;
+    gr_icon_button(ui, p, HIT_UP, (GrRectF){ bx, fy, bw, h }, GR_ICON_ARROW_UP, false);
+    gr_hit_tip(p, has ? L"Up\nThe selected layer one step nearer the top among those beside it (drawn over more)" : L"Up\nSelect a layer first");
+    bx += bw + gap;
+    gr_icon_button(ui, p, HIT_DOWN, (GrRectF){ bx, fy, bw, h }, GR_ICON_ARROW_DOWN, false);
+    gr_hit_tip(p, has ? L"Down\nThe selected layer one step nearer the bottom among those beside it" : L"Down\nSelect a layer first");
+    bx += bw + gap;
+    gr_icon_button(ui, p, HIT_GROUP, (GrRectF){ bx, fy, bw, h }, GR_ICON_GROUP, false);
+    gr_hit_tip(p, L"Group (Ctrl+G)\nPuts the selected layers in a new group, which can take parameters, styles and a frame. Ctrl+Shift+G takes a group apart.");
+    gr_icon_button(ui, p, HIT_DEL_LAYER, (GrRectF){ r.x + r.w - pad - bw, fy, bw, h }, GR_ICON_TRASH, false);
+    gr_hit_tip(p, has ? L"Remove (Delete)\nTakes the selected layers out of this scene; their sources stay for other scenes" : L"Remove\nSelect a layer first");
 }
-
 /* ---- Drawing: the stage ------------------------------------------------------------------------------------ */
 
 /* A tick step on the ruler, in canvas pixels, so labels are at least min_px apart on screen */
@@ -467,27 +612,71 @@ static void draw_rulers(Comp* v, GrUi* ui, const GrScene* sc) {
 }
 
 static void stage_tools(Comp* v, GrUi* ui, GrRectF r, const GrScene* sc) {
+    GrProduction* P = P_();
     GrPanel* p = &v->panel;
-    const float pad = gr_px(ui, 10.0f), h = gr_px(ui, GR_CONTROL_H), y = roundf(r.y + (r.h - h) * 0.5f);
-    GrBarGroup g[4];
+    const float pad = gr_px(ui, 10.0f), h = gr_px(ui, GR_CONTROL_H), y = roundf(r.y + (r.h - h) * 0.5f), ib = gr_px(ui, 26.0f);
+    static const wchar_t* const kModes[] = { L"Live", L"Preparation" };
+    const GrObjId live = v->scene;
+    const bool pending = v->prep && gr_scene_pending(P, live);
+    GrBarGroup g[8];
     memset(g, 0, sizeof g);
-    g[0] = (GrBarGroup){ .w = gr_button_width(ui, L"Layout", GR_ICON_CHEVRON_DOWN), .prio = 9 };
-    g[1] = (GrBarGroup){ .w = gr_button_width(ui, L"Guides", GR_ICON_CHEVRON_DOWN), .prio = 8 };
-    g[2] = (GrBarGroup){ .w = gr_button_width(ui, L"Safe areas", GR_ICON_COUNT), .prio = 6 };
-    g[3] = (GrBarGroup){ .w = gr_px(ui, 60.0f), .prio = 1, .flex = true };
-    gr_bar_fit(g, 4, r.x + pad, r.x + r.w - pad, y, h, gr_px(ui, 6.0f), 0.0f, NULL);
-    if (g[0].r.w > 0) { gr_button(ui, p, HIT_LAYOUT, g[0].r, L"Layout", GR_ICON_CHEVRON_DOWN, false, sc != NULL); gr_hit_tip(p, L"Layouts\nArrange this scene's pictures at once: side by side, insets in a corner, a main picture with others, a grid"); }
-    if (g[1].r.w > 0) { gr_button(ui, p, HIT_GUIDES, g[1].r, L"Guides", GR_ICON_CHEVRON_DOWN, v->show_guides && sc && sc->guides.count, sc != NULL); gr_hit_tip(p, L"Guides\nShow, snap to, add (centre, thirds) or clear the lines layers line up on. New ones: drag from a ruler."); }
-    if (g[2].r.w > 0) { gr_button(ui, p, HIT_SAFE, g[2].r, L"Safe areas", GR_ICON_COUNT, v->show_safe, true); gr_hit_tip(p, L"Safe areas\nAction safe (93%) and title safe (90%): keep text inside the inner one so no screen crops it"); }
-    if (g[3].r.w > gr_px(ui, 40.0f) && sc) {
+    g[0] = (GrBarGroup){ .w = gr_px(ui, 168.0f), .prio = 10 };
+    g[1] = (GrBarGroup){ .w = v->prep ? gr_button_width(ui, L"Send to live", GR_ICON_COUNT) + gr_px(ui, 4.0f) + gr_button_width(ui, L"Discard", GR_ICON_COUNT) : 0.0f, .prio = 10 };
+    g[2] = (GrBarGroup){ .w = ib * TOOLS, .prio = 9 };
+    g[3] = (GrBarGroup){ .w = ib * GR_ALIGNS + gr_px(ui, 4.0f) + gr_button_width(ui, L"Container", GR_ICON_CHEVRON_DOWN), .prio = 5 };
+    g[4] = (GrBarGroup){ .w = gr_button_width(ui, L"Layout", GR_ICON_CHEVRON_DOWN), .prio = 4 };
+    g[5] = (GrBarGroup){ .w = gr_button_width(ui, L"Guides", GR_ICON_CHEVRON_DOWN), .prio = 3 };
+    g[6] = (GrBarGroup){ .w = gr_button_width(ui, L"Safe areas", GR_ICON_COUNT), .prio = 2 };
+    g[7] = (GrBarGroup){ .w = gr_px(ui, 60.0f), .prio = 1, .flex = true };
+    gr_bar_fit(g, 8, r.x + pad, r.x + r.w - pad, y, h, gr_px(ui, 10.0f), 0.0f, NULL);
+    if (g[0].r.w > 0) {
+        gr_segmented(ui, p, KIND_MODE, g[0].r, kModes, 2, v->prep ? 1 : 0, sc != NULL);
+        gr_hit_tip_id(p, gr_id(KIND_MODE, 0), L"Live\nEverything done here is seen at once, on air too if the scene is on air");
+        gr_hit_tip_id(p, gr_id(KIND_MODE, 1), L"Preparation\nWork on a copy of the scene no one sees, then send it to live in one cut. The copy is kept until it is sent or discarded.");
+    }
+    if (g[1].r.w > 0 && v->prep) {
+        const float bw = gr_button_width(ui, L"Send to live", GR_ICON_COUNT);
+        gr_button(ui, p, HIT_SEND, (GrRectF){ g[1].r.x, y, bw, h }, L"Send to live", GR_ICON_COUNT, true, pending);
+        gr_hit_tip(p, pending ? L"Send to live\nWhat was prepared replaces the live scene in one change (if it is on air, the audience sees it switch at once)" : L"Send to live\nNothing prepared differs from the live scene yet");
+        gr_button(ui, p, HIT_DISCARD, (GrRectF){ g[1].r.x + bw + gr_px(ui, 4.0f), y, gr_button_width(ui, L"Discard", GR_ICON_COUNT), h }, L"Discard", GR_ICON_COUNT, false, pending);
+        gr_hit_tip(p, L"Discard\nThrows away what was prepared: the copy becomes the live scene again");
+    }
+    if (g[2].r.w > 0)
+        for (int t = 0; t < TOOLS; ++t) {
+            gr_icon_button(ui, p, gr_id(KIND_TOOL, (uint32_t)t), (GrRectF){ g[2].r.x + ib * t, y, ib, h }, kToolIcon[t], v->tool == t);
+            gr_hit_tip(p, kToolTip[t]);
+        }
+    if (g[3].r.w > 0) {
+        static const wchar_t* const kAlignTip[GR_ALIGNS] = {
+            L"Align left edges", L"Align horizontal centres", L"Align right edges", L"Align top edges", L"Align vertical centres", L"Align bottom edges",
+            L"Distribute horizontally\nCentres evenly apart (against the selection: three or more, the outermost stay)",
+            L"Distribute vertically\nCentres evenly apart (against the selection: three or more, the outermost stay)",
+            L"Space horizontally\nThe same gap between each (against the selection: three or more, the outermost stay)",
+            L"Space vertically\nThe same gap between each (against the selection: three or more, the outermost stay)",
+        };
+        for (int a = 0; a < GR_ALIGNS; ++a) {
+            gr_icon_button(ui, p, gr_id(KIND_ALIGN, (uint32_t)a), (GrRectF){ g[3].r.x + ib * a, y, ib, h }, kAlignIcon[a], false);
+            wchar_t tip[260];
+            swprintf(tip, 260, L"%ls\nAgainst: %ls (the button to the right)%ls", kAlignTip[a], gr_align_to_labels[v->align_to],
+                     v->nsel ? L"" : L". Select layers first.");
+            if (wcschr(kAlignTip[a], L'\n')) swprintf(tip, 260, L"%ls. Against: %ls%ls", kAlignTip[a], gr_align_to_labels[v->align_to], v->nsel ? L"" : L". Select layers first.");
+            gr_hit_tip(p, tip);
+        }
+        const float tx = g[3].r.x + ib * GR_ALIGNS + gr_px(ui, 4.0f);
+        gr_button(ui, p, HIT_ALIGN_TO, (GrRectF){ tx, y, g[3].r.x + g[3].r.w - tx, h }, gr_align_to_labels[v->align_to], GR_ICON_CHEVRON_DOWN, false, true);
+        gr_hit_tip(p, L"Align against\nSelection: the box around them all \x00B7 Container: each one's group (the canvas outside groups) \x00B7 Canvas \x00B7 Key layer: the one clicked last, which stays");
+    }
+    if (g[4].r.w > 0) { gr_button(ui, p, HIT_LAYOUT, g[4].r, L"Layout", GR_ICON_CHEVRON_DOWN, false, sc != NULL); gr_hit_tip(p, L"Layouts\nArrange this scene's pictures at once: side by side, insets in a corner, a main picture with others, a grid"); }
+    if (g[5].r.w > 0) { gr_button(ui, p, HIT_GUIDES, g[5].r, L"Guides", GR_ICON_CHEVRON_DOWN, v->show_guides && sc && sc->guides.count, sc != NULL); gr_hit_tip(p, L"Guides\nShow, snap to, add (centre, thirds) or clear the lines layers line up on. New ones: drag from a ruler."); }
+    if (g[6].r.w > 0) { gr_button(ui, p, HIT_SAFE, g[6].r, L"Safe areas", GR_ICON_COUNT, v->show_safe, true); gr_hit_tip(p, L"Safe areas\nAction safe (93%) and title safe (90%): keep text inside the inner one so no screen crops it"); }
+    if (g[7].r.w > gr_px(ui, 40.0f) && sc) {
         wchar_t info[120];
         swprintf(info, 120, L"%d \x00D7 %d \x00B7 %.4g fps \x00B7 %zu layer%ls", sc->w, sc->h, sc->fps.den ? (double)sc->fps.num / sc->fps.den : 0.0, sc->layers.count, sc->layers.count == 1 ? L"" : L"s");
         GrFont* f = font(ui, 400, 11.0f);
         const float tw = gr_font_width(f, info, -1);
-        if (tw <= g[3].r.w) gr_text(ui->canvas, f, g[3].r.x + g[3].r.w - tw, roundf(y + (h + gr_font_cap(f)) * 0.5f), info, GR_C_TEXT_DIM, 0.0f);
+        if (tw <= g[7].r.w) gr_text(ui->canvas, f, g[7].r.x + g[7].r.w - tw, roundf(y + (h + gr_font_cap(f)) * 0.5f), info, GR_C_TEXT_DIM, 0.0f);
     }
 }
-
 static void draw_stage(Comp* v, GrUi* ui, GrRectF r) {
     GrProduction* P = P_();
     GrPanel* p = &v->panel;
@@ -532,20 +721,50 @@ static void draw_stage(Comp* v, GrUi* ui, GrRectF r) {
             swprintf(tip, 120, L"Guide at %.0f px\nDrag to move it; drag it back onto its ruler to remove it", g->at);
             gr_hit_tip(p, tip);
         }
-    /* The selected layer: its box and handles (a layer of this scene: nested ones are edited in their own) */
-    const GrLayer* l = gr_layer_get(sc, v->layer, NULL);
-    if (l) {
-        const GrRectF lr = layer_screen(v, l);
-        gr_canvas_frame(c, lr, 0, 0.0f, line * 1.5f, l->locked ? GR_C_WARN : GR_C_ACCENT);
-        if (!l->locked)
-            for (int h = 0; h < 8; ++h) {
-                const GrRectF hr = handle_rect(ui, lr, h);
-                gr_canvas_frame(c, hr, GR_RGB(0xFFFFFF), 0.0f, line, GR_C_ACCENT);
-                gr_hit_add(p, gr_id(KIND_HANDLE, (uint32_t)h), hr, h == 4 || h == 6 ? GR_CURSOR_SIZENS : h == 5 || h == 7 ? GR_CURSOR_SIZEWE : GR_CURSOR_CROSS);
-                gr_hit_tip(p, L"Resize\nCorners keep the shape (Shift frees it); Alt stops snapping");
-            }
+    /* The selection: each one's outline (turned with it), the key layer's handles (a layer of this scene: nested
+       ones are edited in their own) */
+    sel_prune(v, sc);
+    for (int i = 0; i < v->nsel; ++i) {
+        const GrLayer* sl = gr_layer_get(sc, v->sel[i], NULL);
+        if (!sl) continue;
+        const GrColor oc = sl->locked ? GR_C_WARN : sl->id == v->layer ? GR_C_ACCENT : GR_RGBA(0x8A69F8, 0xA0);
+        float m[6];
+        gr_arrange_matrix(sc, sl, m);
+        const float xs[4] = { 0, sl->w, sl->w, 0 }, ys[4] = { 0, 0, sl->h, sl->h };
+        float qx[4], qy[4];
+        for (int k = 0; k < 4; ++k) { qx[k] = st.x + (m[0] * xs[k] + m[2] * ys[k] + m[4]) * v->k; qy[k] = st.y + (m[1] * xs[k] + m[3] * ys[k] + m[5]) * v->k; }
+        for (int k = 0; k < 4; ++k) gr_canvas_line(c, qx[k], qy[k], qx[(k + 1) & 3], qy[(k + 1) & 3], line * 1.5f, oc);
     }
-    if (v->drag == DRAG_MOVE || v->drag == DRAG_SIZE) {
+    const GrLayer* l = gr_layer_get(sc, v->layer, NULL);
+    if (l && !l->locked && !turned(sc, l) && v->nsel == 1 && v->tool == TOOL_SELECT) {
+        const GrRectF lr = layer_screen(v, sc, l);
+        for (int h = 0; h < 8; ++h) {
+            const GrRectF hr = handle_rect(ui, lr, h);
+            gr_canvas_frame(c, hr, GR_RGB(0xFFFFFF), 0.0f, line, GR_C_ACCENT);
+            gr_hit_add(p, gr_id(KIND_HANDLE, (uint32_t)h), hr, h == 4 || h == 6 ? GR_CURSOR_SIZENS : h == 5 || h == 7 ? GR_CURSOR_SIZEWE : GR_CURSOR_CROSS);
+            gr_hit_tip(p, L"Resize\nCorners keep the shape (Shift frees it); Alt stops snapping");
+        }
+    }
+    /* What a tool is drawing, or the box being swept to select */
+    if (v->drag == DRAG_DRAW || v->drag == DRAG_MARQUEE) {
+        const GrRectF b = { st.x + v->draw_box.x * v->k, st.y + v->draw_box.y * v->k, v->draw_box.w * v->k, v->draw_box.h * v->k };
+        gr_canvas_frame(c, b, v->drag == DRAG_MARQUEE ? GR_RGBA(0x8A69F8, 0x22) : 0, 0.0f, line, GR_C_ACCENT);
+        if (v->drag == DRAG_DRAW) {
+            wchar_t sz[48];
+            swprintf(sz, 48, L"%.0f \x00D7 %.0f", v->draw_box.w, v->draw_box.h);
+            GrFont* fs = font(ui, 400, 10.5f);
+            gr_text(c, fs, b.x + b.w + gr_px(ui, 6.0f), b.y + b.h + gr_px(ui, 14.0f), sz, GR_C_TEXT, 0.0f);
+        }
+    }
+    /* Preparing: the stage says so, so no one takes it for what is on air */
+    if (v->prep) {
+        gr_canvas_frame(c, st, 0, 0.0f, line * 2.0f, GR_RGB(0xE0A030));
+        GrFont* fs = font(ui, 600, 10.0f);
+        const wchar_t* tag = gr_scene_pending(P, v->scene) ? L"PREPARING \x00B7 NOT LIVE \x00B7 CHANGED" : L"PREPARING \x00B7 NOT LIVE";
+        const float tw = gr_font_width(fs, tag, -1) + gr_px(ui, 12.0f), th = gr_px(ui, 18.0f);
+        gr_canvas_rect(c, (GrRectF){ st.x, st.y, tw, th }, GR_RGB(0xE0A030), 0.0f);
+        gr_text(c, fs, st.x + gr_px(ui, 6.0f), roundf(st.y + (th + gr_font_cap(fs)) * 0.5f), tag, GR_RGB(0x1A1206), 0.0f);
+    }    if (v->drag == DRAG_MOVE || v->drag == DRAG_SIZE) {
         if (v->guide_x >= 0.0f) gr_canvas_rect(c, (GrRectF){ roundf(st.x + v->guide_x * v->k), st.y, line, st.h }, GR_RGB(0xE06CB0), 0.0f);
         if (v->guide_y >= 0.0f) gr_canvas_rect(c, (GrRectF){ st.x, roundf(st.y + v->guide_y * v->k), st.w, line }, GR_RGB(0xE06CB0), 0.0f);
     }
@@ -657,7 +876,7 @@ static void open_add(Comp* v, GrRectF anchor) {
     if (P->scenes.count > 1) {
         gr_popup_heading(m, L"OTHER SCENES");
         for (size_t i = 0; i < P->scenes.count; ++i) {
-            if (P->scenes.items[i].id == v->scene) continue;
+            if (P->scenes.items[i].id == v->scene || !gr_scene_listed(&P->scenes.items[i])) continue;
             GrPopItem* it = gr_popup_add(m, P->scenes.items[i].name, CMD_NEST + (int)i, true);
             if (it) { swprintf(it->tip, 200, L"%ls inside this scene\nHalf size, centred; it shows whatever that scene shows, live", P->scenes.items[i].name); }
         }
@@ -736,6 +955,57 @@ static void add_guide(GrScene* sc, bool vertical, float at) {
     gr_vec_push(&sc->guides, g);
 }
 
+/* One step up or down among the layers beside it (in the same group) */
+static void step_layer(Comp* v, GrScene* sc, bool up) {
+    size_t i;
+    const GrLayer* l = gr_layer_get(sc, v->layer, &i);
+    if (!l) return;
+    const GrObjId parent = l->parent;
+    if (up) { for (size_t j = i + 1; j < sc->layers.count; ++j) if (sc->layers.items[j].parent == parent) { gr_arrange_drop(P_(), sc, v->layer, sc->layers.items[j].id, GR_DROP_ABOVE); return; } }
+    else for (size_t j = i; j-- > 0;) if (sc->layers.items[j].parent == parent) { gr_arrange_drop(P_(), sc, v->layer, sc->layers.items[j].id, GR_DROP_BELOW); return; }
+}
+
+static void remove_selected(Comp* v, GrScene* sc) {
+    GrObjId ids[SEL_MAX];
+    const int n = v->nsel;
+    memcpy(ids, v->sel, sizeof(GrObjId) * (size_t)n);
+    for (int i = 0; i < n; ++i) if (gr_layer_get(sc, ids[i], NULL)) gr_layer_remove(P_(), sc, ids[i]);
+    select_layer(v, 0);
+    gr_select_clear();
+}
+
+/* Ctrl+G: the selection into a new group; Ctrl+Shift+G (or the button with one group selected): the group taken apart */
+static void group_selected(Comp* v, GrScene* sc, bool apart) {
+    GrProduction* P = P_();
+    const GrLayer* l = gr_layer_get(sc, v->layer, NULL);
+    if (!l) { swprintf(P->error, 160, L"Select the layers to group first"); return; }
+    if (apart) {
+        if (l->kind != GR_LK_GROUP) { swprintf(P->error, 160, L"Only a group can be taken apart"); return; }
+        gr_layer_ungroup(P, sc, l->id);
+        select_layer(v, 0);
+        return;
+    }
+    const GrLayer* g = gr_layer_group(P, sc, v->sel, (size_t)v->nsel);
+    if (g) select_layer(v, g->id);
+    else swprintf(P->error, 160, L"These layers can't be grouped (they must be beside each other in the same group)");
+}
+
+static void open_align_to(Comp* v, GrRectF anchor) {
+    GrPopup* m = &v->pop;
+    gr_popup_open(m, KIND_POP, anchor, POP_ALIGN);
+    gr_popup_heading(m, L"ALIGN AGAINST");
+    static const wchar_t* const kTip[GR_ALIGN_TOS] = {
+        L"Selection\nThe box around all the selected layers",
+        L"Container\nEach layer's group; the canvas for layers in no group",
+        L"Canvas\nThe whole picture",
+        L"Key layer\nThe layer clicked last, which stays where it is",
+    };
+    for (int k = 0; k < GR_ALIGN_TOS; ++k) {
+        GrPopItem* it = gr_popup_add(m, gr_align_to_labels[k], CMD_ALIGN_TO + k, true);
+        if (it) { it->checked = v->align_to == k; wcsncpy(it->tip, kTip[k], 199); }
+    }
+}
+
 static void run_cmd(Comp* v, int cmd) {
     GrProduction* P = P_();
     GrBank* b = bank();
@@ -756,6 +1026,7 @@ static void run_cmd(Comp* v, int cmd) {
         if (i < P->scenes.count) added(v, gr_compose_nest(P, sc->id, P->scenes.items[i].id, -1.0f, -1.0f));
         return;
     }
+    if (cmd >= CMD_ALIGN_TO && cmd < CMD_ALIGN_TO + GR_ALIGN_TOS) { v->align_to = cmd - CMD_ALIGN_TO; gr_panel_damage_all(&v->panel); return; }
     if (cmd >= CMD_LAYOUT && cmd < CMD_LAYOUT + GR_LAYOUT_KINDS && sc) {
         const int n = gr_layout_apply(P, sc, (GrLayoutKind)(cmd - CMD_LAYOUT), v->margin ? 0.05f : 0.0f, v->margin ? 0.02f : 0.0f, v->fill);
         if (!n) swprintf(P->error, 160, L"No pictures to arrange: layouts move device, file and scene layers that are shown and not locked");
@@ -791,7 +1062,6 @@ static void run_cmd(Comp* v, int cmd) {
 /* ---- Input ---------------------------------------------------------------------------------------------- */
 
 static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool shift, bool ctrl) {
-    (void)shift; (void)ctrl;
     Comp* v = comp_of(p);
     GrProduction* P = P_();
     GrBank* b = bank();
@@ -821,11 +1091,61 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
         if (kind == KIND_EYE) { const GrObjId keep = v->layer; v->layer = l->id; record_layer(v, l->visible ? GR_ACT_SHOW : GR_ACT_HIDE, "", L""); v->layer = keep; }
         return;
     }
-    if (kind == KIND_LAYER && sc && idx < sc->layers.count) { select_layer(v, sc->layers.items[idx].id); return; }
+    if (kind == KIND_LAYER && sc && idx < sc->layers.count) {
+        const GrObjId lid = sc->layers.items[idx].id;
+        if (ctrl) { sel_toggle(v, lid); return; }
+        if (shift && v->layer) {
+            /* a run of rows, from the key layer's to this one */
+            int a = -1, b = -1;
+            for (size_t r = 0; r < v->rows.count; ++r) {
+                const GrObjId rid = sc->layers.items[v->rows.items[r].index].id;
+                if (rid == v->layer) a = (int)r;
+                if (rid == lid) b = (int)r;
+            }
+            if (a >= 0 && b >= 0) {
+                const GrObjId key = v->layer;
+                v->nsel = 0;
+                for (int r = GR_MIN(a, b); r <= GR_MAX(a, b) && v->nsel < SEL_MAX; ++r) v->sel[v->nsel++] = sc->layers.items[v->rows.items[r].index].id;
+                v->layer = key;
+                sel_tell(v);
+                return;
+            }
+        }
+        if (!sel_has(v, lid)) select_layer(v, lid);
+        else { v->layer = lid; sel_tell(v); }
+        v->row_layer = lid;                     /* dragged far enough, it moves in the tree */
+        v->drop_where = -1;
+        return;
+    }
+    if (kind == KIND_FOLD && sc && idx < sc->layers.count) {
+        const GrObjId gid = sc->layers.items[idx].id;
+        bool was = false;
+        for (int i = 0; i < v->nclosed; ++i) if (v->closed[i] == gid) { v->closed[i] = v->closed[--v->nclosed]; was = true; break; }
+        if (!was && v->nclosed < (int)GR_COUNT(v->closed)) v->closed[v->nclosed++] = gid;
+        gr_panel_damage_all(p);
+        return;
+    }
+    if (kind == KIND_MODE) {
+        const bool prep = idx == 1;
+        if (prep != v->prep) { v->prep = prep; select_layer(v, 0); }
+        gr_panel_damage_all(p);
+        return;
+    }
+    if (kind == KIND_TOOL && idx < TOOLS) { v->tool = (int)idx; gr_panel_damage_all(p); return; }
+    if (kind == KIND_ALIGN && sc && idx < GR_ALIGNS) {
+        const int moved = gr_arrange_align(P, sc, v->sel, (size_t)v->nsel, (GrAlign)idx, (GrAlignTo)v->align_to, v->layer);
+        if (!moved && v->nsel) {
+            if (idx >= GR_DISTRIBUTE_H && (v->align_to == GR_TO_SELECTION || v->align_to == GR_TO_KEY) && v->nsel < 3) swprintf(P->error, 160, L"Spreading against the selection needs three layers or more");
+            else if (!v->nsel) swprintf(P->error, 160, L"Select layers to align first");
+        }
+        if (!v->nsel) swprintf(P->error, 160, L"Select layers to align first");
+        gr_panel_damage_all(p);
+        return;
+    }
     if (kind == KIND_TRANS && b) { const GrProp* pr = gr_prop_find(GR_OBJ_BANK, "trans"); gr_prop_set_num(P, GR_OBJ_BANK, b, pr, idx); return; }
     if (kind == KIND_HANDLE && sc) {
         const GrLayer* l = gr_layer_get(sc, v->layer, NULL);
-        if (l) { v->drag = DRAG_SIZE; v->handle = (int)idx; v->start = *l; }
+        if (l) { v->drag = DRAG_SIZE; v->handle = (int)idx; v->start = *l; v->start_x[0] = l->x; v->start_y[0] = l->y; }
         return;
     }
     if (kind == KIND_GUIDE && sc && idx < sc->guides.count) { v->drag = DRAG_GUIDE; v->guide = (int)idx; v->guide_new = false; return; }
@@ -840,22 +1160,46 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
             }
             return;
         case HIT_STAGE: {
-            if (!sc || !gr_rectf_has(v->r_stage, x, y)) { v->layer = 0; gr_select_object(GR_OBJ_SCENE, v->scene, 0); gr_panel_damage_all(p); return; }
-            /* The top layer under the press; a second click on a stack goes to the one below */
-            const float cx = to_cx(v, x), cy = to_cy(v, y);
-            GrObjId hit = 0;
-            for (size_t i = sc->layers.count; i-- > 0;) {
-                const GrLayer* l = &sc->layers.items[i];
-                if (!l->visible || cx < l->x || cy < l->y || cx >= l->x + l->w || cy >= l->y + l->h) continue;
-                if (!hit) hit = l->id;
-                if (clicks == 2 && l->id == v->layer) { hit = 0; continue; }
-                if (clicks == 2 && !hit) { hit = l->id; break; }
-                if (clicks != 2) break;
+            const float cx = sc ? to_cx(v, x) : 0.0f, cy = sc ? to_cy(v, y) : 0.0f;
+            /* A drawing tool: a box from here */
+            if (sc && v->tool != TOOL_SELECT) {
+                v->drag = DRAG_DRAW;
+                v->draw_x = cx; v->draw_y = cy;
+                v->draw_box = (GrRectF){ cx, cy, 0.0f, 0.0f };
+                return;
             }
-            if (hit != v->layer) select_layer(v, hit);
+            if (!sc || !gr_rectf_has(v->r_stage, x, y)) { if (!ctrl) select_layer(v, 0); gr_select_object(GR_OBJ_SCENE, v->scene, 0); gr_panel_damage_all(p); return; }
+            /* What is under the press: a group first (the outermost, or the one beside the layer selected, inside
+               the same group); a double click reaches the layer itself */
+            gr_scene_plan(P, sc->id, &v->plan);
+            const GrObjId leaf = gr_arrange_pick(&v->plan, cx, cy, 3.0f * p->ui.scale / fmaxf(v->k, 1e-6f));
+            GrObjId hit = 0;
+            if (leaf) {
+                if (clicks == 2) hit = leaf;
+                else {
+                    const GrLayer* key = gr_layer_get(sc, v->layer, NULL);
+                    if (key && key->parent) hit = gr_arrange_below(sc, leaf, key->parent);
+                    if (!hit) hit = gr_arrange_top(sc, leaf);
+                }
+            }
+            if (ctrl) { if (hit) sel_toggle(v, hit); return; }
+            if (!hit) {
+                /* empty canvas: a box swept to select */
+                select_layer(v, 0);
+                gr_select_object(GR_OBJ_SCENE, v->scene, 0);
+                v->drag = DRAG_MARQUEE;
+                v->draw_x = cx; v->draw_y = cy;
+                v->draw_box = (GrRectF){ cx, cy, 0.0f, 0.0f };
+                return;
+            }
+            if (!sel_has(v, hit)) select_layer(v, hit);
+            else { v->layer = hit; sel_tell(v); }
             const GrLayer* l = gr_layer_get(sc, hit, NULL);
-            if (l && !l->locked) { v->drag = DRAG_MOVE; v->start = *l; }
-            if (!hit) gr_select_object(GR_OBJ_SCENE, v->scene, 0);
+            if (l && !l->locked) {
+                v->drag = DRAG_MOVE;
+                v->start = *l;
+                for (int i = 0; i < v->nsel; ++i) { const GrLayer* m = gr_layer_get(sc, v->sel[i], NULL); v->start_x[i] = m ? m->x : 0.0f; v->start_y[i] = m ? m->y : 0.0f; }
+            }
             return;
         }
         case HIT_TBAR: if (b && b->preview) { v->drag = DRAG_TBAR; gr_bank_tbar(P, b, (x - v->r_tbar.x) / fmaxf(1.0f, v->r_tbar.w)); } return;
@@ -874,8 +1218,38 @@ static void drag(GrPanel* p, uint32_t id, float x, float y) {
         if (v->tab == 2) v->tab = 0;
         gr_panel_damage_all(p);
     }
+    if (gr_id_kind(id) == KIND_LAYER && v->row_layer && v->drag == DRAG_NONE && fabsf(y - v->py) > gr_px(&p->ui, 5.0f)) v->drag = DRAG_ROW;
     switch (v->drag) {
-        case DRAG_MOVE: case DRAG_SIZE: drag_layer(v, x, y); gr_panel_damage_all(p); break;
+        case DRAG_DRAW: case DRAG_MARQUEE: {
+            const bool even = v->drag == DRAG_DRAW && GetKeyState(VK_SHIFT) < 0, centred = v->drag == DRAG_DRAW && GetKeyState(VK_MENU) < 0;
+            v->draw_box = gr_arrange_box(v->draw_x, v->draw_y, to_cx(v, x), to_cy(v, y), even, centred);
+            gr_panel_damage_all(p);
+            return;
+        }
+        case DRAG_ROW: {
+            /* Where it would go: the row under the mouse, above or below it, or into a group from its middle */
+            GrScene* sc = scene_of(v);
+            const float rh = gr_px(&p->ui, GR_ROW_H + 4.0f);
+            const float at = (y - v->r_layers.y + v->s_layers.pos) / rh;
+            v->drop_where = -1;
+            v->drop_target = 0;
+            if (sc && at >= 0.0f && v->rows.count) {
+                const size_t r = GR_MIN((size_t)at, v->rows.count - 1);
+                const float frac = at >= (float)v->rows.count ? 1.0f : at - floorf(at);
+                const GrLayerRow* rw = &v->rows.items[r];
+                const GrLayer* t = &sc->layers.items[rw->index];
+                if (t->id != v->row_layer && !gr_layer_in(sc, t->id, v->row_layer)) {
+                    v->drop_target = t->id;
+                    if (rw->group && frac > 0.3f && frac < 0.7f) v->drop_where = GR_DROP_INTO;
+                    else v->drop_where = frac < 0.5f ? GR_DROP_ABOVE : GR_DROP_BELOW;
+                }
+            }
+            gr_panel_damage_all(p);
+            return;
+        }
+        default: break;
+    }
+    switch (v->drag) {        case DRAG_MOVE: case DRAG_SIZE: drag_layer(v, x, y); gr_panel_damage_all(p); break;
         case DRAG_TBAR: { GrBank* b = bank(); if (b) gr_bank_tbar(P, b, (x - v->r_tbar.x) / fmaxf(1.0f, v->r_tbar.w)); break; }
         case DRAG_DUR: {
             GrBank* b = bank();
@@ -912,6 +1286,56 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
     v->guide_x = v->guide_y = -1.0f;
     const GrObjId dropped = v->drag_scene;
     v->drag_scene = 0;
+    const GrObjId row = v->row_layer;
+    v->row_layer = 0;
+    if (was == DRAG_DRAW && sc) {
+        /* A new shape where the box was drawn, inside the group selected (or the one holding the layer selected) */
+        GrRectF bx = v->draw_box;
+        const bool text = v->tool == TOOL_TEXT;
+        if (bx.w < 2.0f || bx.h < 2.0f) {
+            /* a click: a shape of a standard size from there */
+            const float s = text ? 0.0f : 200.0f;
+            bx = text ? (GrRectF){ v->draw_x, v->draw_y, 600.0f, 120.0f } : (GrRectF){ v->draw_x - s * 0.5f, v->draw_y - s * 0.5f, s, s };
+        }
+        GrObjId parent = 0;
+        const GrLayer* key = gr_layer_get(sc, v->layer, NULL);
+        if (key) parent = key->kind == GR_LK_GROUP ? key->id : key->parent;
+        float lx, ly;
+        gr_arrange_into(sc, parent, bx.x, bx.y, &lx, &ly);
+        float m[6] = { 1, 0, 0, 1, 0, 0 };
+        const GrLayer* g = parent ? gr_layer_get(sc, parent, NULL) : NULL;
+        if (g) gr_arrange_matrix(sc, g, m);
+        const float sx = sqrtf(m[0] * m[0] + m[1] * m[1]), sy = sqrtf(m[2] * m[2] + m[3] * m[3]);
+        GrLayer* nl = gr_layer_add_kind(P, sc, kToolKind[v->tool], parent, lx, ly, bx.w / fmaxf(sx, 1e-6f), bx.h / fmaxf(sy, 1e-6f));
+        if (nl) select_layer(v, nl->id);
+        else swprintf(P->error, 160, L"The shape could not be made");
+        v->tool = TOOL_SELECT;
+        gr_panel_damage_all(p);
+        return;
+    }
+    if (was == DRAG_MARQUEE && sc) {
+        /* Every top-level layer (or each group, whole) the swept box touches */
+        const GrRectF bx = v->draw_box;
+        v->nsel = 0;
+        v->layer = 0;
+        for (size_t i = sc->layers.count; i-- > 0 && v->nsel < SEL_MAX;) {
+            const GrLayer* l = &sc->layers.items[i];
+            if (l->parent || !l->visible) continue;
+            const GrRectF b = gr_arrange_bounds(sc, l);
+            if (b.x < bx.x + bx.w && b.x + b.w > bx.x && b.y < bx.y + bx.h && b.y + b.h > bx.y) { v->sel[v->nsel++] = l->id; if (!v->layer) v->layer = l->id; }
+        }
+        sel_tell(v);
+        return;
+    }
+    if (was == DRAG_ROW && sc) {
+        if (v->drop_where >= 0 && v->drop_target) {
+            if (!gr_arrange_drop(P, sc, row, v->drop_target, (GrDrop)v->drop_where)) swprintf(P->error, 160, L"It can't go there");
+        }
+        v->drop_where = -1;
+        v->drop_target = 0;
+        gr_panel_damage_all(p);
+        return;
+    }
     if (was == DRAG_SCENE) {
         if (gr_rectf_has(v->r_stage, x, y) && sc) added(v, gr_compose_nest(P, sc->id, dropped, to_cx(v, x), to_cy(v, y)));
         gr_panel_damage_all(p);
@@ -972,12 +1396,15 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
             gr_panel_damage_all(p);
             break;
         }
-        case HIT_UP: case HIT_DOWN: {
-            size_t i;
-            if (sc && gr_layer_get(sc, v->layer, &i)) gr_layer_move(P, sc, v->layer, (int)i + (id == HIT_UP ? 1 : -1));
+        case HIT_UP: case HIT_DOWN: if (sc) step_layer(v, sc, id == HIT_UP); break;
+        case HIT_DEL_LAYER: if (sc) remove_selected(v, sc); break;
+        case HIT_GROUP: if (sc) { const GrLayer* gl = gr_layer_get(sc, v->layer, NULL); group_selected(v, sc, v->nsel == 1 && gl && gl->kind == GR_LK_GROUP); } break;
+        case HIT_ALIGN_TO: open_align_to(v, gr_hit_rect(p, HIT_ALIGN_TO)); gr_panel_damage_all(p); break;
+        case HIT_SEND:
+            if (gr_scene_send(P, v->scene)) select_layer(v, 0);
+            gr_panel_damage_all(p);
             break;
-        }
-        case HIT_DEL_LAYER: if (sc && v->layer) { gr_layer_remove(P, sc, v->layer); v->layer = 0; gr_select_clear(); } break;
+        case HIT_DISCARD: gr_scene_discard(P, v->scene); select_layer(v, 0); gr_panel_damage_all(p); break;
         default: break;
     }
 }
@@ -1000,13 +1427,40 @@ static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
     switch (vk) {
         case VK_RETURN: run_cmd(v, CMD_CUT); return true;
         case VK_SPACE: run_cmd(v, CMD_AUTO); return true;
-        case VK_DELETE: if (sc && l) { gr_layer_remove(P, sc, l->id); v->layer = 0; gr_select_clear(); } return true;
+        case VK_DELETE: if (sc) remove_selected(v, sc); return true;
+        case 'G': if (ctrl && sc) { group_selected(v, sc, shift); return true; } return false;
+        case 'A': if (ctrl && sc) {
+                v->nsel = 0;
+                for (size_t i = sc->layers.count; i-- > 0 && v->nsel < SEL_MAX;) if (!sc->layers.items[i].parent) v->sel[v->nsel++] = sc->layers.items[i].id;
+                v->layer = v->nsel ? v->sel[0] : 0;
+                sel_tell(v);
+                return true;
+            }
+            return false;
+        case VK_ESCAPE: if (v->tool != TOOL_SELECT) v->tool = TOOL_SELECT; else select_layer(v, 0); gr_panel_damage_all(p); return true;
+        case 'V': case 'R': case 'E': case 'P': case 'S': case 'T': {
+            if (ctrl) return false;
+            static const UINT kKeys[TOOLS] = { 'V', 'R', 'E', 'P', 'S', 'T' };
+            for (int t = 0; t < TOOLS; ++t) if (kKeys[t] == vk) v->tool = t;
+            gr_panel_damage_all(p);
+            return true;
+        }
         case 'D': if (ctrl && sc) { GrScene* d = gr_scene_dup(P, sc->id); if (d) { v->scene = d->id; v->layer = 0; } gr_panel_damage_all(p); return true; } return false;
         case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN: {
-            if (!l || l->locked) return false;
+            if (!l || !sc) return false;
+            /* the whole selection, by canvas pixels (each in its own space) */
             const float step = shift ? 10.0f : 1.0f;
-            v->start = *l;
-            set_rect(l, l->x + (vk == VK_LEFT ? -step : vk == VK_RIGHT ? step : 0.0f), l->y + (vk == VK_UP ? -step : vk == VK_DOWN ? step : 0.0f), l->w, l->h);
+            const float dx = vk == VK_LEFT ? -step : vk == VK_RIGHT ? step : 0.0f, dy = vk == VK_UP ? -step : vk == VK_DOWN ? step : 0.0f;
+            for (int i = 0; i < v->nsel; ++i) {
+                GrLayer* m = gr_layer_get(sc, v->sel[i], NULL);
+                if (!m || m->locked) continue;
+                bool held = false;
+                for (int j = 0; j < v->nsel && !held; ++j) held = j != i && gr_layer_in(sc, m->id, v->sel[j]);
+                if (held) continue;
+                float lx, ly;
+                gr_arrange_delta(sc, m, dx, dy, &lx, &ly);
+                set_rect(m, m->x + lx, m->y + ly, m->w, m->h);
+            }
             return true;
         }
         default: return false;
@@ -1020,7 +1474,15 @@ static void on_sel(void* ctx, const GrEvent* e) {
     (void)e;
     /* Selected elsewhere (a layer from a task's target, a scene): follow it */
     const GrSelection s = gr_selection();
-    if (s.kind == GR_SEL_OBJECT && s.obj_type == GR_OBJ_LAYER && s.scene) { v->scene = s.scene; v->layer = s.obj; }
+    if (s.kind == GR_SEL_OBJECT && s.obj_type == GR_OBJ_LAYER && s.scene && s.obj != v->layer) {
+        /* a draft's layer: that scene, in Preparation */
+        const GrScene* sc = gr_scene_get(P_(), s.scene);
+        v->prep = sc && sc->draft_of;
+        v->scene = sc && sc->draft_of ? sc->draft_of : s.scene;
+        v->layer = s.obj;
+        v->nsel = 1;
+        v->sel[0] = s.obj;
+    }
     gr_panel_damage_all(&v->panel);
 }
 

@@ -125,7 +125,7 @@ GrObjId gr_arrange_pick(const GrDrawList* plan, float x, float y, float slop) {
     if (!plan) return 0;
     for (size_t i = plan->count; i-- > 0;) {
         const GrDrawItem* it = &plan->items[i];
-        if (it->op != GR_OP_ITEM || it->depth > 0) continue;        /* inside nested scenes: their own layers */
+        if (it->op != GR_OP_ITEM || it->depth > 0 || (it->state & GR_ITEM_HIDDEN)) continue;   /* inside nested scenes: their own layers */
         const float* m = it->m;
         const float det = m[0] * m[3] - m[1] * m[2];
         if (fabsf(det) < 1e-12f) continue;
@@ -154,14 +154,53 @@ GrRectF gr_arrange_box(float x0, float y0, float x1, float y1, bool even, bool c
 
 /* ---- Moving ---- */
 
-/* Moves a layer by (dx, dy) on the canvas: its parent may be turned */
-static void move_by(GrProduction* P, GrScene* sc, GrLayer* l, float dx, float dy) {
-    if (dx == 0.0f && dy == 0.0f) return;
+void gr_arrange_delta(GrScene* sc, const GrLayer* l, float dx, float dy, float* lx, float* ly) {
     float p[6];
     parent_mat(sc, l, p);
     const float det = p[0] * p[3] - p[1] * p[2];
+    if (fabsf(det) < 1e-12f) { *lx = dx; *ly = dy; return; }
+    *lx = (p[3] * dx - p[2] * dy) / det;
+    *ly = (-p[1] * dx + p[0] * dy) / det;
+}
+
+void gr_arrange_into(GrScene* sc, GrObjId parent, float x, float y, float* px, float* py) {
+    *px = x; *py = y;
+    const GrLayer* g = parent ? gr_layer_get(sc, parent, NULL) : NULL;
+    if (!g) return;
+    float m[6];
+    gr_arrange_matrix(sc, g, m);
+    const float det = m[0] * m[3] - m[1] * m[2];
     if (fabsf(det) < 1e-12f) return;
-    const float lx = (p[3] * dx - p[2] * dy) / det, ly = (-p[1] * dx + p[0] * dy) / det;
+    const float dx = x - m[4], dy = y - m[5];
+    *px = (m[3] * dx - m[2] * dy) / det;
+    *py = (-m[1] * dx + m[0] * dy) / det;
+}
+
+GrObjId gr_arrange_top(GrScene* sc, GrObjId id) {
+    for (int guard = 0; guard < 256; ++guard) {
+        const GrLayer* l = gr_layer_get(sc, id, NULL);
+        if (!l || !l->parent || !gr_layer_get(sc, l->parent, NULL)) return id;
+        id = l->parent;
+    }
+    return id;
+}
+
+GrObjId gr_arrange_below(GrScene* sc, GrObjId id, GrObjId inside) {
+    for (int guard = 0; guard < 256; ++guard) {
+        const GrLayer* l = gr_layer_get(sc, id, NULL);
+        if (!l) return 0;
+        if (l->parent == inside) return id;
+        if (!l->parent) return 0;
+        id = l->parent;
+    }
+    return 0;
+}
+
+/* Moves a layer by (dx, dy) on the canvas: its parent may be turned */
+static void move_by(GrProduction* P, GrScene* sc, GrLayer* l, float dx, float dy) {
+    if (dx == 0.0f && dy == 0.0f) return;
+    float lx, ly;
+    gr_arrange_delta(sc, l, dx, dy, &lx, &ly);
     const GrProp* px = gr_prop_find(GR_OBJ_LAYER, "x"), *py = gr_prop_find(GR_OBJ_LAYER, "y");
     if (lx != 0.0f) gr_prop_set_num(P, GR_OBJ_LAYER, l, px, l->x + lx);
     if (ly != 0.0f) gr_prop_set_num(P, GR_OBJ_LAYER, l, py, l->y + ly);

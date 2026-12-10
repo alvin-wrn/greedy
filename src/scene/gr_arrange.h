@@ -25,8 +25,15 @@ void   gr_arrange_matrix(GrScene* sc, const GrLayer* l, float* m);
 /* The box it covers on the canvas (turned: the box around it) */
 GrRectF gr_arrange_bounds(GrScene* sc, const GrLayer* l);
 /* The topmost layer of a flattened plan (gr_scene_plan) under canvas point (x, y), at most `slop` canvas pixels
-   off; locked and hidden ones too when asked. 0: none. Group frames count as their group. */
+   off; hidden ones are passed over, locked ones count. 0: none. Group frames count as their group. */
 GrObjId gr_arrange_pick(const GrDrawList* plan, float x, float y, float slop);
+/* A move of (dx, dy) on the canvas as a move of the layer's own x and y (its group may be turned) */
+void   gr_arrange_delta(GrScene* sc, const GrLayer* l, float dx, float dy, float* lx, float* ly);
+/* A canvas point in the space of group `parent` (0: the canvas itself) */
+void   gr_arrange_into(GrScene* sc, GrObjId parent, float x, float y, float* px, float* py);
+/* The outermost group holding the layer (itself at the top level), and the one just under `inside` on the way */
+GrObjId gr_arrange_top(GrScene* sc, GrObjId id);
+GrObjId gr_arrange_below(GrScene* sc, GrObjId id, GrObjId inside);
 
 /* ---- Drawing with a tool ---- */
 /* The box from where a drag began to where it is: square (or round) with `even`, grown from the first point

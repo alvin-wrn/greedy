@@ -1083,6 +1083,31 @@ static void arrange(void) {
     const float bx = bl->x;
     gr_arrange_align(&P, sc, three, 3, GR_ALIGN_RIGHT, GR_TO_CANVAS, 0);
     CHECK(gr_layer_get(sc, b, NULL)->x == bx, "a locked layer stays");
+    bl = gr_layer_get(sc, b, NULL);
+    bl->locked = false;
+    /* moves and points through a turned group, and which group a pick lands on */
+    g = gr_layer_get(sc, grp, NULL);
+    gr_prop_set_num(&P, GR_OBJ_LAYER, g, gr_prop_find(GR_OBJ_LAYER, "rot"), 90.0);
+    bl = gr_layer_get(sc, b, NULL);
+    const GrRectF b0 = gr_arrange_bounds(sc, bl);
+    float lx, ly;
+    gr_arrange_delta(sc, bl, 30.0f, 0.0f, &lx, &ly);
+    gr_prop_set_num(&P, GR_OBJ_LAYER, bl, gr_prop_find(GR_OBJ_LAYER, "x"), bl->x + lx);
+    gr_prop_set_num(&P, GR_OBJ_LAYER, bl, gr_prop_find(GR_OBJ_LAYER, "y"), bl->y + ly);
+    const GrRectF b1 = gr_arrange_bounds(sc, gr_layer_get(sc, b, NULL));
+    CHECK(fabsf(b1.x - b0.x - 30.0f) < 1e-2f && fabsf(b1.y - b0.y) < 1e-2f, "a move on the canvas made in a turned group's own space");
+    float gm[6], qx, qy;
+    gr_arrange_matrix(sc, gr_layer_get(sc, grp, NULL), gm);
+    gr_arrange_into(sc, grp, gm[0] * 40.0f + gm[2] * 25.0f + gm[4], gm[1] * 40.0f + gm[3] * 25.0f + gm[5], &qx, &qy);
+    CHECK(fabsf(qx - 40.0f) < 1e-2f && fabsf(qy - 25.0f) < 1e-2f, "a canvas point taken into a turned group");
+    CHECK(gr_arrange_top(sc, b) == grp && gr_arrange_top(sc, c) == c && gr_arrange_below(sc, b, grp) == b && gr_arrange_below(sc, b, 0) == grp && gr_arrange_below(sc, c, grp) == 0,
+          "the outermost group of a layer, and the step under a group");
+    gr_prop_set_num(&P, GR_OBJ_LAYER, gr_layer_get(sc, grp, NULL), gr_prop_find(GR_OBJ_LAYER, "rot"), 0.0);
+    GrLayer* cl = gr_layer_get(sc, c, NULL);
+    const GrRectF cb = gr_arrange_bounds(sc, cl);
+    gr_prop_set_num(&P, GR_OBJ_LAYER, cl, gr_prop_find(GR_OBJ_LAYER, "visible"), 0.0);
+    gr_scene_plan(&P, scid, &L);
+    CHECK(gr_arrange_pick(&L, cb.x + cb.w * 0.5f, cb.y + cb.h * 0.5f, 0.0f) != c, "a hidden layer can't be picked");
     gr_drawlist_free(&L);
     gr_prod_free(&P);
 }
