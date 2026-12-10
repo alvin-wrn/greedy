@@ -127,7 +127,7 @@ Nothing is captured or decoded while the Preview isn't on screen (audio files de
 
 ## Sound processing
 
-`src/dsp`, written from scratch, for broadcast and post work: float32, any rate from 8 to 384 kHz, up to 8 channels, blocks of 1 to 4 096 samples. While processing nothing allocates, locks or calls the system; settings change from any thread and glide without clicks. Checked by `build\gr_dsptest.exe` (67 checks) with these results:
+`src/dsp`, written from scratch, for broadcast and post work: float32, any rate from 8 to 384 kHz, up to 8 channels, blocks of 1 to 4 096 samples. While processing nothing allocates, locks or calls the system; settings change from any thread and glide without clicks. Checked by `build\gr_dsptest.exe` (75 checks) with these results:
 
 - **Parametric EQ**, 8 bands: bell, shelves, low and high cut at 12/24/48 dB/oct, notch and band-pass. The bands are designed against the analog prototype, so they keep their shape up to Nyquist: a 16 kHz bell at 48 kHz is 12.000 dB at its centre, and across bells from 1 to 18 kHz the worst error is 0.61 dB, against 5.76 dB for the usual bilinear design. Cuts land exactly at −3.01 dB at their corner.
 - **Compressor:** threshold, ratio, soft knee, attack and release, programme-dependent auto release, auto makeup, peak or RMS detection, stereo link, up to 20 ms of look-ahead, and a sidechain with a high-pass so bass doesn't pump it. Its static curve matches theory to 0.00 dB.
@@ -140,9 +140,23 @@ Nothing is captured or decoded while the Preview isn't on screen (audio files de
 
   At 12 dB set it takes 10 to 11 dB off white or pink noise and keeps the voice within 0.04 dB. Latency: 10.7 ms.
 - **Loudness meters** (EBU R128 / ITU-R BS.1770): momentary, short-term, integrated, loudness range, true peak, peak and RMS. They read EBU Tech 3341 and 3342's test signals within 0.02 LU.
-- **The channel strip** (`dsp/gr_strip`) runs them in a console's order: trim → noise reduction → gate → EQ → compressor → limiter. Its latency stays fixed whichever stages are on (12.4 ms at 48 kHz, plus the compressor's look-ahead when one is set), so switching a stage never moves the sound against the picture. With every stage on, 48 kHz stereo costs 1.4% of one core.
+- **The channel strip** (`dsp/gr_strip`) runs them in a console's order: trim → noise reduction → gate → EQ → compressor → limiter. Its latency stays fixed whichever stages are on (12.4 ms at 48 kHz, plus the compressor's look-ahead when one is set), so switching a stage never moves the sound against the picture. With every stage on, 48 kHz stereo costs 1.5% of one core.
+- **Switching live is clean.** Turning the strip or a stage on or off crossfades over 10 ms. A stage coming back on first runs for its latency, so nothing it held from before is heard, and it starts at its current settings rather than gliding from old ones. Checked by switching 333 times on a tone: the sound never drops (lowest block −6.02 dBFS for a −6.02 dBFS tone), and no sample moves faster than the sine itself, so nothing clicks. A stage that is off costs nothing.
 
-Not yet: the window to edit a source's strip and the mixer that runs it on the sources' sound.
+**Audio Processing** (Window menu, Ctrl+Shift+A) edits the strip of the sound source the Preview listens to. Double-click a microphone, input or sound file in I/O or Media.
+- **The settings belong to the source in the production**, as its picture's processing does. They are saved with it, and tasks can set or animate them by name (`fx.comp.threshold`, `fx.eq3.gain`...). Only the settings that differ from a new source's are written.
+- **Tabs:**
+  - **Noise:** learned, preset (chips for each preset), or adaptive. It draws the noise floor it is working against.
+  - **Gate:** gate, expander or ducker. Its transfer curve is drawn with a dot where the sound is now.
+  - **EQ:** the response curve over 20 Hz–20 kHz, with a point per band to drag. Across is frequency, up and down is gain, the wheel sets Q. The selected band's own curve shows under the whole.
+  - **Compressor:** its curve and the same live dot.
+  - **Limiter.**
+- **Every value** is a row with a track: drag it (Shift for finer), use the wheel, or double-click to go back to a new source's setting. Every control has a tooltip saying what it does and the usual values (−23 LUFS for EBU R128, −1 dBTP for delivery...).
+- **The meter column:** trim, peak before and after, what each stage takes away now, and EBU R128 loudness after the strip (momentary, short-term, integrated, highest true peak).
+- **When narrow**, the meters move under the controls; tabs that don't fit go into a menu.
+- **The measuring** (`media/gr_fxmon`, outside the window) runs the source's strip on what the Preview has received. A check with a −6 dBFS tone and +12 dB of trim reads −6.02 dBFS and −6.01 LUFS in, and −1.00 dBTP out with 6.98 dB of limiting.
+
+Not yet: **the processed sound is measured, not heard.** Greedy has no mixer yet to play the sources through their strips. Until it does, Audio Processing shows what the strip would do; it doesn't change what anyone hears.
 
 
 ## The core
@@ -290,12 +304,12 @@ src/
   hw/     hardware detection and live performance sampling
   gfx/    device, swap chain, canvas, atlas, shaders, text, SVG, the grade pass
   io/     live device, loopback, screen, window and camera detection
-  media/  the file tree behind the Media Browser, the Preview's sources (screens, windows, cameras, video, image and audio files, audio and its waveform history), colour analysis and scopes
+  media/  the file tree behind the Media Browser, the Preview's sources (screens, windows, cameras, video, image and audio files, audio and its waveform history), colour analysis and scopes, the sound processing's monitor
   asio/   Greedy's buses: the driver DLL, the bus service, the sample-rate converter
   engine/ the latency solver
   dsp/    sound processing: EQ, compressor, gate/expander/ducker, true-peak limiter, noise reduction, loudness meters, the channel strip
   scene/  the production (sources, scenes, layers, banks, tasks, its file), the studio that runs it, grades and their editing, layouts, timeline editing
-  ui/     theme, icons, widgets, tooltips, popups, title bar, menus, docked panels, status bar, the browsers', Preview's, Properties', Scene Composer's, Tasks', Video Processing's and monitor's views, scenes drawn, the bus wiring
+  ui/     theme, icons, widgets, tooltips, popups, title bar, menus, docked panels, status bar, the browsers', Preview's, Properties', Scene Composer's, Tasks', Video Processing's, Audio Processing's and monitor's views, scenes drawn, the bus wiring
   app/    start-up, the frameless window, floating panel windows, the loop
 res/      manifest and resources
 tools/    gr_mkicon: builds greedy.ico from the logo with the app's own rasteriser; benches and checks (buses, latency, productions)

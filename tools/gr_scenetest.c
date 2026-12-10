@@ -191,6 +191,16 @@ static void studio(void) {
     CHECK(waits.count == 3, "a wait per layer");
     printf("  studio latency %.1f ms, induced %.1f ms in all\n", (double)lat.worst / 1e6, (double)lat.induced / 1e6);
 
+    /* A source's sound processing, set by name as tasks and the panels do */
+    GrSource* snd = gr_src_get(&P, mic);
+    const GrObjId mic_id = mic;
+    CHECK(gr_prop_set(&P, GR_OBJ_SOURCE, snd, gr_prop_find(GR_OBJ_SOURCE, "fx.comp.on"), L"true") &&
+          gr_prop_set(&P, GR_OBJ_SOURCE, snd, gr_prop_find(GR_OBJ_SOURCE, "fx.eq3.gain"), L"-4.5") &&
+          gr_prop_set(&P, GR_OBJ_SOURCE, snd, gr_prop_find(GR_OBJ_SOURCE, "fx.nr.preset"), L"hvac") &&
+          gr_prop_set(&P, GR_OBJ_SOURCE, snd, gr_prop_find(GR_OBJ_SOURCE, "fx.gate.threshold"), L"-=5"),
+          "sound settings set by name, relative ones too");
+    CHECK(snd->fx.comp_on && snd->fx.eq[2].gain_db == -4.5f && snd->fx.nr_preset == GR_NR_HVAC && snd->fx.gate_threshold_db == -55.0f, "landing in the strip's settings");
+
     /* Saving and loading, byte for byte */
     wchar_t a[MAX_PATH], bb[MAX_PATH];
     GetTempPathW(MAX_PATH, a);
@@ -209,6 +219,17 @@ static void studio(void) {
     if (fa) fclose(fa);
     if (fb) fclose(fb);
     CHECK(same, "what was loaded saves to the same bytes");
+    {
+        const GrSource* qm = gr_src_get(&Q, mic_id);
+        CHECK(qm && qm->fx.comp_on && qm->fx.eq[2].gain_db == -4.5f && qm->fx.nr_preset == GR_NR_HVAC && qm->fx.gate_threshold_db == -55.0f &&
+              !qm->fx.lim_on && qm->fx.lim_ceiling_dbtp == -1.0f, "sound settings come back; the rest stays at a new source's");
+        FILE* fs = _wfopen(a, L"rb");
+        int fx_lines = 0;
+        char line[512];
+        while (fs && fgets(line, sizeof line, fs)) if (strstr(line, " fx.")) fx_lines++;
+        if (fs) fclose(fs);
+        CHECK(fx_lines == 4, "only the four sound settings changed are written");
+    }
     CHECK(Q.tasks.count == P.tasks.count && Q.scenes.count == P.scenes.count && Q.next_id == P.next_id, "everything came back");
     const GrTask* qg = gr_task_find(&Q, L"Goal");
     CHECK(qg && qg->steps.count == 6 && qg->params.count == 2 && !wcscmp(qg->steps.items[3].value, L"$minute'") && qg->steps.items[5].at_ms == 3000.0f,

@@ -28,6 +28,13 @@ static const char* const kBlendNames[GR_BLEND_KINDS] = { "normal", "add", "multi
 
 #define P_(T, f, ty, lo, hi) { #f, ty, offsetof(T, f), sizeof(((T*)0)->f), lo, hi, NULL, 0 }
 #define PE(T, f, names, n)   { #f, GR_P_ENUM, offsetof(T, f), sizeof(((T*)0)->f), 0, 0, names, n }
+/* Named apart from the field, for nested settings (fx.eq3.gain is fx.eq[2].gain_db) */
+#define PN(T, nm, f, ty, lo, hi) { nm, ty, offsetof(T, f), sizeof(((T*)0)->f), lo, hi, NULL, 0 }
+#define PNE(T, nm, f, names, n)  { nm, GR_P_ENUM, offsetof(T, f), sizeof(((T*)0)->f), 0, 0, names, n }
+const char* const gr_nr_mode_names[3] = { "learned", "preset", "adaptive" };
+const char* const gr_nr_preset_names[6] = { "hiss", "room", "hvac", "fan", "hum50", "hum60" };
+const char* const gr_gate_mode_names[3] = { "gate", "expander", "ducker" };
+const char* const gr_eq_type_names[7] = { "bell", "low shelf", "high shelf", "low cut", "high cut", "notch", "band pass" };
 
 static const GrProp kSrcProps[] = {
     P_(GrSource, name, GR_P_TEXT, 0, 0), PE(GrSource, kind, gr_src_kind_names, GR_SRC_KINDS),
@@ -42,6 +49,43 @@ static const GrProp kSrcProps[] = {
     P_(GrSource, grade.gamma, GR_P_FLOAT, 0.1f, 10), P_(GrSource, grade.out_black, GR_P_FLOAT, 0, 1), P_(GrSource, grade.out_white, GR_P_FLOAT, 0, 1),
     P_(GrSource, grade.saturation, GR_P_FLOAT, 0, 4), P_(GrSource, grade.wb_r, GR_P_FLOAT, 0.125f, 8), P_(GrSource, grade.wb_g, GR_P_FLOAT, 0.125f, 8),
     P_(GrSource, grade.wb_b, GR_P_FLOAT, 0.125f, 8),
+    /* Sound processing: the channel strip, stage by stage */
+    PN(GrSource, "fx.on", fx.on, GR_P_BOOL, 0, 0), PN(GrSource, "fx.trim", fx.trim_db, GR_P_FLOAT, -24, 24),
+    PN(GrSource, "fx.nr.on", fx.nr_on, GR_P_BOOL, 0, 0), PNE(GrSource, "fx.nr.mode", fx.nr_mode, gr_nr_mode_names, 3),
+    PNE(GrSource, "fx.nr.preset", fx.nr_preset, gr_nr_preset_names, 6), PN(GrSource, "fx.nr.level", fx.nr_level_db, GR_P_FLOAT, -200, 0),
+    PN(GrSource, "fx.nr.reduction", fx.nr_reduction_db, GR_P_FLOAT, 0, 40), PN(GrSource, "fx.nr.sensitivity", fx.nr_sensitivity_db, GR_P_FLOAT, -12, 12),
+    PN(GrSource, "fx.nr.smoothing", fx.nr_smoothing, GR_P_FLOAT, 0, 1), PN(GrSource, "fx.nr.hum", fx.nr_hum, GR_P_BOOL, 0, 0),
+    PN(GrSource, "fx.nr.hum_hz", fx.nr_hum_hz, GR_P_FLOAT, 40, 70), PN(GrSource, "fx.nr.hum_harmonics", fx.nr_hum_harmonics, GR_P_INT, 1, 40),
+    PN(GrSource, "fx.gate.on", fx.gate_on, GR_P_BOOL, 0, 0), PNE(GrSource, "fx.gate.mode", fx.gate_mode, gr_gate_mode_names, 3),
+    PN(GrSource, "fx.gate.threshold", fx.gate_threshold_db, GR_P_FLOAT, -90, 0), PN(GrSource, "fx.gate.hysteresis", fx.gate_hysteresis_db, GR_P_FLOAT, 0, 30),
+    PN(GrSource, "fx.gate.range", fx.gate_range_db, GR_P_FLOAT, -120, 0), PN(GrSource, "fx.gate.ratio", fx.gate_ratio, GR_P_FLOAT, 1, 20),
+    PN(GrSource, "fx.gate.attack", fx.gate_attack_ms, GR_P_FLOAT, 0.05f, 500), PN(GrSource, "fx.gate.hold", fx.gate_hold_ms, GR_P_FLOAT, 0, 5000),
+    PN(GrSource, "fx.gate.release", fx.gate_release_ms, GR_P_FLOAT, 1, 5000), PN(GrSource, "fx.gate.sc_hpf", fx.gate_sc_hpf_hz, GR_P_FLOAT, 0, 2000),
+    PN(GrSource, "fx.eq.on", fx.eq_on, GR_P_BOOL, 0, 0),
+    PN(GrSource, "fx.eq1.on", fx.eq[0].on, GR_P_BOOL, 0, 0), PNE(GrSource, "fx.eq1.type", fx.eq[0].type, gr_eq_type_names, 7), PN(GrSource, "fx.eq1.freq", fx.eq[0].freq, GR_P_FLOAT, 10, 40000),
+    PN(GrSource, "fx.eq1.gain", fx.eq[0].gain_db, GR_P_FLOAT, -30, 30), PN(GrSource, "fx.eq1.q", fx.eq[0].q, GR_P_FLOAT, 0.1f, 40), PN(GrSource, "fx.eq1.slope", fx.eq[0].slope, GR_P_INT, 12, 48),
+    PN(GrSource, "fx.eq2.on", fx.eq[1].on, GR_P_BOOL, 0, 0), PNE(GrSource, "fx.eq2.type", fx.eq[1].type, gr_eq_type_names, 7), PN(GrSource, "fx.eq2.freq", fx.eq[1].freq, GR_P_FLOAT, 10, 40000),
+    PN(GrSource, "fx.eq2.gain", fx.eq[1].gain_db, GR_P_FLOAT, -30, 30), PN(GrSource, "fx.eq2.q", fx.eq[1].q, GR_P_FLOAT, 0.1f, 40), PN(GrSource, "fx.eq2.slope", fx.eq[1].slope, GR_P_INT, 12, 48),
+    PN(GrSource, "fx.eq3.on", fx.eq[2].on, GR_P_BOOL, 0, 0), PNE(GrSource, "fx.eq3.type", fx.eq[2].type, gr_eq_type_names, 7), PN(GrSource, "fx.eq3.freq", fx.eq[2].freq, GR_P_FLOAT, 10, 40000),
+    PN(GrSource, "fx.eq3.gain", fx.eq[2].gain_db, GR_P_FLOAT, -30, 30), PN(GrSource, "fx.eq3.q", fx.eq[2].q, GR_P_FLOAT, 0.1f, 40), PN(GrSource, "fx.eq3.slope", fx.eq[2].slope, GR_P_INT, 12, 48),
+    PN(GrSource, "fx.eq4.on", fx.eq[3].on, GR_P_BOOL, 0, 0), PNE(GrSource, "fx.eq4.type", fx.eq[3].type, gr_eq_type_names, 7), PN(GrSource, "fx.eq4.freq", fx.eq[3].freq, GR_P_FLOAT, 10, 40000),
+    PN(GrSource, "fx.eq4.gain", fx.eq[3].gain_db, GR_P_FLOAT, -30, 30), PN(GrSource, "fx.eq4.q", fx.eq[3].q, GR_P_FLOAT, 0.1f, 40), PN(GrSource, "fx.eq4.slope", fx.eq[3].slope, GR_P_INT, 12, 48),
+    PN(GrSource, "fx.eq5.on", fx.eq[4].on, GR_P_BOOL, 0, 0), PNE(GrSource, "fx.eq5.type", fx.eq[4].type, gr_eq_type_names, 7), PN(GrSource, "fx.eq5.freq", fx.eq[4].freq, GR_P_FLOAT, 10, 40000),
+    PN(GrSource, "fx.eq5.gain", fx.eq[4].gain_db, GR_P_FLOAT, -30, 30), PN(GrSource, "fx.eq5.q", fx.eq[4].q, GR_P_FLOAT, 0.1f, 40), PN(GrSource, "fx.eq5.slope", fx.eq[4].slope, GR_P_INT, 12, 48),
+    PN(GrSource, "fx.eq6.on", fx.eq[5].on, GR_P_BOOL, 0, 0), PNE(GrSource, "fx.eq6.type", fx.eq[5].type, gr_eq_type_names, 7), PN(GrSource, "fx.eq6.freq", fx.eq[5].freq, GR_P_FLOAT, 10, 40000),
+    PN(GrSource, "fx.eq6.gain", fx.eq[5].gain_db, GR_P_FLOAT, -30, 30), PN(GrSource, "fx.eq6.q", fx.eq[5].q, GR_P_FLOAT, 0.1f, 40), PN(GrSource, "fx.eq6.slope", fx.eq[5].slope, GR_P_INT, 12, 48),
+    PN(GrSource, "fx.eq7.on", fx.eq[6].on, GR_P_BOOL, 0, 0), PNE(GrSource, "fx.eq7.type", fx.eq[6].type, gr_eq_type_names, 7), PN(GrSource, "fx.eq7.freq", fx.eq[6].freq, GR_P_FLOAT, 10, 40000),
+    PN(GrSource, "fx.eq7.gain", fx.eq[6].gain_db, GR_P_FLOAT, -30, 30), PN(GrSource, "fx.eq7.q", fx.eq[6].q, GR_P_FLOAT, 0.1f, 40), PN(GrSource, "fx.eq7.slope", fx.eq[6].slope, GR_P_INT, 12, 48),
+    PN(GrSource, "fx.eq8.on", fx.eq[7].on, GR_P_BOOL, 0, 0), PNE(GrSource, "fx.eq8.type", fx.eq[7].type, gr_eq_type_names, 7), PN(GrSource, "fx.eq8.freq", fx.eq[7].freq, GR_P_FLOAT, 10, 40000),
+    PN(GrSource, "fx.eq8.gain", fx.eq[7].gain_db, GR_P_FLOAT, -30, 30), PN(GrSource, "fx.eq8.q", fx.eq[7].q, GR_P_FLOAT, 0.1f, 40), PN(GrSource, "fx.eq8.slope", fx.eq[7].slope, GR_P_INT, 12, 48),
+    PN(GrSource, "fx.comp.on", fx.comp_on, GR_P_BOOL, 0, 0), PN(GrSource, "fx.comp.threshold", fx.comp_threshold_db, GR_P_FLOAT, -60, 0),
+    PN(GrSource, "fx.comp.ratio", fx.comp_ratio, GR_P_FLOAT, 1, 100), PN(GrSource, "fx.comp.knee", fx.comp_knee_db, GR_P_FLOAT, 0, 24),
+    PN(GrSource, "fx.comp.attack", fx.comp_attack_ms, GR_P_FLOAT, 0.01f, 500), PN(GrSource, "fx.comp.release", fx.comp_release_ms, GR_P_FLOAT, 1, 5000),
+    PN(GrSource, "fx.comp.makeup", fx.comp_makeup_db, GR_P_FLOAT, -24, 40), PN(GrSource, "fx.comp.lookahead", fx.comp_lookahead_ms, GR_P_FLOAT, 0, 20),
+    PN(GrSource, "fx.comp.sc_hpf", fx.comp_sc_hpf_hz, GR_P_FLOAT, 0, 2000), PN(GrSource, "fx.comp.auto_release", fx.comp_auto_release, GR_P_BOOL, 0, 0),
+    PN(GrSource, "fx.comp.auto_makeup", fx.comp_auto_makeup, GR_P_BOOL, 0, 0), PN(GrSource, "fx.comp.rms", fx.comp_rms, GR_P_BOOL, 0, 0),
+    PN(GrSource, "fx.lim.on", fx.lim_on, GR_P_BOOL, 0, 0), PN(GrSource, "fx.lim.ceiling", fx.lim_ceiling_dbtp, GR_P_FLOAT, -20, 0),
+    PN(GrSource, "fx.lim.release", fx.lim_release_ms, GR_P_FLOAT, 1, 2000),
 };
 static const GrProp kSceneProps[] = {
     P_(GrScene, name, GR_P_TEXT, 0, 0), P_(GrScene, w, GR_P_INT, 16, 16384), P_(GrScene, h, GR_P_INT, 16, 16384),
@@ -365,6 +409,7 @@ GrSource* gr_src_add(GrProduction* P, GrSrcKind kind, const wchar_t* name) {
     s.play_mark = -1;
     s.fps = (GrRate){ 0, 1 };
     gr_levels_default(&s.grade);
+    gr_strip_defaults(&s.fx);
     if (!gr_vec_push(&P->sources, s)) { swprintf(P->error, 160, L"Out of memory"); return NULL; }
     added(P, s.id, GR_OBJ_SOURCE, (uint32_t)(P->sources.count - 1), 0, 0, s.name);
     touch(P, GR_OBJ_SOURCE, s.id);
@@ -1278,8 +1323,14 @@ static void out_text(Out* o, const wchar_t* w) {
 static void out_props(Out* o, const char* indent, GrObjType t, const void* obj) {
     int n;
     const GrProp* p = gr_props(t, &n);
+    static GrStripParams fx0;
+    static bool have0;
+    if (!have0) { gr_strip_defaults(&fx0); have0 = true; }
     for (int i = 0; i < n; ++i) {
         const char* base = (const char*)obj + p[i].off;
+        /* A source's sound settings only where they differ from a new source's: the file stays readable */
+        if (t == GR_OBJ_SOURCE && p[i].name[0] == 'f' && !strncmp(p[i].name, "fx.", 3) &&
+            !memcmp(base, (const char*)&fx0 + (p[i].off - offsetof(GrSource, fx)), p[i].size)) continue;
         out_str(o, indent);
         out_str(o, p[i].name);
         out_mem(o, " = ", 3);

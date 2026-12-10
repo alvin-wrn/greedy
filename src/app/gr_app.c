@@ -25,6 +25,7 @@
 #include "ui/gr_composer_panel.h"
 #include "ui/gr_tasks_panel.h"
 #include "ui/gr_videoproc_panel.h"
+#include "ui/gr_audioproc_panel.h"
 #include "scene/gr_studio.h"
 #include "ui/gr_props_panel.h"
 #include "base/gr_select.h"
@@ -61,7 +62,7 @@ typedef struct MenuDef { const wchar_t* title; wchar_t mnemonic; const char* cmd
 static const MenuDef kMenuDefs[] = {
     { L"File",   L'f', { "app.exit" } },
     { L"View",   L'v', { "view.statusbar" } },
-    { L"Window", L'w', { "window.io_browser", "window.media_browser", "window.preview", "window.composer", "window.tasks", "window.videoproc", "window.properties", "-", "window.perfmon" } },
+    { L"Window", L'w', { "window.io_browser", "window.media_browser", "window.preview", "window.composer", "window.tasks", "window.videoproc", "window.audioproc", "window.properties", "-", "window.perfmon" } },
     { L"Help",   L'h', { "help.log", "help.incidents", "-", "help.website" } },
 };
 
@@ -96,6 +97,7 @@ typedef struct App {
     GrPanel*      composer_panel;
     GrPanel*      tasks_panel;
     GrPanel*      videoproc_panel;
+    GrPanel*      audioproc_panel;
     bool          studio_fast;             /* TIMER_STUDIO at frame rate */
     uint32_t      sel_shown;               /* the last selection that brought Properties up */
     GrRectF       work_r, status_r, dock_area;   /* layout, pixels */
@@ -546,6 +548,8 @@ static void cmd_tasks(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ct
 static bool chk_tasks(void* ctx) { App* a = (App*)ctx; return a->tasks_panel && gr_ws_is_open(&a->ws, a->tasks_panel); }
 static void cmd_videoproc(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ctx, ((App*)ctx)->videoproc_panel); }
 static bool chk_videoproc(void* ctx) { App* a = (App*)ctx; return a->videoproc_panel && gr_ws_is_open(&a->ws, a->videoproc_panel); }
+static void cmd_audioproc(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ctx, ((App*)ctx)->audioproc_panel); }
+static bool chk_audioproc(void* ctx) { App* a = (App*)ctx; return a->audioproc_panel && gr_ws_is_open(&a->ws, a->audioproc_panel); }
 static bool chk_props(void* ctx) { App* a = (App*)ctx; return a->props_panel && gr_ws_is_open(&a->ws, a->props_panel); }
 /* A Greedy bus selected: Properties is where it is edited, so it comes up (once per selection) */
 static void on_selection(void* ctx, const GrEvent* e) {
@@ -615,6 +619,7 @@ static void register_commands(App* a) {
         { "window.composer",      L"Scene Composer",        L"Ctrl+Shift+C", 'C', true,  true,  false, cmd_composer, NULL, chk_composer, a },
         { "window.tasks",         L"Tasks",                 L"Ctrl+Shift+T", 'T', true,  true,  false, cmd_tasks, NULL, chk_tasks, a },
         { "window.videoproc",     L"Video Processing",      L"Ctrl+Shift+V", 'V', true,  true,  false, cmd_videoproc, NULL, chk_videoproc, a },
+        { "window.audioproc",     L"Audio Processing",      L"Ctrl+Shift+A", 'A', true,  true,  false, cmd_audioproc, NULL, chk_audioproc, a },
         { "window.properties",    L"Properties",            L"Ctrl+Shift+R", 'R', true,  true,  false, cmd_props, NULL, chk_props, a },
         { "window.perfmon",       L"Performance Monitor",   L"Ctrl+Shift+M", 'M', true,  true,  false, cmd_perf, NULL, chk_perf, a },
         { "asio.bus.add",         L"New ASIO Bus",          NULL,            0,   false, false, false, cmd_bus_add, NULL, NULL, a },
@@ -1169,6 +1174,8 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     if (a->tasks_panel) gr_ws_add(&a->ws, a->tasks_panel, GR_PLACE_BOTTOM);
     a->videoproc_panel = gr_videoproc_panel_create();
     if (a->videoproc_panel) gr_ws_add(&a->ws, a->videoproc_panel, GR_PLACE_RIGHT);
+    a->audioproc_panel = gr_audioproc_panel_create();
+    if (a->audioproc_panel) gr_ws_add(&a->ws, a->audioproc_panel, GR_PLACE_RIGHT);
 
     a->dpi = GetDpiForWindow(a->hwnd);
     gr_frame_style(a->hwnd);
@@ -1232,6 +1239,7 @@ done:
     gr_composer_panel_destroy(a->composer_panel);
     gr_tasks_panel_destroy(a->tasks_panel);
     gr_videoproc_panel_destroy(a->videoproc_panel);
+    gr_audioproc_panel_destroy(a->audioproc_panel);
     gr_studio_stop();
     gr_preview_stop();
     gr_devices_stop();

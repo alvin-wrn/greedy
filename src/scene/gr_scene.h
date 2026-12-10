@@ -31,6 +31,7 @@
 #include "base/gr_res.h"
 #include "base/gr_vec.h"
 #include "scene/gr_grade.h"
+#include "dsp/gr_strip.h"
 #include <windows.h>
 
 typedef uint32_t GrObjId;                       /* every object of a production has one; 0 = none */
@@ -83,6 +84,8 @@ typedef struct GrSource {
     /* Its picture's processing, from the raw signal (scene/gr_grade) */
     GrLevels    grade;                          /* bypass, levels, saturation: properties like any other */
     GrCurve*    curves;                         /* GR_CURVES of them, made when one is first edited (NULL: all neutral) */
+    /* Its sound's processing (dsp/gr_strip): properties named fx.*, saved only where they differ from the start */
+    GrStripParams fx;
 } GrSource;
 
 typedef struct GrLayer {
@@ -287,6 +290,10 @@ typedef struct GrProp {
     int                count;
 } GrProp;
 const GrProp* gr_props(GrObjType t, int* count);
+extern const char* const gr_nr_mode_names[3];
+extern const char* const gr_nr_preset_names[6];
+extern const char* const gr_gate_mode_names[3];
+extern const char* const gr_eq_type_names[7];
 const GrProp* gr_prop_find(GrObjType t, const char* name);
 void      gr_prop_get(const void* obj, const GrProp* p, wchar_t* out, int cap);
 bool      gr_prop_set(GrProduction* P, GrObjType t, void* obj, const GrProp* p, const wchar_t* text);   /* "+=n"/"-=n": relative */

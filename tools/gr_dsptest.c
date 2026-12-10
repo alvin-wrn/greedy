@@ -11,6 +11,7 @@
 #include "dsp/gr_loudness.h"
 #include "dsp/gr_fft.h"
 #include "dsp/gr_strip.h"
+#include "media/gr_fxmon.h"
 #include "base/gr_clock.h"
 #include <math.h>
 #include <stdio.h>
@@ -99,7 +100,53 @@ static double band_dev(double fs, int type, GrBqShape shape, float f0, float g, 
     return worst;
 }
 
+/* Switching the strip or a stage on and off, live: never a dropout, never a click. Every stage set so it lets a
+   -6 dBFS tone through untouched, so what comes out must stay one unbroken sine through every switch */
+static void strip_switch_checks(void) {
+    enum { RATE = 48000, BLK = 256 };
+    GrStrip* s = gr_strip_create(RATE, 2);
+    GrStripParams p;
+    gr_strip_defaults(&p);
+    p.comp_threshold_db = 0.0f;                         /* a -6 dBFS tone stays under it, knee included */
+    p.comp_knee_db = 0.0f;
+    p.comp_lookahead_ms = 0.0f;
+    p.comp_auto_makeup = false;
+    p.comp_makeup_db = 0.0f;
+    p.lim_ceiling_dbtp = 0.0f;
+    static float a[BLK], b[BLK], o1[BLK], o2[BLK];
+    const float* in[2] = { a, b };
+    float* out[2] = { o1, o2 };
+    float prev = 0.0f, worst_jump = 0.0f, lowest = 0.0f;
+    int switches = 0;
+    for (int k = 0; k < 2000; ++k) {
+        /* Something switches every 30 ms or so: the whole strip, the limiter, the EQ, the compressor */
+        if (k % 6 == 3) {
+            switch ((k / 6) % 4) {
+                case 0: p.on = !p.on; break;
+                case 1: p.lim_on = !p.lim_on; break;
+                case 2: p.eq_on = !p.eq_on; break;
+                default: p.comp_on = !p.comp_on; break;
+            }
+            switches++;
+        }
+        gr_strip_set(s, &p);
+        for (int i = 0; i < BLK; ++i) a[i] = b[i] = 0.5f * (float)sin(2.0 * PI * 1000.0 * (k * BLK + i) / RATE);
+        gr_strip_process(s, in, out, BLK);
+        if (k < 10) { prev = o1[BLK - 1]; continue; }   /* the strip's first 12 ms: its delay filling */
+        float pk = 0.0f;
+        for (int i = 0; i < BLK; ++i) { worst_jump = fmaxf(worst_jump, fabsf(o1[i] - prev)); prev = o1[i]; pk = fmaxf(pk, fabsf(o1[i])); }
+        lowest = k == 10 ? pk : fminf(lowest, pk);
+    }
+    const float sine_step = 0.5f * (float)(2.0 * PI * 1000.0 / RATE);       /* the steepest a sample of this sine moves */
+    printf("  switching %d times: lowest block peak %.2f dBFS, largest step between samples %.4f (the sine's own: %.4f)\n", switches,
+           gr_gain_to_db(lowest), worst_jump, sine_step);
+    CHECK(gr_gain_to_db(lowest) > -6.2f, "switching never drops the sound out");
+    CHECK(worst_jump < sine_step * 1.05f, "and never clicks: the output moves no faster than the sine itself");
+    gr_strip_free(s);
+}
+
 static void strip_checks(void) {
+    strip_switch_checks();
     printf("Channel strip:\n");
     enum { N = 48000 * 2, B = 480 };
     GrStrip* s = gr_strip_create(FS, 2);
@@ -1050,6 +1097,53 @@ static void fft_checks(void) {
     gr_fft_free(&f);
 }
 
+/* The monitor: what a source's history (media/gr_scope) receives, through the strip, measured before and after */
+static void fxmon_checks(void) {
+    enum { RATE = 48000 };
+    GrScope* sc = gr_scope_make(2, RATE);
+    GrFxMon* m = gr_fxmon_create();
+    float* fr = (float*)malloc(sizeof(float) * 2 * RATE * 3);
+    for (int i = 0; i < RATE * 3; ++i) fr[2 * i] = fr[2 * i + 1] = 0.5f * (float)sin(2.0 * PI * 1000.0 * i / RATE);   /* -6 dBFS */
+    GrStripParams p;
+    gr_strip_defaults(&p);
+    p.trim_db = 12.0f;
+    p.lim_on = true;
+    p.lim_ceiling_dbtp = -1.0f;
+    CHECK(!gr_fxmon_run(m, sc, &p), "nothing to process before the source has sound");
+    gr_scope_push(sc, fr, RATE);                        /* starts from what arrives after it first saw the source */
+    gr_fxmon_run(m, sc, &p);
+    gr_fxmon_reset(m);
+    GrFxMonRead r;
+    gr_fxmon_read(m, &r);
+    gr_scope_push(sc, fr, RATE);
+    const bool ran = gr_fxmon_run(m, sc, &p);
+    gr_fxmon_read(m, &r);
+    printf("  monitor: in %.2f dBFS, %.2f LUFS momentary; out %.2f dBFS, %.2f dBTP; limiter %.2f dB; latency %d\n", r.in_peak_db, r.in.momentary,
+           r.out_peak_db, r.out.tp_max_db, r.strip.lim_db, r.latency);
+    CHECK(ran && r.live && r.channels == 2 && r.rate == RATE, "it processes what arrived, and says it is live");
+    CHECK(fabsf(r.in_peak_db + 6.02f) < 0.05f && fabsf(r.in.momentary + 6.02f) < 0.1f, "it measures the sound as it arrives");
+    CHECK(r.out.tp_max_db <= -0.99f && r.out_peak_db > -1.6f && r.strip.lim_db > 4.0f, "and after the strip: +12 dB of trim held under a -1 dBTP ceiling");
+    gr_fxmon_read(m, &r);
+    CHECK(r.in_peak_db <= GR_DSP_FLOOR_DB, "the peaks since the last read are cleared by reading");
+    /* Far behind: it catches up from half a second ago, never processes seconds at once */
+    gr_scope_push(sc, fr, RATE * 3);
+    const double t0 = gr_clock_ms();
+    gr_fxmon_run(m, sc, &p);
+    printf("  monitor: catching up after 3 s took %.2f ms\n", gr_clock_ms() - t0);
+    p.on = false;
+    gr_scope_push(sc, fr, RATE / 2);
+    gr_fxmon_run(m, sc, &p);
+    gr_fxmon_read(m, &r);                               /* this one crossfaded from the processed sound */
+    gr_scope_push(sc, fr, RATE / 2);
+    gr_fxmon_run(m, sc, &p);
+    gr_fxmon_read(m, &r);
+    printf("  monitor: bypassed, out %.2f dBFS (in %.2f), strip's last block out %.2f, lim %.2f\n", r.out_peak_db, r.in_peak_db, r.strip.out_peak_db, r.strip.lim_db);
+    CHECK(fabsf(r.out_peak_db + 6.02f) < 0.05f, "bypassed, the sound comes out as it went in");
+    gr_fxmon_free(m);
+    gr_scope_free(sc);
+    free(fr);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     gr_clock_init();
@@ -1061,6 +1155,7 @@ int main(void) {
     nr_checks();
     lufs_checks();
     strip_checks();
+    fxmon_checks();
     benches();
     if (failures) printf("%d of %d checks FAILED\n", failures, checks); else printf("all %d checks ok\n", checks);
     return failures != 0;

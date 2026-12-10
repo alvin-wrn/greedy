@@ -33,5 +33,8 @@ double   gr_scope_seconds(const GrScope* s);      /* how far back it reaches */
 /* Channel c between sample positions a and b (fractional; between samples it is the straight line). false:
    nothing readable there. */
 bool     gr_scope_span(const GrScope* s, int c, double a, double b, GrScopeSpan* out);
+/* The samples themselves of channel c from position rom, up to n of them: how many were copied (0 when
+   that part is gone or not written yet). For processing what arrived since the last read. */
+int      gr_scope_read(const GrScope* s, int c, int64_t from, float* out, int n);
 
 #endif

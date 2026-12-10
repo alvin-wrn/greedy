@@ -187,3 +187,16 @@ bool gr_scope_span(const GrScope* s, int c, double a, double b, GrScopeSpan* out
     out->rms = (float)sqrt(sq / n);
     return true;
 }
+
+int gr_scope_read(const GrScope* s, int c, int64_t from, float* out, int n) {
+    if (!s || c < 0 || c >= s->ch || n <= 0 || !s->raw) return 0;
+    const int64_t w = (int64_t)s->written;
+    /* What the writer may be overwriting now is not trusted: keep a margin from the ring's far end */
+    const int64_t oldest = w - s->raw_len + s->raw_len / 10;
+    if (from < oldest) from = oldest;
+    if (from < 0 || from >= w) return 0;
+    const int64_t m = GR_MIN((int64_t)n, w - from);
+    const float* r = s->raw + (size_t)c * (size_t)s->raw_len;
+    for (int64_t i = 0; i < m; ++i) out[i] = r[(size_t)((from + i) % s->raw_len)];
+    return (int)m;
+}

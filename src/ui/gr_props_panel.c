@@ -691,6 +691,7 @@ static float obj_props(Props* v, GrUi* ui, float x, float y, float w, int slot, 
             if (!strcmp(pr->name, "title") && s->kind != GR_SRC_TITLE) continue;
             if (!strcmp(pr->name, "color") && s->kind != GR_SRC_COLOR && s->kind != GR_SRC_TITLE) continue;
             if ((!strncmp(pr->name, "replay", 6) || !strcmp(pr->name, "play_mark")) && s->kind != GR_SRC_REPLAY) continue;
+            if (!strncmp(pr->name, "fx.", 3)) continue;          /* the sound's processing: edited in Audio Processing */
         }
         if (t == GR_OBJ_BANK && (!strcmp(pr->name, "running") || !strcmp(pr->name, "manual") || !strcmp(pr->name, "pos") || !strcmp(pr->name, "from") || !strcmp(pr->name, "to"))) continue;
         wchar_t label[32];

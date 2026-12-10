@@ -8,6 +8,12 @@
    never shifts the sound against the picture */
 typedef struct Delay { float* buf[GR_DSP_MAX_CH]; int len, pos; } Delay;
 
+/* Switching a stage (or the whole strip) on or off crossfades, never cuts: a stage turned on runs first for
+   its latency, so what its buffers held from before is flushed, then fades in over 10 ms; turned off it fades
+   out, then stops costing anything. The delays standing in for stages are fed all the time, so they always
+   hold the latest sound. */
+typedef struct Switch { float mix; int warm; bool run; } Switch;
+
 struct GrStrip {
     double rate;
     int ch;
@@ -22,7 +28,10 @@ struct GrStrip {
     GrLimiter* lim;
     Delay d_nr, d_lim, d_all;       /* stand-ins for the noise reduction, the limiter, and the whole strip */
     float trim;                     /* the gain reached at the end of the last block */
-    float* scratch[2][GR_DSP_MAX_CH];
+    Switch sw_all, sw_nr, sw_gate, sw_eq, sw_comp, sw_lim;
+    int fade;                       /* samples of a crossfade */
+    float* gain;                    /* a crossfade's gain per sample, for one block */
+    float* scratch[3][GR_DSP_MAX_CH];
     float in_peak, out_peak;
     bool learning;
 };
@@ -160,7 +169,9 @@ GrStrip* gr_strip_create(double rate, int channels) {
     s->comp = gr_comp_create(rate, channels);
     s->lim = gr_lim_create(rate, channels, 1.5f);
     bool ok = s->nr && s->gate && s->eq && s->comp && s->lim;
-    for (int k = 0; k < 2 && ok; ++k)
+    s->fade = GR_MAX(1, (int)(rate * 0.010));
+    ok = ok && (s->gain = (float*)malloc(GR_DSP_MAX_BLOCK * sizeof(float))) != NULL;
+    for (int k = 0; k < 3 && ok; ++k)
         for (int c = 0; c < channels && ok; ++c) ok = (s->scratch[k][c] = (float*)malloc(GR_DSP_MAX_BLOCK * sizeof(float))) != NULL;
     ok = ok && delay_init(&s->d_nr, channels, gr_nr_latency(s->nr)) && delay_init(&s->d_lim, channels, gr_lim_latency(s->lim)) &&
          delay_init(&s->d_all, channels, gr_nr_latency(s->nr) + gr_lim_latency(s->lim));
@@ -182,7 +193,8 @@ void gr_strip_free(GrStrip* s) {
     delay_free(&s->d_nr, s->ch);
     delay_free(&s->d_lim, s->ch);
     delay_free(&s->d_all, s->ch);
-    for (int k = 0; k < 2; ++k) for (int c = 0; c < s->ch; ++c) free(s->scratch[k][c]);
+    for (int k = 0; k < 3; ++k) for (int c = 0; c < s->ch; ++c) free(s->scratch[k][c]);
+    free(s->gain);
     free(s);
 }
 
@@ -200,6 +212,8 @@ void gr_strip_reset(GrStrip* s) {
     delay_clear(&s->d_nr, s->ch);
     delay_clear(&s->d_lim, s->ch);
     delay_clear(&s->d_all, s->ch);
+    Switch* sw[6] = { &s->sw_all, &s->sw_nr, &s->sw_gate, &s->sw_eq, &s->sw_comp, &s->sw_lim };
+    for (int i = 0; i < 6; ++i) *sw[i] = (Switch){ 0 };
 }
 
 int gr_strip_latency(const GrStrip* s) {
@@ -232,6 +246,50 @@ static float peak_of(const float* const* x, int ch, int n) {
     return m;
 }
 
+/* Whether a stage runs this block (2: it starts now, from fully off: it warms up for its latency first, and
+   starts clean, at its settings, with nothing left from when it last ran) */
+static int sw_begin(Switch* w, bool on, int latency) {
+    if (on && !w->run) { w->run = true; w->warm = latency; w->mix = 0.0f; return 2; }
+    return w->run ? 1 : 0;
+}
+
+/* The block's crossfade gains: holding at 0 while warming, then up (or down) by 1/fade a sample */
+static void sw_gains(Switch* w, bool on, int fade, float* g, int n) {
+    float m = w->mix;
+    const float step = 1.0f / (float)fade;
+    for (int i = 0; i < n; ++i) {
+        if (on) { if (w->warm > 0) w->warm--; else if (m < 1.0f) m = fminf(1.0f, m + step); }
+        else if (m > 0.0f) m = fmaxf(0.0f, m - step);
+        g[i] = m;
+    }
+    w->mix = m;
+    if (!on && m <= 0.0f) w->run = false;
+}
+
+/* The processed sound (bufs[pi]) against the bypass path (bufs[di]: the input, or its delay), into bufs[pi] */
+static int finish(GrStrip* s, Switch* w, bool on, float* bufs[3][GR_DSP_MAX_CH], int ci, int pi, int di, int n) {
+    (void)ci;
+    sw_gains(w, on, s->fade, s->gain, n);
+    const float* g = s->gain;
+    if (g[0] >= 1.0f && g[n - 1] >= 1.0f) return pi;                          /* fully on */
+    if (g[0] <= 0.0f && g[n - 1] <= 0.0f) return di;                          /* warming, or just faded out */
+    for (int c = 0; c < s->ch; ++c) { float* o = bufs[pi][c]; const float* d = bufs[di][c]; for (int i = 0; i < n; ++i) o[i] = d[i] + (o[i] - d[i]) * g[i]; }
+    return pi;
+}
+
+/* Noise reduction: also runs, unheard, while it learns with the stage off */
+static int run_nr(GrStrip* s, bool on, bool learning, float* bufs[3][GR_DSP_MAX_CH], int ci, int n) {
+    const int di = (ci + 2) % 3, pi = (ci + 1) % 3;
+    delay_run(&s->d_nr, s->ch, (const float* const*)bufs[ci], bufs[di], n);
+    Switch* w = &s->sw_nr;
+    if (!sw_begin(w, on || learning, s->d_nr.len)) return di;
+    gr_nr_process(s->nr, (const float* const*)bufs[ci], bufs[pi], n);
+    if (!on && learning && w->mix <= 0.0f) { w->warm = s->d_nr.len; return di; }   /* learning only: stays unheard */
+    const int r = finish(s, w, on, bufs, ci, pi, di, n);
+    if (learning && !w->run) w->run = true;                                   /* keeps listening until it has learnt */
+    return r;
+}
+
 void gr_strip_process(GrStrip* s, const float* const* in, float* const* out, int n) {
     if (n <= 0) return;
     if (n > GR_DSP_MAX_BLOCK) {
@@ -248,31 +306,40 @@ void gr_strip_process(GrStrip* s, const float* const* in, float* const* out, int
     const GrStripParams* p = &s->on;
     const int ch = s->ch;
     s->in_peak = peak_of(in, ch, n);
-    if (!p->on) {
-        delay_run(&s->d_all, ch, in, out, n);
-        s->out_peak = peak_of((const float* const*)out, ch, n);
-        return;
+    float* bufs[3][GR_DSP_MAX_CH];
+    for (int k = 0; k < 3; ++k) for (int c = 0; c < ch; ++c) bufs[k][c] = s->scratch[k][c];
+    const bool learning = s->learning && gr_nr_learn_progress(s->nr) < 1.0f;
+    const bool chain = sw_begin(&s->sw_all, p->on || learning, s->d_all.len);
+    if (chain) {
+        /* Trim into the first scratch, gliding over the block (read before the dry path may write over in) */
+        const float to = gr_db_to_gain(GR_CLAMP(p->trim_db, -24.0f, 24.0f)), from = s->trim, step = (to - from) / (float)n;
+        for (int c = 0; c < ch; ++c) for (int i = 0; i < n; ++i) bufs[0][c][i] = in[c][i] * (from + step * (float)(i + 1));
+        s->trim = to;
     }
-    /* Trim into the first scratch, gliding over the block */
-    float* a[GR_DSP_MAX_CH], *b[GR_DSP_MAX_CH];
-    for (int c = 0; c < ch; ++c) { a[c] = s->scratch[0][c]; b[c] = s->scratch[1][c]; }
-    const float to = gr_db_to_gain(GR_CLAMP(p->trim_db, -24.0f, 24.0f)), from = s->trim, step = (to - from) / (float)n;
-    for (int c = 0; c < ch; ++c) for (int i = 0; i < n; ++i) a[c][i] = in[c][i] * (from + step * (float)(i + 1));
-    s->trim = to;
-    float** cur = a, **nxt = b, **t;
-#define STAGE(call) do { call; t = cur; cur = nxt; nxt = t; } while (0)
-    if (p->nr_on) STAGE(gr_nr_process(s->nr, (const float* const*)cur, nxt, n));
-    else STAGE(delay_run(&s->d_nr, ch, (const float* const*)cur, nxt, n));
-    if (p->gate_on) STAGE(gr_gate_process(s->gate, (const float* const*)cur, nxt, NULL, n));
-    if (p->eq_on) STAGE(gr_eq_process(s->eq, (const float* const*)cur, nxt, n));
-    if (p->comp_on) STAGE(gr_comp_process(s->comp, (const float* const*)cur, nxt, NULL, n));
-    if (p->lim_on) STAGE(gr_lim_process(s->lim, (const float* const*)cur, nxt, n));
-    else STAGE(delay_run(&s->d_lim, ch, (const float* const*)cur, nxt, n));
-#undef STAGE
-    for (int c = 0; c < ch; ++c) memcpy(out[c], cur[c], (size_t)n * sizeof(float));
+    delay_run(&s->d_all, ch, in, out, n);                                       /* the dry path, always current */
+    if (!chain) { s->out_peak = peak_of((const float* const*)out, ch, n); return; }
+    int ci = 0;
+    ci = run_nr(s, p->nr_on, learning, bufs, ci, n);
+    if (sw_begin(&s->sw_gate, p->gate_on, 0) == 2) gr_gate_reset(s->gate);
+    if (s->sw_gate.run) { const int pi = (ci + 1) % 3; gr_gate_process(s->gate, (const float* const*)bufs[ci], bufs[pi], NULL, n); ci = finish(s, &s->sw_gate, p->gate_on, bufs, ci, pi, ci, n); }
+    if (sw_begin(&s->sw_eq, p->eq_on, 0) == 2) gr_eq_reset(s->eq);
+    if (s->sw_eq.run) { const int pi = (ci + 1) % 3; gr_eq_process(s->eq, (const float* const*)bufs[ci], bufs[pi], n); ci = finish(s, &s->sw_eq, p->eq_on, bufs, ci, pi, ci, n); }
+    if (sw_begin(&s->sw_comp, p->comp_on, 0) == 2) gr_comp_reset(s->comp);
+    if (s->sw_comp.run) { const int pi = (ci + 1) % 3; gr_comp_process(s->comp, (const float* const*)bufs[ci], bufs[pi], NULL, n); ci = finish(s, &s->sw_comp, p->comp_on, bufs, ci, pi, ci, n); }
+    {
+        const int di = (ci + 2) % 3, pi = (ci + 1) % 3;
+        delay_run(&s->d_lim, ch, (const float* const*)bufs[ci], bufs[di], n);
+        if (sw_begin(&s->sw_lim, p->lim_on, s->d_lim.len) == 2) gr_lim_reset(s->lim);
+        if (s->sw_lim.run) { gr_lim_process(s->lim, (const float* const*)bufs[ci], bufs[pi], n); ci = finish(s, &s->sw_lim, p->lim_on, bufs, ci, pi, di, n); }
+        else ci = di;
+    }
+    /* Into out, against the dry path there */
+    sw_gains(&s->sw_all, p->on, s->fade, s->gain, n);
+    const float* g = s->gain;
+    if (s->sw_all.run && s->sw_all.mix >= 1.0f && g[0] >= 1.0f) for (int c = 0; c < ch; ++c) memcpy(out[c], bufs[ci][c], (size_t)n * sizeof(float));
+    else for (int c = 0; c < ch; ++c) { float* o = out[c]; const float* w = bufs[ci][c]; for (int i = 0; i < n; ++i) o[i] += (w[i] - o[i]) * g[i]; }
     s->out_peak = peak_of((const float* const*)out, ch, n);
 }
-
 void gr_strip_meters(const GrStrip* s, GrStripMeters* m) {
     const GrStripParams* p = &s->on;
     memset(m, 0, sizeof *m);
