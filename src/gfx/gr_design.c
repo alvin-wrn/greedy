@@ -9,7 +9,7 @@
 #include <string.h>
 
 #define MAXD      12            /* groups and sets drawn apart, one inside another */
-#define SLOTS     8
+#define SLOTS     GR_DESIGN_SLOTS
 #define ATLAS     4096          /* coverage masks, R8 */
 #define RAMP_W    256
 #define RAMP_ROWS 1024          /* gradients a picture can hold */
@@ -26,17 +26,18 @@ static const char kHlsl[] =
 "SamplerState lin : register(s0);\n"
 "cbuffer K : register(b0) { float4 quad; float4 view; float4 a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13; };\n"
 "struct VO { float4 pos : SV_Position; };\n"
-/* Elements, many to a draw: each one's quad and values (as a0..a10 below) from a buffer */
-"struct It { float4 q, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10; };\n"
+/* Elements, many to a draw: each one's quad and values (as a0..a12 below) from a buffer */
+"struct It { float4 q, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12; };\n"
 "StructuredBuffer<It> items : register(t5);\n"
 "struct VI { float4 pos : SV_Position; nointerpolation float4 a0 : A0; nointerpolation float4 a1 : A1; nointerpolation float4 a2 : A2;\n"
 "    nointerpolation float4 a3 : A3; nointerpolation float4 a4 : A4; nointerpolation float4 a5 : A5; nointerpolation float4 a6 : A6;\n"
-"    nointerpolation float4 a7 : A7; nointerpolation float4 a8 : A8; nointerpolation float4 a9 : A9; nointerpolation float4 a10 : A10; };\n"
+"    nointerpolation float4 a7 : A7; nointerpolation float4 a8 : A8; nointerpolation float4 a9 : A9; nointerpolation float4 a10 : A10;\n"
+"    nointerpolation float4 a11 : A11; nointerpolation float4 a12 : A12; };\n"
 /* (read once a corner, handed to every pixel as it is) */
 "VI vs_item(uint v : SV_VertexID, uint n : SV_InstanceID) {\n"
 "    It t = items[n]; float2 p = lerp(t.q.xy, t.q.zw, float2(v & 1, v >> 1));\n"
 "    VI o; o.pos = float4(p.x / view.x * 2.0 - 1.0, 1.0 - p.y / view.y * 2.0, 0.0, 1.0);\n"
-"    o.a0 = t.a0; o.a1 = t.a1; o.a2 = t.a2; o.a3 = t.a3; o.a4 = t.a4; o.a5 = t.a5; o.a6 = t.a6; o.a7 = t.a7; o.a8 = t.a8; o.a9 = t.a9; o.a10 = t.a10;\n"
+"    o.a0 = t.a0; o.a1 = t.a1; o.a2 = t.a2; o.a3 = t.a3; o.a4 = t.a4; o.a5 = t.a5; o.a6 = t.a6; o.a7 = t.a7; o.a8 = t.a8; o.a9 = t.a9; o.a10 = t.a10; o.a11 = t.a11; o.a12 = t.a12;\n"
 "    return o;\n"
 "}\n"
 "VO vs(uint id : SV_VertexID) {\n"
@@ -81,7 +82,7 @@ static const char kHlsl[] =
 "}\n"
 /* Item: a0 a1 the screen-to-local matrix (i0 i1 i2 i3 / i4 i5) and the box; a2 radii; a3 mode (0 distance
    field, 1 masks), stroke width, align, join; a4 a5 a6 fill (kind angle cx cy / scale row opacity stroke-on /
-   solid); a7 a8 a9 stroke (the same / scale row fill-mask stroke-mask / solid); a10 the masks' offsets */
+   solid); a7 a8 a9 stroke (the same / scale row fill-mask stroke-mask / solid); a10 the masks' offsets; a11 a12 where the fill's and the stroke's masks lie on the screen (outside, the atlas holds other masks) */
 "float4 item(VI t) {\n"
 "    float2 px = t.pos.xy;\n"
 "    float2 l = float2(t.a0.x * px.x + t.a0.z * px.y + t.a1.x, t.a0.y * px.x + t.a0.w * px.y + t.a1.y);\n"
@@ -100,8 +101,8 @@ static const char kHlsl[] =
 "            covS = max(outer - inner, 0.0);\n"
 "        }\n"
 "    }\n"
-"    if (t.a8.z > 0.5) covF = masks.Load(int3(px + t.a10.xy, 0));\n"
-"    if (t.a8.w > 0.5) { float m = masks.Load(int3(px + t.a10.zw, 0)); covS = t.a3.z < 0.5 ? min(m, covF) : (t.a3.z > 1.5 ? m * (1.0 - covF) : m); }\n"
+"    if (t.a8.z > 0.5) covF = all(px >= t.a11.xy) && all(px < t.a11.zw) ? masks.Load(int3(px + t.a10.xy, 0)) : 0.0;\n"
+"    if (t.a8.w > 0.5) { float m = all(px >= t.a12.xy) && all(px < t.a12.zw) ? masks.Load(int3(px + t.a10.zw, 0)) : 0.0; covS = t.a3.z < 0.5 ? min(m, covF) : (t.a3.z > 1.5 ? m * (1.0 - covF) : m); }\n"
 "    float4 F = t.a4.x > 0.5 ? paint(t.a4, t.a5.x, t.a5.y, t.a6, l, sz) * covF : 0.0;\n"
 "    float4 S = strokeOn ? paint(t.a7, t.a8.x, t.a8.y, t.a9, l, sz) * covS : 0.0;\n"
 "    return (S + F * (1.0 - S.a)) * t.a5.z;\n"
@@ -216,9 +217,13 @@ void gr_design_warm(void) {
 
 typedef struct Tex { ID3D11Texture2D* t; ID3D11RenderTargetView* rtv; ID3D11ShaderResourceView* srv; int w, h; } Tex;
 typedef struct Box { int x0, y0, x1, y1; } Box;
+static void tex_free(Tex* t) { GR_RELEASE(t->srv); GR_RELEASE(t->rtv); GR_RELEASE(t->t); t->w = t->h = 0; }
 typedef struct Shelf { int y, h, x; } Shelf;
 
+typedef struct Need Need;
 struct GrDesign {
+    GR_VEC(Need) needs;                 /* masks to make before a picture is drawn */
+    GrMap queued;
     ID3D11Device* dev;
     ID3D11DeviceContext* cx;
     ID3D11VertexShader* vs, *vsi;
@@ -226,7 +231,7 @@ struct GrDesign {
     ID3D11Buffer* ibuf;
     ID3D11ShaderResourceView* ibuf_srv;
     size_t ibuf_cap;
-    GR_VEC(float) batch;                /* 48 floats an element */
+    GR_VEC(float) batch;                /* 56 floats an element: its quad and a0..a12 */
     Tex* batch_to;
     ID3D11BlendState* batch_bs;
     ID3D11VertexShader* cur_vs;
@@ -238,8 +243,14 @@ struct GrDesign {
     Tex layer[MAXD + 1];               /* [0] the picture being made; the rest groups and sets drawn apart */
     Tex S, D, F, T1, T2;                /* an item drawn apart; a copy of what is below; a layer with its inner styles; blurs */
     Tex out[SLOTS];
+    uint32_t out_used[SLOTS];           /* the frame each slot was last taken in */
+    uint32_t frame;
+    int next_slot;
     ID3D11Texture2D* staging;
-    int vw, vh;
+    int vw, vh;                         /* the picture being drawn */
+    int cw, ch;                         /* the working textures' size: grown in steps, never shrunk, so a view being
+                                           resized doesn't make them again every frame */
+    int out_w[SLOTS], out_h[SLOTS];     /* each slot's last picture, in the top left of its texture */
     /* coverage masks */
     ID3D11Texture2D* atlas;
     ID3D11ShaderResourceView* atlas_srv;
@@ -268,6 +279,24 @@ struct GrDesign {
     const GrDrawItem* mark[MAXD + 1];
 };
 
+bool gr_design_wait(int ms) {
+    gr_design_warm();
+    for (int t = 0; s_state == 1 && t < ms; ++t) Sleep(1);
+    return s_state == 2;
+}
+
+int gr_design_slot(GrDesign* g, uint32_t frame) {
+    if (!g) return -1;
+    if (frame != g->frame) {
+        g->frame = frame;
+        g->next_slot = 0;
+        for (int i = 0; i < SLOTS; ++i) if (g->out[i].t && frame - g->out_used[i] > 600u) tex_free(&g->out[i]);
+    }
+    if (g->next_slot >= SLOTS) return -1;
+    g->out_used[g->next_slot] = frame;
+    return g->next_slot++;
+}
+
 GrDesign* gr_design_create(void) {
     gr_design_warm();
     if (s_state != 2) return NULL;
@@ -275,12 +304,12 @@ GrDesign* gr_design_create(void) {
     return (GrDesign*)calloc(1, sizeof(GrDesign));
 }
 
-static void tex_free(Tex* t) { GR_RELEASE(t->srv); GR_RELEASE(t->rtv); GR_RELEASE(t->t); t->w = t->h = 0; }
 
 static void free_sized(GrDesign* g) {
     for (int i = 0; i <= MAXD; ++i) tex_free(&g->layer[i]);
     tex_free(&g->S); tex_free(&g->D); tex_free(&g->F); tex_free(&g->T1); tex_free(&g->T2);
     g->vw = g->vh = 0;
+    g->cw = g->ch = 0;
 }
 
 void gr_design_lost(GrDesign* g) {
@@ -311,6 +340,8 @@ void gr_design_destroy(GrDesign* g) {
     gr_map_free(&g->ramp_rows);
     gr_vec_free(&g->shelves);
     gr_vec_free(&g->batch);
+    gr_vec_free(&g->needs);
+    gr_map_free(&g->queued);
     gr_path_free(&g->path); gr_path_free(&g->outline); gr_path_free(&g->tmp);
     free(g->scratch);
     free(g);
@@ -332,7 +363,7 @@ static bool make_tex(ID3D11Device* dv, Tex* t, int w, int h, DXGI_FORMAT fmt, bo
 /* A working texture of the picture's size, made when first needed */
 static Tex* work(GrDesign* g, Tex* t) {
     if (t->t) return t;
-    return make_tex(g->dev, t, g->vw, g->vh, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ? t : NULL;
+    return make_tex(g->dev, t, g->cw, g->ch, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ? t : NULL;
 }
 
 static bool bind(GrDesign* g, GrDevice* d) {
@@ -419,7 +450,7 @@ static void setup(GrDesign* g, ID3D11RenderTargetView* to, int w, int h, Box sci
 
 /* The elements waiting, drawn: one instanced draw */
 static void flush(GrDesign* g) {
-    const size_t n = g->batch.count / 48;
+    const size_t n = g->batch.count / 56;
     if (!n) return;
     g->batch.count = 0;
     ID3D11DeviceContext* cx = g->cx;
@@ -427,8 +458,8 @@ static void flush(GrDesign* g) {
         GR_RELEASE(g->ibuf_srv); GR_RELEASE(g->ibuf);
         size_t cap = 256;
         while (cap < n) cap *= 2;
-        D3D11_BUFFER_DESC bd = { (UINT)(cap * 192), D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
-                                 D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 192 };
+        D3D11_BUFFER_DESC bd = { (UINT)(cap * 224), D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
+                                 D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 224 };
         if (FAILED(g->dev->lpVtbl->CreateBuffer(g->dev, &bd, NULL, &g->ibuf)) ||
             FAILED(g->dev->lpVtbl->CreateShaderResourceView(g->dev, (ID3D11Resource*)g->ibuf, NULL, &g->ibuf_srv))) {
             GR_RELEASE(g->ibuf_srv); GR_RELEASE(g->ibuf); g->ibuf_cap = 0;
@@ -440,7 +471,7 @@ static void flush(GrDesign* g) {
     }
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(cx->lpVtbl->Map(cx, (ID3D11Resource*)g->ibuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
-    memcpy(m.pData, g->batch.items, n * 192);
+    memcpy(m.pData, g->batch.items, n * 224);
     cx->lpVtbl->Unmap(cx, (ID3D11Resource*)g->ibuf, 0);
     Tex* to = g->batch_to;
     ID3D11ShaderResourceView* none[3] = { NULL, NULL, NULL };
@@ -457,13 +488,13 @@ static void flush(GrDesign* g) {
 }
 
 /* An element to draw into `to`: its quad and values, drawn with the others like it */
-static void batch_add(GrDesign* g, Tex* to, ID3D11BlendState* bs, Box q, const float* k44) {
+static void batch_add(GrDesign* g, Tex* to, ID3D11BlendState* bs, Box q, const float* k52) {
     if (g->batch.count && (g->batch_to != to || g->batch_bs != bs)) flush(g);
-    if (!gr_vec_reserve(&g->batch, g->batch.count + 48)) return;
+    if (!gr_vec_reserve(&g->batch, g->batch.count + 56)) return;
     float* p = g->batch.items + g->batch.count;
     p[0] = (float)q.x0; p[1] = (float)q.y0; p[2] = (float)q.x1; p[3] = (float)q.y1;
-    memcpy(p + 4, k44, 44 * sizeof(float));
-    g->batch.count += 48;
+    memcpy(p + 4, k52, 52 * sizeof(float));
+    g->batch.count += 56;
     g->batch_to = to;
     g->batch_bs = bs;
 }
@@ -638,13 +669,38 @@ static int mask_find(GrDesign* g, uint64_t key, int* ox, int* oy, Box* got) {
     return 1;
 }
 
-/* Path p (in screen pixels) rasterised inside `lim` into the atlas and the cache; as mask_find */
-static int mask_make(GrDesign* g, uint64_t key, const GrPath* p, Box lim, int* ox, int* oy, Box* got) {
+/* Path p (in screen pixels) rasterised inside `lim`, into *buf (grown as needed; tmp: room to work in). Touches
+   nothing shared: workers call it. 1: done, *b where it lies (at most ATLAS square); 0: nothing on the screen;
+   -1: out of memory */
+static int mask_raster(const GrPath* p, Box lim, GrPath* tmp, uint8_t** buf, size_t* cap, Box* b) {
     float x0, y0, x1, y1;
-    Box b = { 0 };
-    if (gr_path_bounds(p, &x0, &y0, &x1, &y1)) b = box_and((Box){ (int)floorf(x0) - 1, (int)floorf(y0) - 1, (int)ceilf(x1) + 1, (int)ceilf(y1) + 1 }, lim);
-    if (box_empty(b)) { gr_map_put(&g->masks, key, 0); gr_map_put(&g->masks, key ^ 1ull, 0); return 0; }
-    const int w = GR_MIN(b.x1 - b.x0, ATLAS), h = GR_MIN(b.y1 - b.y0, ATLAS);
+    Box r = { 0 };
+    if (gr_path_bounds(p, &x0, &y0, &x1, &y1)) r = box_and((Box){ (int)floorf(x0) - 1, (int)floorf(y0) - 1, (int)ceilf(x1) + 1, (int)ceilf(y1) + 1 }, lim);
+    if (box_empty(r)) return 0;
+    const int w = GR_MIN(r.x1 - r.x0, ATLAS), h = GR_MIN(r.y1 - r.y0, ATLAS);
+    const size_t need = (size_t)w * (size_t)h;
+    if (need > *cap) {
+        uint8_t* n = (uint8_t*)realloc(*buf, need);
+        if (!n) return -1;
+        *buf = n;
+        *cap = need;
+    }
+    gr_path_clear(tmp);
+    if (!gr_vec_reserve(&tmp->xy, p->xy.count) || !gr_vec_reserve(&tmp->ends, p->ends.count)) return -1;
+    for (size_t i = 0; i + 1 < p->xy.count; i += 2) { tmp->xy.items[i] = p->xy.items[i] - (float)r.x0; tmp->xy.items[i + 1] = p->xy.items[i + 1] - (float)r.y0; }
+    tmp->xy.count = p->xy.count;
+    memcpy(tmp->ends.items, p->ends.items, p->ends.count * sizeof(uint32_t));
+    tmp->ends.count = p->ends.count;
+    if (!gr_raster_fill(tmp, false, w, h, *buf)) return -1;
+    *b = (Box){ r.x0, r.y0, r.x0 + w, r.y0 + h };
+    return 1;
+}
+
+/* A mask rasterised (state as mask_raster's) into the atlas and the cache; as mask_find */
+static int mask_store(GrDesign* g, uint64_t key, int state, Box b, const uint8_t* px, int* ox, int* oy, Box* got) {
+    if (state < 0) return 0;
+    if (state == 0) { gr_map_put(&g->masks, key, 0); gr_map_put(&g->masks, key ^ 1ull, 0); return 0; }
+    const int w = b.x1 - b.x0, h = b.y1 - b.y0;
     int ax, ay;
     if (!atlas_place(g, w, h, &ax, &ay)) {
         /* full: emptied (what waits to be drawn from it, drawn first), and filled again from what is drawn from now on */
@@ -654,28 +710,20 @@ static int mask_make(GrDesign* g, uint64_t key, const GrPath* p, Box lim, int* o
         g->atlas_bottom = 0;
         if (!atlas_place(g, w, h, &ax, &ay)) return 0;
     }
-    const size_t need = (size_t)w * (size_t)h;
-    if (need > g->scratch_cap) {
-        uint8_t* n = (uint8_t*)realloc(g->scratch, need);
-        if (!n) return 0;
-        g->scratch = n;
-        g->scratch_cap = need;
-    }
-    gr_path_clear(&g->tmp);
-    if (!gr_vec_reserve(&g->tmp.xy, p->xy.count) || !gr_vec_reserve(&g->tmp.ends, p->ends.count)) return 0;
-    for (size_t i = 0; i + 1 < p->xy.count; i += 2) { g->tmp.xy.items[i] = p->xy.items[i] - (float)b.x0; g->tmp.xy.items[i + 1] = p->xy.items[i + 1] - (float)b.y0; }
-    g->tmp.xy.count = p->xy.count;
-    memcpy(g->tmp.ends.items, p->ends.items, p->ends.count * sizeof(uint32_t));
-    g->tmp.ends.count = p->ends.count;
-    if (!gr_raster_fill(&g->tmp, false, w, h, g->scratch)) return 0;
     const D3D11_BOX db = { (UINT)ax, (UINT)ay, 0, (UINT)(ax + w), (UINT)(ay + h), 1 };
-    g->cx->lpVtbl->UpdateSubresource(g->cx, (ID3D11Resource*)g->atlas, 0, &db, g->scratch, (UINT)w, 0);
+    g->cx->lpVtbl->UpdateSubresource(g->cx, (ID3D11Resource*)g->atlas, 0, &db, px, (UINT)w, 0);
     g->rasterised++;
     gr_map_put(&g->masks, key, (uint64_t)ax | (uint64_t)ay << 16 | (uint64_t)w << 32 | (uint64_t)h << 48);
     gr_map_put(&g->masks, key ^ 1ull, (uint64_t)(uint16_t)(int16_t)b.x0 | (uint64_t)(uint16_t)(int16_t)b.y0 << 16);
     *ox = ax - b.x0; *oy = ay - b.y0;
-    *got = (Box){ b.x0, b.y0, b.x0 + w, b.y0 + h };
+    *got = b;
     return 1;
+}
+
+static int mask_make(GrDesign* g, uint64_t key, const GrPath* p, Box lim, int* ox, int* oy, Box* got) {
+    Box b;
+    const int st = mask_raster(p, lim, &g->tmp, &g->scratch, &g->scratch_cap, &b);
+    return mask_store(g, key, st, b, g->scratch, ox, oy, got);
 }
 /* ---- Items ---- */
 
@@ -717,6 +765,98 @@ static bool has_styles(const GrLayer* l) {
 
 static float mat_scale(const float* s) { return sqrtf(fabsf(s[0] * s[3] - s[1] * s[2])); }
 
+/* The keys of an element's masks in the cache: its shape and where it is on the screen */
+typedef struct ElemKeys { uint64_t fill, stroke; GrStrokeStyle ss; } ElemKeys;
+static void elem_keys(const GrDrawItem* it, const GrLayer* l, int kind, const float* s, Box clip, ElemKeys* e) {
+    const float lw = it->lw, lh = it->lh;
+    const GrStroke* st = &l->stroke;
+    uint64_t h = FNV0;
+    h = fnv(h, &kind, sizeof kind);
+    h = fnv(h, s, sizeof(float) * 6);
+    h = fnv(h, &lw, sizeof lw); h = fnv(h, &lh, sizeof lh);
+    h = fnv(h, &clip, sizeof clip);
+    h = fnv(h, l->radius, sizeof l->radius);
+    h = fnv(h, &l->sides, sizeof l->sides); h = fnv(h, &l->inner, sizeof l->inner);
+    if (l->pts.count) h = fnv(h, l->pts.items, l->pts.count * sizeof *l->pts.items);
+    if (kind == GR_LK_TEXT) {
+        if (l->text) h = fnv(h, l->text, wcslen(l->text) * sizeof(wchar_t));
+        h = fnv(h, l->font, sizeof l->font);
+        h = fnv(h, &l->font_size, sizeof(float) * 3);
+        h = fnv(h, &l->weight, sizeof(int32_t) * 4);
+        h = fnv(h, &l->italic, 2);
+    }
+    e->fill = (h ^ 0x51ull) & ~1ull;
+    /* inside and outside strokes: twice as wide, then kept within (or without) the fill */
+    const GrStrokeStyle ss = { st->align == GR_STROKE_CENTER ? st->width : st->width * 2.0f, st->join, st->cap, st->miter, st->dash, st->gap };
+    e->ss = ss;
+    e->stroke = (fnv(h, &ss, sizeof ss) ^ 0x57ull) & ~1ull;
+}
+
+/* Which masks an element draws from */
+static void elem_needs(const GrDrawItem* it, const GrLayer* l, int kind, bool* fill_mask, bool* stroke_mask) {
+    const GrStroke* st = &l->stroke;
+    const bool stroke_on = st->paint.kind != GR_PAINT_NONE && st->width > 0.0f;
+    const bool fill_on = l->fill.kind != GR_PAINT_NONE;
+    const bool rect = kind == GR_LK_RECT || kind == GR_LK_GROUP;
+    *fill_mask = !rect && (fill_on || (stroke_on && st->align != GR_STROKE_CENTER));
+    *stroke_mask = stroke_on && (!rect || st->dash > 0.0f);
+    (void)it;
+}
+
+/* ---- Masks made on the workers ---- */
+
+/* One mask to make: what it is of, and what came of it */
+struct Need {
+    uint64_t key;
+    const GrLayer* l;
+    int kind;
+    bool stroke;
+    float lw, lh, s[6];
+    GrStrokeStyle ss;
+    Box clip;
+    int state;                          /* as mask_raster's */
+    Box b;
+    uint8_t* px;
+};
+
+/* Shared by the threads making them; the last to let go frees it */
+typedef struct Work {
+    Need* needs;
+    LONG n;
+    volatile LONG next, done, refs;
+} Work;
+
+static void work_release(Work* w) {
+    if (InterlockedDecrement(&w->refs)) return;
+    for (LONG i = 0; i < w->n; ++i) free(w->needs[i].px);
+    free(w->needs);
+    free(w);
+}
+
+static void need_make(Need* n) {
+    GrPath p, o, tmp;
+    memset(&p, 0, sizeof p); memset(&o, 0, sizeof o); memset(&tmp, 0, sizeof tmp);
+    p.tol = 0.05f / fmaxf(mat_scale(n->s), 1e-3f);
+    shape_path(n->l, n->kind, n->lw, n->lh, &p);
+    p.tol = 0.0f;
+    GrPath* src = &p;
+    if (n->stroke) { gr_stroke_outline(&p, &n->ss, &o); src = &o; }
+    gr_path_transform(src, n->s);
+    size_t cap = 0;
+    n->state = mask_raster(src, n->clip, &tmp, &n->px, &cap, &n->b);
+    gr_path_free(&p); gr_path_free(&o); gr_path_free(&tmp);
+}
+
+static void work_loop(Work* w) {
+    LONG i;
+    while ((i = InterlockedIncrement(&w->next) - 1) < w->n) {
+        need_make(&w->needs[i]);
+        InterlockedIncrement(&w->done);
+    }
+}
+static void work_job(void* arg) { work_loop((Work*)arg); work_release((Work*)arg); }
+static void work_dropped(void* arg) { work_release((Work*)arg); }
+
 /* Draws one element into `to` with blend state bs; returns the area it covered (empty: nothing). margin >= 0:
    `to` is a texture of its own, cleared first that far around it */
 static Box draw_element(GrDesign* g, const GrDrawItem* it, Tex* to, ID3D11BlendState* bs, float opacity, int margin) {
@@ -753,31 +893,17 @@ static Box draw_element(GrDesign* g, const GrDrawItem* it, Tex* to, ID3D11BlendS
         area = local_box(s, -pad, -pad, lw + pad, lh + pad);
     }
     if (need_fill_mask || stroke_mask) {
-        /* the shape itself is made only when a mask isn't in the cache already */
+        /* the shape itself is made only when a mask isn't in the cache already (gr_design_draw has had the
+           missing ones made on the workers first: this makes any still missing) */
         bool made = false;
 #define SHAPE() do { if (!made) { gr_path_clear(&g->path); g->path.tol = 0.05f / fmaxf(mat_scale(s), 1e-3f); /* a twentieth of a pixel */ \
                                   shape_path(l, kind, lw, lh, &g->path); g->path.tol = 0.0f; made = true; } } while (0)
-        /* the mask's key: the shape and where it is on the screen */
-        uint64_t h = FNV0;
-        h = fnv(h, &kind, sizeof kind);
-        h = fnv(h, s, sizeof(float) * 6);
-        h = fnv(h, &lw, sizeof lw); h = fnv(h, &lh, sizeof lh);
-        h = fnv(h, &clip, sizeof clip);
-        h = fnv(h, l->radius, sizeof l->radius);
-        h = fnv(h, &l->sides, sizeof l->sides); h = fnv(h, &l->inner, sizeof l->inner);
-        if (l->pts.count) h = fnv(h, l->pts.items, l->pts.count * sizeof *l->pts.items);
-        if (kind == GR_LK_TEXT) {
-            if (l->text) h = fnv(h, l->text, wcslen(l->text) * sizeof(wchar_t));
-            h = fnv(h, l->font, sizeof l->font);
-            h = fnv(h, &l->font_size, sizeof(float) * 3);
-            h = fnv(h, &l->weight, sizeof(int32_t) * 4);
-            h = fnv(h, &l->italic, 2);
-        }
+        ElemKeys e;
+        elem_keys(it, l, kind, s, clip, &e);
         if (need_fill_mask) {
-            const uint64_t key = (h ^ 0x51ull) & ~1ull;
             int ox, oy, f;
             Box got;
-            if ((f = mask_find(g, key, &ox, &oy, &got)) < 0) {
+            if ((f = mask_find(g, e.fill, &ox, &oy, &got)) < 0) {
                 SHAPE();
                 gr_path_clear(&g->outline);
                 if (!gr_vec_reserve(&g->outline.xy, g->path.xy.count) || !gr_vec_reserve(&g->outline.ends, g->path.ends.count)) return (Box){ 0 };
@@ -786,26 +912,23 @@ static Box draw_element(GrDesign* g, const GrDrawItem* it, Tex* to, ID3D11BlendS
                 memcpy(g->outline.ends.items, g->path.ends.items, g->path.ends.count * sizeof(uint32_t));
                 g->outline.ends.count = g->path.ends.count;
                 gr_path_transform(&g->outline, s);
-                f = mask_make(g, key, &g->outline, clip, &ox, &oy, &got);
+                f = mask_make(g, e.fill, &g->outline, clip, &ox, &oy, &got);
             }
-            if (f > 0) { k[34] = 1.0f; k[40] = (float)ox; k[41] = (float)oy; area = box_or(area, got); }
+            if (f > 0) { k[34] = 1.0f; k[40] = (float)ox; k[41] = (float)oy; k[44] = (float)got.x0; k[45] = (float)got.y0; k[46] = (float)got.x1; k[47] = (float)got.y1; area = box_or(area, got); }
             else if (!stroke_on) return (Box){ 0 };
             else { k[34] = 1.0f; k[40] = -1e6f; k[41] = -1e6f; }       /* nothing of the fill is on the screen */
         }
         if (stroke_mask) {
-            /* inside and outside strokes: twice as wide, then kept within (or without) the fill */
-            GrStrokeStyle ss = { st->align == GR_STROKE_CENTER ? st->width : st->width * 2.0f, st->join, st->cap, st->miter, st->dash, st->gap };
-            const uint64_t key = (fnv(h, &ss, sizeof ss) ^ 0x57ull) & ~1ull;
             int ox, oy, f;
             Box got;
-            if ((f = mask_find(g, key, &ox, &oy, &got)) < 0) {
+            if ((f = mask_find(g, e.stroke, &ox, &oy, &got)) < 0) {
                 SHAPE();
                 gr_path_clear(&g->outline);
-                gr_stroke_outline(&g->path, &ss, &g->outline);
+                gr_stroke_outline(&g->path, &e.ss, &g->outline);
                 gr_path_transform(&g->outline, s);
-                f = mask_make(g, key, &g->outline, clip, &ox, &oy, &got);
+                f = mask_make(g, e.stroke, &g->outline, clip, &ox, &oy, &got);
             }
-            if (f > 0) { k[35] = 1.0f; k[42] = (float)ox; k[43] = (float)oy; area = box_or(area, got); }
+            if (f > 0) { k[35] = 1.0f; k[42] = (float)ox; k[43] = (float)oy; k[48] = (float)got.x0; k[49] = (float)got.y0; k[50] = (float)got.x1; k[51] = (float)got.y1; area = box_or(area, got); }
             else if (!fill_on || box_empty(area)) return (Box){ 0 };
             else { k[35] = 1.0f; k[42] = -1e6f; k[43] = -1e6f; }
         }
@@ -946,7 +1069,17 @@ static void compose(GrDesign* g, Tex* lay, Box area, Tex* to, const GrLayer* loo
 
 static bool sized(GrDesign* g, int w, int h) {
     if (g->vw == w && g->vh == h) return true;
+    if (w <= g->cw && h <= g->ch) {
+        /* what an earlier, larger picture left past this one's edges is cleared: blurs read up to them */
+        g->vw = w; g->vh = h;
+        Tex* all[] = { &g->S, &g->D, &g->F, &g->T1, &g->T2 };
+        for (size_t i = 0; i < GR_COUNT(all); ++i)
+            if (all[i]->rtv) g->cx->lpVtbl->ClearRenderTargetView(g->cx, all[i]->rtv, (const float[4]){ 0, 0, 0, 0 });
+        return true;
+    }
+    const int cw = GR_MAX(w, g->cw), ch = GR_MAX(h, g->ch);
     free_sized(g);
+    g->cw = (cw + 255) / 256 * 256; g->ch = (ch + 255) / 256 * 256;
     g->vw = w; g->vh = h;
     return work(g, &g->layer[0]) != NULL;
 }
@@ -979,8 +1112,68 @@ static void draw_item(GrDesign* g, const GrDrawItem* it, int depth) {
     /* S is drawn on again by the next item: what was used of it is cleared then */
 }
 
-ID3D11ShaderResourceView* gr_design_draw(GrDesign* g, GrDevice* d, const GrDrawList* list, size_t from, size_t to,
-                                         const GrDesignView* v, GrColor under, int slot) {
+/* The masks a run draws from that the cache lacks, made all at once: on the workers and on this thread */
+static void prefetch(GrDesign* g, const GrDrawList* list, size_t from, size_t to) {
+    g->needs.count = 0;
+    gr_map_clear(&g->queued);
+    for (size_t i = from; i < to; ++i) {
+        const GrDrawItem* it = &list->items[i];
+        if (it->op != GR_OP_ITEM || !it->look || (it->state & GR_ITEM_HIDDEN)) continue;
+        if (it->kind == GR_LK_SOURCE && !(it->flags & GR_ITEM_FRAME)) continue;
+        const GrLayer* l = it->look;
+        const int kind = (it->flags & GR_ITEM_FRAME) ? GR_LK_RECT : it->kind;
+        bool fm, sm;
+        elem_needs(it, l, kind, &fm, &sm);
+        if (!fm && !sm) continue;
+        float s[6];
+        screen_mat(g, it, s);
+        if (fabsf(s[0] * s[3] - s[1] * s[2]) < 1e-12f) continue;
+        const Box clip = item_clip(g, it);
+        ElemKeys e;
+        elem_keys(it, l, kind, s, clip, &e);
+        for (int m = 0; m < 2; ++m) {
+            if (m == 0 ? !fm : !sm) continue;
+            const uint64_t key = m ? e.stroke : e.fill;
+            uint64_t v;
+            if (gr_map_get(&g->masks, key, &v) || gr_map_get(&g->queued, key, &v)) continue;
+            gr_map_put(&g->queued, key, 1);
+            Need n;
+            memset(&n, 0, sizeof n);
+            n.key = key; n.l = l; n.kind = kind; n.stroke = m == 1;
+            n.lw = it->lw; n.lh = it->lh;
+            memcpy(n.s, s, sizeof n.s);
+            n.ss = e.ss;
+            n.clip = clip;
+            n.state = -1;
+            gr_vec_push(&g->needs, n);
+        }
+    }
+    const LONG n = (LONG)g->needs.count;
+    if (n < 2) return;                          /* one is made where it is drawn */
+    Work* w = (Work*)calloc(1, sizeof *w);
+    Need* needs = (Need*)malloc((size_t)n * sizeof(Need));
+    if (!w || !needs) { free(w); free(needs); return; }
+    memcpy(needs, g->needs.items, (size_t)n * sizeof(Need));
+    w->needs = needs;
+    w->n = n;
+    const int helpers = GR_MIN(GR_MIN(gr_jobs_workers(), (int)n - 1), 15);
+    w->refs = 1 + GR_MAX(helpers, 0);
+    for (int i = 0; i < helpers; ++i) {
+        const GrJob j = { work_job, w, GR_PRIO_CRITICAL, 0, work_dropped };
+        if (!gr_jobs_submit(&j)) InterlockedDecrement(&w->refs);
+    }
+    work_loop(w);
+    /* what the workers took is a shape or two each, being made now */
+    while (w->done < w->n) SwitchToThread();
+    for (LONG i = 0; i < n; ++i) {
+        int ox, oy;
+        Box got;
+        mask_store(g, needs[i].key, needs[i].state, needs[i].b, needs[i].px, &ox, &oy, &got);
+    }
+    work_release(w);
+}
+
+ID3D11ShaderResourceView* gr_design_draw(GrDesign* g, GrDevice* d, const GrDrawList* list, size_t from, size_t to,                                         const GrDesignView* v, GrColor under, int slot) {
     if (!g || !d || !list || !v || v->w <= 0 || v->h <= 0 || slot < 0 || slot >= SLOTS || !bind(g, d)) return NULL;
     const int w = GR_MIN(v->w, 8192), h = GR_MIN(v->h, 8192);
     if (!sized(g, w, h)) return NULL;
@@ -1004,6 +1197,7 @@ ID3D11ShaderResourceView* gr_design_draw(GrDesign* g, GrDevice* d, const GrDrawL
     g->dirty[0] = view_box(g);
     int depth = 0, skipped = 0;                 /* skipped: BEGINs past the deepest level, whose ENDs are passed over */
     to = GR_MIN(to, list->count);
+    prefetch(g, list, from, to);
     for (size_t i = from; i < to; ++i) {
         const GrDrawItem* it = &list->items[i];
         if (it->op == GR_OP_BEGIN) {
@@ -1042,10 +1236,12 @@ ID3D11ShaderResourceView* gr_design_draw(GrDesign* g, GrDevice* d, const GrDrawL
     }
     /* The one conversion: into 8 bits for the screen */
     Tex* o = &g->out[slot];
-    if (o->w != w || o->h != h) {
+    if (o->w < w || o->h < h) {
+        const int ow = (GR_MAX(w, o->w) + 255) / 256 * 256, oh = (GR_MAX(h, o->h) + 255) / 256 * 256;
         tex_free(o);
-        if (!make_tex(g->dev, o, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, true)) return NULL;
+        if (!make_tex(g->dev, o, ow, oh, DXGI_FORMAT_B8G8R8A8_UNORM, true)) return NULL;
     }
+    g->out_w[slot] = w; g->out_h[slot] = h;
     const Box all = view_box(g);
     pass(g, PS_FINAL, o->rtv, w, h, all, &g->layer[0].srv, 1, NULL, NULL, all);
     ID3D11ShaderResourceView* none[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
@@ -1071,9 +1267,17 @@ bool gr_design_read(GrDesign* g, GrDevice* d, int slot, uint32_t* out) {
     g->cx->lpVtbl->CopyResource(g->cx, (ID3D11Resource*)g->staging, (ID3D11Resource*)o->t);
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(g->cx->lpVtbl->Map(g->cx, (ID3D11Resource*)g->staging, 0, D3D11_MAP_READ, 0, &m))) return false;
-    for (int y = 0; y < o->h; ++y) memcpy(out + (size_t)y * o->w, (const char*)m.pData + (size_t)y * m.RowPitch, (size_t)o->w * 4);
+    const int w = g->out_w[slot], h = g->out_h[slot];
+    for (int y = 0; y < h; ++y) memcpy(out + (size_t)y * w, (const char*)m.pData + (size_t)y * m.RowPitch, (size_t)w * 4);
     g->cx->lpVtbl->Unmap(g->cx, (ID3D11Resource*)g->staging, 0);
     return true;
+}
+
+void gr_design_uv(const GrDesign* g, int slot, float* u, float* v) {
+    *u = *v = 1.0f;
+    if (!g || slot < 0 || slot >= SLOTS || !g->out[slot].t) return;
+    *u = (float)g->out_w[slot] / (float)g->out[slot].w;
+    *v = (float)g->out_h[slot] / (float)g->out[slot].h;
 }
 
 size_t gr_design_rasterised(const GrDesign* g) { return g ? g->rasterised : 0; }

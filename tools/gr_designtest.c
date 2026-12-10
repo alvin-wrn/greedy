@@ -1,6 +1,7 @@
 /* gr_designtest: design elements drawn on the card (gfx/gr_design), read back and checked pixel by pixel
    against what each feature must give; then timed with a thousand elements. */
 #include "gfx/gr_design.h"
+#include "base/gr_jobs.h"
 #include "base/gr_clock.h"
 #include <math.h>
 #include <stdio.h>
@@ -381,6 +382,24 @@ static void bench(void) {
     }    printf("  1 010 elements at 1920 x 1080: first %.1f ms (%zu shapes rasterised), then %.2f ms on the processor (%zu again), %.2f ms on the card\n",
            cold, first, warm, again, gpu);
     CHECK(again == 0, "drawn again, nothing is rasterised again");
+    /* the same first frame with the shapes made on worker threads */
+    {
+        uint32_t* one = (uint32_t*)malloc((size_t)1920 * 1080 * 4), *many = (uint32_t*)malloc((size_t)1920 * 1080 * 4);
+        bench_draw();
+        gr_design_read(G, &D, 1, one);
+        gr_jobs_start(GR_MAX(1, (int)GetActiveProcessorCount(0xFFFF) - 1));
+        gr_design_lost(G);
+        const int64_t t1 = gr_clock_ticks();
+        bench_draw();
+        gr_design_read(G, &D, 1, many);
+        const double par = gr_clock_ticks_ms(gr_clock_ticks() - t1);
+        size_t diff = 0;
+        for (size_t i = 0; i < (size_t)1920 * 1080; ++i) { if (one[i] != many[i] && diff < 12) printf("      (%zu, %zu) %08X %08X\n", i % 1920, i / 1920, one[i], many[i]); diff += one[i] != many[i]; }
+        printf("    first frame with %d workers: %.1f ms (%zu shapes); %zu pixels differ\n", gr_jobs_workers(), par, gr_design_rasterised(G), diff);
+        CHECK(diff == 0, "made on the workers, the same picture to the bit");
+        gr_jobs_stop();
+        free(one); free(many);
+    }
     CHECK(warm < 8.0 && gpu < 8.0, "a frame's worth, on both sides");
 }
 

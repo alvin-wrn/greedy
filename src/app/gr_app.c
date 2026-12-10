@@ -42,6 +42,8 @@
 #include "ui/gr_perfmon_panel.h"
 #include "ui/gr_statusbar.h"
 #include "ui/gr_titlebar.h"
+#include "ui/gr_scenedraw.h"
+#include "gfx/gr_design.h"
 #include <shellapi.h>
 #include <math.h>
 #include <stdio.h>
@@ -359,6 +361,7 @@ static void gpu_down(App* a) {
     gr_pace_retry_off(&a->pace);
     gr_ws_device_lost(&a->ws);                 /* its windows' swap chains and surfaces first: they are the device's */
     gr_preview_device_lost();
+    gr_scene_draw_lost();
     if (a->canvas) gr_canvas_unbind(a->canvas);
     gr_swap_destroy(&a->swap);
     if (a->has_dev) gr_device_destroy(&a->dev);
@@ -1331,6 +1334,7 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     gr_hw_log(&a->hw);
     gr_jobs_start(gr_hw_workers(&a->hw));
     gr_gradepass_warm();                       /* the colour shaders compile on a worker meanwhile */
+    gr_design_warm();                          /* and the design elements' */
     gr_frame_dark_menus();
 
     a->canvas = gr_canvas_create();
@@ -1469,6 +1473,7 @@ done:
     gr_buses_stop();
     gr_jobs_stop();
     gpu_down(a);
+    gr_scene_draw_free();
     gr_pace_free(&a->pace);
     gr_icons_destroy(a->icons);
     gr_fonts_destroy(a->fonts);

@@ -17,6 +17,9 @@ GrRectF gr_scene_fit(GrRectF box, int w, int h);
 /* Of those, the topmost this many get their name written on them (text costs more than shapes) */
 #define GR_SCENE_LABEL_MAX 160
 void    gr_scene_draw(GrUi* ui, GrProduction* P, GrObjId scene, GrRectF stage, bool layout, float alpha, GrDrawList* scratch);
+/* Design elements are drawn on the card: on losing the device, and at the end */
+void    gr_scene_draw_lost(void);
+void    gr_scene_draw_free(void);
 /* A bank's program as it is on air now, transition included */
 void    gr_bank_draw(GrUi* ui, GrProduction* P, const GrBank* b, GrRectF box, GrDrawList* scratch);
 

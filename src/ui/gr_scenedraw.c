@@ -1,5 +1,8 @@
 #include "ui/gr_scenedraw.h"
 #include "ui/gr_controls.h"
+#include "gfx/gr_design.h"
+#include <stdlib.h>
+#include <string.h>
 #include <math.h>
 #include <stdio.h>
 #include <time.h>
@@ -90,6 +93,82 @@ static void draw_title(GrUi* ui, const GrSource* s, GrRectF r, float a) {
     }
 }
 
+/* ---- Design elements: drawn on the card (gfx/gr_design) in runs, between what the canvas draws itself ---- */
+
+static GrDesign*       s_design;
+static bool            s_design_failed;
+static GrDrawList      s_run;          /* a run whose sources stand in as plain rectangles */
+static GR_VEC(GrLayer) s_stand;        /* those rectangles' looks */
+
+void gr_scene_draw_lost(void) { gr_design_lost(s_design); }
+
+void gr_scene_draw_free(void) {
+    gr_design_destroy(s_design);
+    s_design = NULL;
+    free(s_run.items);
+    memset(&s_run, 0, sizeof s_run);
+    gr_vec_free(&s_stand);
+}
+
+/* What a source looks like until the card composes its picture: its colour, or a dark slate */
+static GrColor stand_color(const GrSource* s) {
+    if (s && s->kind == GR_SRC_COLOR) return s->color | 0xFF000000u;
+    return GR_RGB(0x1A1A21);
+}
+
+/* Items [a, b) of L drawn on the card into the visible part of stage, at alpha. under: what is beneath the
+   first item (the scene's background, or nothing). */
+static void draw_run(GrUi* ui, GrProduction* P, const GrDrawList* L, size_t a, size_t b, GrRectF stage, float k, GrColor under, float alpha) {
+    if (a >= b || !ui->dev) return;
+    if (!s_design && !s_design_failed) {
+        if (!gr_design_wait(3000)) { s_design_failed = true; return; }
+        s_design = gr_design_create();
+        if (!s_design) { s_design_failed = true; return; }
+    }
+    if (!s_design) return;
+    GrCanvas* c = ui->canvas;
+    const GrRectI st = gr_recti_of(stage);
+    GrRectI cut = gr_canvas_cut(c);
+    const GrRectI vis = { GR_MAX(cut.x0, st.x0), GR_MAX(cut.y0, st.y0), GR_MIN(cut.x1, st.x1), GR_MIN(cut.y1, st.y1) };
+    if (vis.x1 <= vis.x0 || vis.y1 <= vis.y0) return;
+    /* sources inside the run stand in as rectangles */
+    const GrDrawList* list = L;
+    size_t from = a, to = b, sources = 0;
+    for (size_t i = a; i < b; ++i) if (L->items[i].op == GR_OP_ITEM && L->items[i].kind == GR_LK_SOURCE && !(L->items[i].flags & GR_ITEM_FRAME)) sources++;
+    if (sources) {
+        s_run.count = 0;
+        s_stand.count = 0;
+        if (!gr_vec_reserve(&s_run, b - a) || !gr_vec_reserve(&s_stand, sources)) return;
+        for (size_t i = a; i < b; ++i) {
+            GrDrawItem it = L->items[i];
+            if (it.op == GR_OP_ITEM && it.kind == GR_LK_SOURCE && !(it.flags & GR_ITEM_FRAME)) {
+                GrLayer* r = &s_stand.items[s_stand.count++];
+                memset(r, 0, sizeof *r);
+                r->kind = GR_LK_RECT;
+                r->visible = true;
+                r->w = it.lw; r->h = it.lh;
+                r->opacity = 1.0f;
+                r->fill.kind = GR_PAINT_SOLID;
+                r->fill.color = stand_color(gr_src_get(P, it.source));
+                it.kind = GR_LK_RECT;
+                it.look = r;
+            }
+            s_run.items[s_run.count++] = it;
+        }
+        list = &s_run;
+        from = 0;
+        to = s_run.count;
+    }
+    const int slot = gr_design_slot(s_design, gr_canvas_serial(c));
+    if (slot < 0) return;
+    const GrDesignView v = { vis.x1 - vis.x0, vis.y1 - vis.y0, k, ((float)vis.x0 - stage.x) / k, ((float)vis.y0 - stage.y) / k };
+    ID3D11ShaderResourceView* srv = gr_design_draw(s_design, ui->dev, list, from, to, &v, under, slot);
+    if (!srv) return;
+    float u, w;
+    gr_design_uv(s_design, slot, &u, &w);
+    gr_canvas_image_sharp(c, (GrRectF){ (float)vis.x0, (float)vis.y0, (float)v.w, (float)v.h }, srv, (GrRectF){ 0, 0, u, w }, alpha);
+}
+
 void gr_scene_draw(GrUi* ui, GrProduction* P, GrObjId scene, GrRectF stage, bool layout, float alpha, GrDrawList* scratch) {
     GrCanvas* c = ui->canvas;
     const GrScene* sc = gr_scene_get(P, scene);
@@ -102,10 +181,43 @@ void gr_scene_draw(GrUi* ui, GrProduction* P, GrObjId scene, GrRectF stage, bool
     gr_scene_flatten_at(P, scene, scratch, layout, 0.5f / fmaxf(k, 1e-6f), GR_SCENE_DRAW_MAX, &cut);
     const GrRectI outer = gr_canvas_clip_push(c, gr_recti_of(stage));
     const float line = fmaxf(1.0f, gr_px(ui, 1.0f));
-    for (size_t i = 0; i < scratch->count; ++i) {
-        const GrDrawItem* it = &scratch->items[i];
-        const GrSource* s = gr_src_get(P, it->source);
-        if (!s) continue;
+    /* Runs of elements (with what sits inside groups and clipping sets drawn apart) go to the card; at the top
+       level, what the canvas draws itself breaks them: titles, and in the layout every source's box */
+    size_t run = 0;                             /* where the run being gathered began */
+    int marks = 0;                              /* groups and sets open */
+    bool first = true;
+    for (size_t i = 0; i <= scratch->count; ++i) {
+        const GrDrawItem* it = i < scratch->count ? &scratch->items[i] : NULL;
+        bool canvas_item = false;
+        const GrSource* s = NULL;
+        if (it) {
+            if (it->op == GR_OP_BEGIN) { marks++; continue; }
+            if (it->op == GR_OP_END) { if (marks) marks--; continue; }
+            if (it->kind != GR_LK_SOURCE || (it->flags & GR_ITEM_FRAME) || marks) continue;
+            s = gr_src_get(P, it->source);
+            canvas_item = layout || !s || s->kind == GR_SRC_TITLE;
+            if (!canvas_item) continue;
+        }
+        /* the run so far, then this item on the canvas */
+        if (i > run) {
+            draw_run(ui, P, scratch, run, i, stage, k, first ? (sc->bg | 0xFF000000u) : 0, alpha);
+            first = false;
+            /* the slates' names over them */
+            if (!layout)
+                for (size_t j = run; j < i; ++j) {
+                    const GrDrawItem* sl = &scratch->items[j];
+                    if (sl->op != GR_OP_ITEM || sl->kind != GR_LK_SOURCE || (sl->flags & GR_ITEM_FRAME) || j + GR_SCENE_LABEL_MAX < scratch->count) continue;
+                    const GrSource* ss = gr_src_get(P, sl->source);
+                    if (!ss || ss->kind == GR_SRC_COLOR) continue;
+                    const GrRectF r = { stage.x + sl->x * k, stage.y + sl->y * k, sl->w * k, sl->h * k };
+                    if (r.w < gr_px(ui, 24.0f) || r.h < gr_px(ui, 14.0f) || !gr_canvas_visible(c, r)) continue;
+                    const float lp = GR_CLAMP(r.h * 0.08f, gr_px(ui, 9.0f), gr_px(ui, 18.0f));
+                    text_in(ui, (GrRectF){ r.x, r.y + r.h * 0.5f - lp, r.w, lp * 1.6f }, ss->name, lp, 600, gr_color_alpha(GR_C_TEXT_DIM, alpha * sl->opacity), true);
+                }
+        }
+        run = i + 1;
+        if (!it || !s) continue;
+        first = false;
         const GrRectF r = { stage.x + it->x * k, stage.y + it->y * k, it->w * k, it->h * k };
         if (!gr_canvas_visible(c, r)) continue;
         const bool tiny = r.w < gr_px(ui, 24.0f) || r.h < gr_px(ui, 14.0f) ||   /* too small for any label, */

@@ -22,9 +22,11 @@
 #include "scene/gr_scene.h"
 
 typedef struct GrDesign GrDesign;
+#define GR_DESIGN_SLOTS 24
 
 /* The shaders compile once, on a worker; NULL until then: ask again later */
 void      gr_design_warm(void);
+bool      gr_design_wait(int ms);              /* waits up to ms for them; true: ready */
 GrDesign* gr_design_create(void);
 void      gr_design_destroy(GrDesign* g);
 void      gr_design_lost(GrDesign* g);          /* lets go of everything on the device */
@@ -32,11 +34,18 @@ void      gr_design_lost(GrDesign* g);          /* lets go of everything on the 
 /* The picture: w x h pixels; the canvas point (ox, oy) at its top left; k pixels per canvas pixel */
 typedef struct GrDesignView { int w, h; float k, ox, oy; } GrDesignView;
 
-/* Items [from, to) of a flattened list into picture `slot` (0..7), over `under` (0: transparent; the
+/* Items [from, to) of a flattened list into picture `slot` (0..GR_DESIGN_SLOTS-1), over `under` (0: transparent; the
    scene's background when nothing else is below, so blend modes have something to work on). Returns the
    picture, premultiplied BGRA, valid until the slot is drawn again; NULL if it couldn't be drawn. */
 ID3D11ShaderResourceView* gr_design_draw(GrDesign* g, GrDevice* d, const GrDrawList* list, size_t from, size_t to,
                                          const GrDesignView* v, GrColor under, int slot);
+
+/* A free picture slot for frame rame (slots taken in an earlier frame are free again, its pictures shown);
+   -1: all taken. Slots unused for a while let go of their memory. */
+int    gr_design_slot(GrDesign* g, uint32_t frame);
+
+/* The picture lies in the top left of its slot's texture (which only grows): the part of it, 0..1, to show */
+void   gr_design_uv(const GrDesign* g, int slot, float* u, float* v);
 
 /* For tests: a slot's last picture read back (waits for the card), w x h BGRA, premultiplied */
 bool   gr_design_read(GrDesign* g, GrDevice* d, int slot, uint32_t* out);

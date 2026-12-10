@@ -30,6 +30,7 @@ struct GrCanvas {
     size_t        last_count, culled, last_culled;
     GrAtlas       atlas;
     uint32_t      atlas_gen_at_begin;
+    uint32_t      serial;
     GrBytecode    vs, ps;
 
     GrDevice*                 dev;      /* bound device, or NULL */
@@ -205,6 +206,7 @@ void gr_canvas_begin(GrCanvas* c, int w, int h, GrRectI damage, GrColor clear) {
     gr_vec_clear(&c->batches);
     c->w = w;
     c->h = h;
+    c->serial++;
     const GrRectI all = { 0, 0, w, h };
     /* A new or resized surface holds no image yet: all of it is drawn */
     if (!c->t) c->t = &c->own;
@@ -233,6 +235,9 @@ GrRectI gr_canvas_clip_push(GrCanvas* c, GrRectI clip) {
     c->cut = intersect(c->clip, c->damage);
     return prev;
 }
+
+GrRectI gr_canvas_cut(const GrCanvas* c) { return c->cut; }
+uint32_t gr_canvas_serial(const GrCanvas* c) { return c->serial; }
 
 bool gr_canvas_visible(const GrCanvas* c, GrRectF r) {
     GrRectI b = gr_recti_of(r);

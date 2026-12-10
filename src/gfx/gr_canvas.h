@@ -35,6 +35,8 @@ void      gr_canvas_target_free(GrCanvasTarget* t);
 /* damage: the area to draw again (empty = all of it), filled with clear first */
 void gr_canvas_begin(GrCanvas* c, int w, int h, GrRectI damage, GrColor clear);
 bool gr_canvas_visible(const GrCanvas* c, GrRectF r);   /* would anything of r be drawn? skip building it if not */
+GrRectI gr_canvas_cut(const GrCanvas* c);              /* the pixels anything can be drawn into now: clip and damage */
+uint32_t gr_canvas_serial(const GrCanvas* c);          /* frames begun: pictures made for one live until its end */
 void gr_canvas_clip(GrCanvas* c, GrRectI clip);       /* until the next clip; an empty rect = all */
 /* A clip inside the current one; returns the current one, for gr_canvas_clip to put back */
 GrRectI gr_canvas_clip_push(GrCanvas* c, GrRectI clip);
