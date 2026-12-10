@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { KIND_BOX = 0, KIND_MASK = 1, KIND_LINE = 2, KIND_IMAGE = 3 };
+enum { KIND_BOX = 0, KIND_MASK = 1, KIND_LINE = 2, KIND_IMAGE = 3, KIND_GRAD = 4 };
 
 typedef struct Shape {          /* one instance: 56 bytes */
     float    rect[4];           /* x y w h; a line: x0 y0 x1 y1 */
@@ -70,13 +70,20 @@ static const char kHlsl[] =
 "    else { lo = i.rect.xy - 1.0; hi = i.rect.xy + i.rect.zw + 1.0; }\n"
 "    float2 px = lerp(lo, hi, c);\n"
 "    o.pos = float4(px * inv_size * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
-"    o.uv = i.p.z > 2.5 ? i.uv.xy + c * i.uv.zw : (i.uv.xy + (px - i.rect.xy)) * atlas_inv;\n"
+"    o.uv = i.p.z > 3.5 ? c : i.p.z > 2.5 ? i.uv.xy + c * i.uv.zw : (i.uv.xy + (px - i.rect.xy)) * atlas_inv;\n"
 "    o.col = i.col; o.bcol = i.bcol; o.rect = i.rect; o.p = i.p;\n"
 "    return o;\n"
 "}\n"
 "float box(float2 p, float2 h, float r) { float2 q = abs(p) - h + r; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }\n"
 "float4 ps(Out i) : SV_Target {\n"
 "    float4 c = float4(i.col.rgb * i.col.a, i.col.a);\n"
+"    if (i.p.z > 3.5) {\n"
+"        float4 b = float4(i.bcol.rgb * i.bcol.a, i.bcol.a);\n"
+"        float4 g = lerp(c, b, i.p.w > 1.5 ? i.uv.y : i.uv.x);\n"
+"        if (i.p.w > 0.5 && i.p.w < 1.5) g.rgb *= 1.0 - i.uv.y;\n"
+"        float2 gh = i.rect.zw * 0.5;\n"
+"        return g * saturate(0.5 - box(i.pos.xy - (i.rect.xy + gh), gh, min(i.p.x, min(gh.x, gh.y))));\n"
+"    }\n"
 "    if (i.p.z > 2.5) return (i.p.w > 0.5 ? img.Sample(pt, i.uv) : img.Sample(lin, i.uv)) * i.col.a;\n"
 "    if (i.p.z > 1.5) {\n"
 "        float2 a = i.rect.xy, pa = i.pos.xy - a, ba = i.rect.zw - a;\n"
@@ -292,6 +299,12 @@ void gr_canvas_frame(GrCanvas* c, GrRectF r, GrColor fill, float radius, float b
 
 void gr_canvas_rect(GrCanvas* c, GrRectF r, GrColor fill, float radius) {
     gr_canvas_frame(c, r, fill, radius, 0.0f, 0);
+}
+
+void gr_canvas_gradient(GrCanvas* c, GrRectF r, GrColor from, GrColor to, float radius, GrGradMode mode) {
+    if (r.w <= 0.0f || r.h <= 0.0f) return;
+    Shape s = { { r.x, r.y, r.w, r.h }, { 0, 0, 0, 0 }, from, to, { radius, 0, KIND_GRAD, (float)mode } };
+    push(c, &s);
 }
 
 void gr_canvas_line(GrCanvas* c, float x0, float y0, float x1, float y1, float width, GrColor color) {

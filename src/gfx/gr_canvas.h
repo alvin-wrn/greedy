@@ -43,6 +43,10 @@ GrRectI gr_canvas_clip_push(GrCanvas* c, GrRectI clip);
 void gr_canvas_rect(GrCanvas* c, GrRectF r, GrColor fill, float radius);
 void gr_canvas_frame(GrCanvas* c, GrRectF r, GrColor fill, float radius, float border, GrColor border_color);
 void gr_canvas_line(GrCanvas* c, float x0, float y0, float x1, float y1, float width, GrColor color);
+/* A box shaded from one colour to another (blended premultiplied, as design gradients are): across, down, or
+   across and darkening to black downwards (a colour picker's saturation and value square) */
+typedef enum GrGradMode { GR_GRAD_ACROSS, GR_GRAD_ACROSS_DARKEN, GR_GRAD_DOWN } GrGradMode;
+void gr_canvas_gradient(GrCanvas* c, GrRectF r, GrColor from, GrColor to, float radius, GrGradMode mode);
 void gr_canvas_mask(GrCanvas* c, int x, int y, GrAtlasSlot s, GrColor color);   /* an atlas piece, pixel for pixel */
 /* A picture (premultiplied, on the canvas' device; with mip levels it shrinks smoothly) into r; uv: the part
    of it, 0..1. The view must stay alive until gr_canvas_end. */

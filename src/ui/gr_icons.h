@@ -68,6 +68,7 @@ typedef enum GrIconId {
     GR_ICON_DIST_V,
     GR_ICON_SPACE_H,
     GR_ICON_SPACE_V,
+    GR_ICON_SWAP,
     GR_ICON_COUNT
 } GrIconId;
 

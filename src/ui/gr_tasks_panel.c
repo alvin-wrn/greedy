@@ -480,7 +480,7 @@ static void open_targets(Tasks* v, int action, GrRectF anchor) {
     gr_popup_open(m, KIND_POP, anchor, POP_TARGET);
     if (action == A_PREVIEW || action == A_PROGRAM) {
         gr_popup_heading(m, L"SCENE");
-        for (size_t i = 0; i < P->scenes.count; ++i) { add_target(v, P->scenes.items[i].name, NULL, NULL); gr_popup_add(m, P->scenes.items[i].name, CMD_TARGET + (int)v->targets.count - 1, true); }
+        for (size_t i = 0; i < P->scenes.count; ++i) { if (!gr_scene_listed(&P->scenes.items[i])) continue; add_target(v, P->scenes.items[i].name, NULL, NULL); gr_popup_add(m, P->scenes.items[i].name, CMD_TARGET + (int)v->targets.count - 1, true); }
     } else if (action == A_RUN) {
         gr_popup_heading(m, L"TASK");
         for (size_t i = 0; i < P->tasks.count; ++i) {
@@ -505,7 +505,7 @@ static void open_targets(Tasks* v, int action, GrRectF anchor) {
     } else if (action == A_SET) {
         gr_popup_heading(m, L"LAYERS");
         for (size_t i = 0; i < P->scenes.count; ++i)
-            for (size_t j = 0; j < P->scenes.items[i].layers.count; ++j) {
+            for (size_t j = 0; j < (gr_scene_listed(&P->scenes.items[i]) ? P->scenes.items[i].layers.count : 0); ++j) {
                 wchar_t path[96];
                 swprintf(path, 96, L"%ls/%ls", P->scenes.items[i].name, P->scenes.items[i].layers.items[j].name);
                 add_target(v, path, NULL, NULL);
@@ -519,7 +519,7 @@ static void open_targets(Tasks* v, int action, GrRectF anchor) {
         /* Layers, as "Scene/Layer" */
         gr_popup_heading(m, L"LAYER");
         for (size_t i = 0; i < P->scenes.count; ++i)
-            for (size_t j = 0; j < P->scenes.items[i].layers.count; ++j) {
+            for (size_t j = 0; j < (gr_scene_listed(&P->scenes.items[i]) ? P->scenes.items[i].layers.count : 0); ++j) {
                 wchar_t path[96];
                 swprintf(path, 96, L"%ls/%ls", P->scenes.items[i].name, P->scenes.items[i].layers.items[j].name);
                 add_target(v, path, NULL, NULL);

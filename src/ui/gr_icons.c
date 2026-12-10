@@ -81,6 +81,7 @@ static const char* const kDistH[]   = { "M1.5 1V11", "M10.5 1V11", "M4.5 3.5H7.5
 static const char* const kDistV[]   = { "M1 1.5H11", "M1 10.5H11", "M3.5 4.5H8.5V7.5H3.5Z" };
 static const char* const kSpaceH[]  = { "M1.5 3H3.5V9H1.5Z", "M8.5 3H10.5V9H8.5Z", "M4.8 6H7.2", "M5 4.8V7.2", "M7 4.8V7.2" };
 static const char* const kSpaceV[]  = { "M3 1.5V3.5H9V1.5Z", "M3 8.5V10.5H9V8.5Z", "M6 4.8V7.2", "M4.8 5H7.2", "M4.8 7H7.2" };
+static const char* const kSwap[]    = { "M1.5 4H10.5", "M8.5 2L10.5 4L8.5 6", "M10.5 8H1.5", "M3.5 6L1.5 8L3.5 10" };
 
 static const GrSvg kIcons[GR_ICON_COUNT] = {
     [GR_ICON_EYE]           = { kEye,     2, 12.0f, 12.0f, 1.0f, false },
@@ -107,6 +108,7 @@ static const GrSvg kIcons[GR_ICON_COUNT] = {
     [GR_ICON_DIST_V]        = { kDistV,   3, 12.0f, 12.0f, 1.0f, true },
     [GR_ICON_SPACE_H]       = { kSpaceH,  5, 12.0f, 12.0f, 1.0f, true },
     [GR_ICON_SPACE_V]       = { kSpaceV,  5, 12.0f, 12.0f, 1.0f, true },
+    [GR_ICON_SWAP]          = { kSwap,    4, 12.0f, 12.0f, 1.0f, false },
     [GR_ICON_CHEVRON_RIGHT] = { kChevR,   1, 12.0f, 12.0f, 1.2f, false },
     [GR_ICON_CHEVRON_DOWN]  = { kChevD,   1, 12.0f, 12.0f, 1.2f, false },
     [GR_ICON_FOLDER]        = { kFolder,  1, 12.0f, 12.0f, 1.0f, true },

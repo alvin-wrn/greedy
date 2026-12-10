@@ -7,6 +7,7 @@
 #include "base/gr_res.h"
 #include "base/gr_select.h"
 #include "base/gr_settings.h"
+#include "scene/gr_paint.h"
 #include "scene/gr_studio.h"
 #include "ui/gr_controls.h"
 #include <math.h>
@@ -19,16 +20,24 @@ enum { HIT_SCROLL = 1, HIT_NAME, HIT_REMOVE, HIT_REGISTER, HIT_CONVERT, HIT_APP,
        HIT_OARGS, HIT_ORUN, HIT_OADD_FIELD, HIT_OADD_PARAM, HIT_OADD_STEP,
        HIT_IN = 100, HIT_OUT = 110, HIT_MAXP = 120, HIT_BUF = 130, HIT_RATE = 140, HIT_DELAY = 150 };   /* steppers: id, id+1 (-), id+2 (+) */
 enum { KIND_FOLD = 1, KIND_PROGS, KIND_FMT, KIND_BUFMODE, KIND_NAMES, KIND_TIMING, KIND_PRIO, KIND_ACCESS, KIND_APP,
-       KIND_OBJ0, KIND_OBJ1, KIND_OFIELD, KIND_OPARAM, KIND_OSTEP, KIND_ODEL, KIND_OTIP = 48, KIND_OSEG = 64 /* + slot * OBJ_PROPS + property */ };
-#define OBJ_PROPS 48                                   /* properties of one type at most */
-enum { ED_PROP, ED_FIELD, ED_NEW_FIELD, ED_PARAM, ED_NEW_PARAM, ED_STEP, ED_NEW_STEP, ED_ARGS };   /* what the text box edits */
+       KIND_OBJ0, KIND_OBJ1, KIND_OFIELD, KIND_OPARAM, KIND_OSTEP, KIND_ODEL,
+       KIND_OPAINT0, KIND_OPAINT1, KIND_OGRAD0, KIND_OGRAD1, KIND_OGBAR, KIND_OSTOPH, KIND_PICK, KIND_PICKREC, KIND_OLPARAM,
+       KIND_OBIND, KIND_OLABEL, KIND_OCORNERS, KIND_OSTOPACT,
+       KIND_OTIP = 48, KIND_OSEG = 64 /* + the segmented control's number this frame (Props.segs) */ };
+#define SEG_MAX (256 - KIND_OSEG)
+enum { ED_PROP, ED_FIELD, ED_NEW_FIELD, ED_PARAM, ED_NEW_PARAM, ED_STEP, ED_NEW_STEP, ED_ARGS,
+       ED_PICK, ED_LPARAM, ED_NEW_LPARAM, ED_BIND, ED_NEW_BIND, ED_CORNERS };   /* what the text box edits */
 enum { PS_BUS, PS_CHANNELS, PS_ACCESS, PS_FORMAT, PS_TIMING, PS_PROGRAMS, PS_LEVELS, PS_TRANSPORT, PS_DETAILS, PS_FILE,
-       PS_LAYER, PS_SOURCE, PS_SCENE, PS_BANK, PS_TASK, PS_FIELDS, PS_PARAMS, PS_STEPS, PS_RUN, PS_COUNT };
+       PS_LAYER, PS_SOURCE, PS_SCENE, PS_BANK, PS_TASK, PS_FIELDS, PS_PARAMS, PS_STEPS, PS_RUN,
+       PS_SHAPE, PS_FILL, PS_STROKE, PS_TEXT, PS_EFFECTS, PS_LPARAMS, PS_BINDS, PS_PICTURE, PS_SOUND, PS_COUNT };
 static const char* const kSecKey[PS_COUNT] = { "bus", "channels", "access", "format", "timing", "programs", "levels", "transport", "details", "file",
-                                                 "layer", "source", "scene", "bank", "task", "fields", "params", "steps", "run" };
+                                                 "layer", "source", "scene", "bank", "task", "fields", "params", "steps", "run",
+                                                 "shape", "fill", "stroke", "text", "effects", "lparams", "binds", "picture", "sound" };
 static const wchar_t* const kSecTitle[PS_COUNT] = { L"BUS", L"CHANNELS", L"ACCESS", L"FORMAT", L"TIMING AND LATENCY", L"OPEN NOW",
                                                 L"LEVELS", L"TRANSPORT", L"DETAILS", L"FILE",
-                                                L"LAYER", L"SOURCE", L"SCENE", L"BANK", L"TASK", L"TITLE FIELDS", L"PARAMETERS", L"STEPS", L"RUN" };
+                                                L"LAYER", L"SOURCE", L"SCENE", L"BANK", L"TASK", L"TITLE FIELDS", L"PARAMETERS", L"STEPS", L"RUN",
+                                                L"SHAPE", L"FILL", L"STROKE", L"TEXT", L"EFFECTS", L"PARAMETERS", L"BOUND PROPERTIES",
+                                                L"PICTURE", L"SOUND" };
 
 typedef struct Props {
     GrPanel    panel;
@@ -69,10 +78,26 @@ typedef struct Props {
     bool       odrag_moved;
     wchar_t    args[192];                              /* a task's arguments for Run */
     wchar_t    num[8];
+    /* design elements */
+    uint16_t   segs[SEG_MAX];                          /* each segmented control this frame: slot << 12 | property */
+    int        nsegs;
+    int        pick_slot, pick_prop;                   /* the colour being picked (-1: none) */
+    float      pick_h, pick_s, pick_v;                 /* in HSV, so a grey keeps its hue */
+    GrColor    pick_was;                               /* the colour they were worked out from */
+    int        pick_drag;                              /* 0 none, 1 the square, 2 hue, 3 opacity */
+    GrRectF    r_pick[3];
+    GrColor    recent[12];                             /* colours picked lately */
+    int        nrecent;
+    int        stop_sel[2];                            /* the stop selected in the fill's and the stroke's gradient */
+    int        stop_drag;                              /* paint << 8 | stop, +1; 0: none */
+    bool       stop_off;                               /* dragged off the bar: let go, it goes */
+    GrRectF    r_gbar[2];
 } Props;
 
 static Props* props_of(GrPanel* p) { return (Props*)p->ctx; }
 static void obj_commit(Props* v);
+static void pick_close(Props* v);
+static bool design_commit(Props* v, int kind, uint32_t id, const wchar_t* t);
 static GrFont* font(GrUi* ui, int weight, float px) { return gr_font_get(ui->fonts, GR_FONT_UI, weight, px * ui->scale); }
 
 /* ---- The bus's settings, as steppers take them ---------------------------------------------------- */
@@ -150,6 +175,9 @@ static void resolve(Props* v) {
         if (v->ed_kind >= 0) obj_commit(v);
         v->odrag = 0;
         v->adding = false;
+        pick_close(v);
+        v->stop_drag = 0;
+        v->stop_sel[0] = v->stop_sel[1] = 0;
         v->seq = s.seq;
         v->sel = s;
         v->scroll.pos = 0.0f;
@@ -213,6 +241,28 @@ static void note(GrUi* ui, float x, float* y, float w, const wchar_t* s, GrColor
     GrFont* small = font(ui, 400, 10.5f);
     if (small) gr_text(ui->canvas, small, x, roundf(*y + gr_px(ui, 12.0f)), s, col, w);
     *y += gr_px(ui, 18.0f);
+}
+
+/* A note over as many lines as it needs, broken between words */
+static void note_wrap(GrUi* ui, float x, float* y, float w, const wchar_t* s, GrColor col) {
+    GrFont* small = font(ui, 400, 10.5f);
+    if (!small) return;
+    wchar_t line[256];
+    while (*s) {
+        int n = (int)wcslen(s), fit = n, last = -1;
+        for (int k = 1; k <= n && k < 255; ++k) {
+            if (s[k] == L' ' || s[k] == 0) { if (gr_font_width(small, s, k) <= w) last = k; else break; }
+        }
+        if (gr_font_width(small, s, n) <= w && n < 255) fit = n;
+        else fit = last > 0 ? last : GR_MIN(n, 254);
+        wcsncpy(line, s, (size_t)fit);
+        line[fit] = 0;
+        gr_text(ui->canvas, small, x, roundf(*y + gr_px(ui, 12.0f)), line, col, w);
+        *y += gr_px(ui, 15.0f);
+        s += fit;
+        while (*s == L' ') s++;
+    }
+    *y += gr_px(ui, 3.0f);
 }
 
 /* Levels on a dB scale (-60..0), as a fraction of a bar */
@@ -649,7 +699,7 @@ static GrRectF obj_row(GrUi* ui, float x, float y, float w, const wchar_t* label
 }
 
 /* A field that shows a value and takes a click (text) or a drag (numbers) */
-static void obj_field(Props* v, GrUi* ui, uint32_t id, GrRectF r, const wchar_t* text, bool scrub, GrColor swatch) {
+static void obj_field_c(Props* v, GrUi* ui, uint32_t id, GrRectF r, const wchar_t* text, bool scrub, GrColor swatch, GrColor tc) {
     GrPanel* p = &v->panel;
     GrCanvas* c = ui->canvas;
     if (v->ed_kind >= 0 && v->ed_id == id) {
@@ -661,12 +711,17 @@ static void obj_field(Props* v, GrUi* ui, uint32_t id, GrRectF r, const wchar_t*
     gr_canvas_frame(c, r, held ? GR_C_PRESS : hot ? GR_C_HOVER : GR_C_FIELD, gr_px(ui, 4.0f), fmaxf(1.0f, gr_px(ui, 1.0f)), GR_C_FIELD_LINE);
     float tx = r.x + gr_px(ui, 8.0f);
     if (swatch) {
-        const float s = r.h - gr_px(ui, 10.0f);
-        gr_canvas_frame(c, (GrRectF){ tx, r.y + gr_px(ui, 5.0f), s, s }, swatch, gr_px(ui, 3.0f), fmaxf(1.0f, gr_px(ui, 1.0f)), GR_RGBA(0xFFFFFF, 0x30));
+        /* a colour with any opacity: over a checkerboard, so clear reads as clear */
+        const float s = r.h - gr_px(ui, 10.0f), q = roundf(s * 0.5f);
+        const GrRectF sw = { tx, r.y + gr_px(ui, 5.0f), s, s };
+        gr_canvas_rect(c, sw, GR_RGB(0xCCCCCC), gr_px(ui, 3.0f));
+        gr_canvas_rect(c, (GrRectF){ sw.x, sw.y, q, q }, GR_RGB(0x888888), 0.0f);
+        gr_canvas_rect(c, (GrRectF){ sw.x + q, sw.y + q, s - q, s - q }, GR_RGB(0x888888), 0.0f);
+        gr_canvas_frame(c, sw, swatch, gr_px(ui, 3.0f), fmaxf(1.0f, gr_px(ui, 1.0f)), GR_RGBA(0xFFFFFF, 0x30));
         tx += s + gr_px(ui, 6.0f);
     }
     GrFont* f = font(ui, 400, GR_LABEL_PX);
-    if (f) gr_text(c, f, tx, roundf(r.y + r.h * 0.5f + gr_font_cap(f) * 0.5f), text, GR_C_TEXT, r.x + r.w - tx - gr_px(ui, 6.0f));
+    if (f) gr_text(c, f, tx, roundf(r.y + r.h * 0.5f + gr_font_cap(f) * 0.5f), text, tc, r.x + r.w - tx - gr_px(ui, 6.0f));
     if (scrub) {   /* the scrub marks: a value that can be dragged */
         const float mx = r.x + r.w - gr_px(ui, 8.0f), my = r.y + r.h * 0.5f;
         gr_canvas_rect(c, (GrRectF){ mx - gr_px(ui, 1.0f), my - gr_px(ui, 4.0f), gr_px(ui, 1.0f), gr_px(ui, 8.0f) }, GR_C_TEXT_FAINT, 0.0f);
@@ -674,14 +729,109 @@ static void obj_field(Props* v, GrUi* ui, uint32_t id, GrRectF r, const wchar_t*
     }
     gr_hit_add(p, id, r, scrub ? GR_CURSOR_SIZEWE : GR_CURSOR_IBEAM);
 }
+static void obj_field(Props* v, GrUi* ui, uint32_t id, GrRectF r, const wchar_t* text, bool scrub, GrColor swatch) {
+    obj_field_c(v, ui, id, r, text, scrub, swatch, GR_C_TEXT);
+}
+
+static GrColor color_of(const void* o, const GrProp* pr) { return *(const uint32_t*)((const char*)o + pr->off); }
+static float pick_draw(Props* v, GrUi* ui, float x, float y, float w, void* o, const GrProp* pr);
+
+/* A segmented control's kind this frame, remembered so a press finds its property; 0 if there are too many */
+static uint32_t seg_kind(Props* v, int slot, int prop) {
+    if (v->nsegs >= SEG_MAX || prop >= 4096) return 0;
+    v->segs[v->nsegs] = (uint16_t)(slot << 12 | prop);
+    return (uint32_t)(KIND_OSEG + v->nsegs++);
+}
+
+/* The property's control in r, whatever its type */
+static void prop_control(Props* v, GrUi* ui, int slot, int i, const GrProp* pr, void* o, GrRectF r, const wchar_t* const* labels) {
+    GrPanel* p = &v->panel;
+    const uint32_t id = gr_id(KIND_OBJ0 + (uint32_t)slot, (uint32_t)i);
+    wchar_t text[200];
+    /* bound to an expression: the expression shows, and a click edits it */
+    const wchar_t* bound = slot == 0 && v->sel.obj_type == GR_OBJ_LAYER ? gr_layer_bound((const GrLayer*)o, pr->name) : NULL;
+    if (bound && bound[0]) {
+        swprintf(text, 200, L"\x0192  %ls", bound);
+        obj_field_c(v, ui, id, r, text, false, 0, GR_C_ACCENT_HI);
+        return;
+    }
+    switch (pr->type) {
+        case GR_P_BOOL: {
+            const bool on = gr_prop_num(o, pr) != 0.0;
+            gr_switch_row(ui, p, id, r, on ? L"On" : L"Off", on, true);
+            break;
+        }
+        case GR_P_ENUM: {
+            const uint32_t k = pr->count <= 4 && r.w >= gr_px(ui, 46.0f) * (float)pr->count ? seg_kind(v, slot, i) : 0;
+            if (k) {
+                const wchar_t* names[4];
+                wchar_t buf[4][24];
+                for (int n = 0; n < pr->count; ++n) {
+                    if (labels) names[n] = labels[n];
+                    else { swprintf(buf[n], 24, L"%hs", pr->names[n]); buf[n][0] = (wchar_t)towupper(buf[n][0]); names[n] = buf[n]; }
+                }
+                gr_segmented(ui, p, k, r, names, pr->count, (int)gr_prop_num(o, pr), true);
+            } else {
+                /* Many choices: a click steps through them, the wheel both ways */
+                const int e = (int)gr_prop_num(o, pr);
+                if (labels) swprintf(text, 200, L"%ls", labels[GR_CLAMP(e, 0, pr->count - 1)]);
+                else { gr_prop_get(o, pr, text, 200); text[0] = (wchar_t)towupper(text[0]); }
+                obj_field(v, ui, id, (GrRectF){ r.x, r.y, r.w, r.h }, text, false, 0);
+                const float is = gr_px(ui, 12.0f);
+                gr_draw_icon(ui, GR_ICON_CHEVRON_DOWN, (GrRectF){ r.x + r.w - is - gr_px(ui, 8.0f), r.y + (r.h - is) * 0.5f, is, is }, 12.0f, GR_C_TEXT_DIM);
+            }
+            break;
+        }
+        case GR_P_COLOR: {
+            const GrColor col = color_of(o, pr);
+            gr_color_text(col, text, 200);
+            obj_field(v, ui, id, r, text, false, col ? col : 0x01000000u);
+            break;
+        }
+        case GR_P_ID:
+            id_text((uint32_t)gr_prop_num(o, pr), text, 200);
+            obj_field(v, ui, id, r, text, false, 0);
+            break;
+        default: {
+            gr_prop_get(o, pr, text, 200);
+            const size_t nl = strlen(pr->name);
+            if (pr->type == GR_P_TIME || (nl > 3 && !strcmp(pr->name + nl - 3, "_ms"))) wcscat(text, L" ms");
+            else if (!strcmp(pr->name, "rot") || (nl > 6 && !strcmp(pr->name + nl - 6, ".angle"))) wcscat(text, L"\x00B0");
+            else if (!strcmp(pr->name, "gain_db")) wcscat(text, L" dB");
+            else if (!strcmp(pr->name, "opacity") || (nl > 8 && !strcmp(pr->name + nl - 8, ".opacity")) || (nl > 7 && !strcmp(pr->name + nl - 7, ".spread")) ||
+                     (nl > 3 && !strcmp(pr->name + nl - 3, ".at"))) {
+                swprintf(text, 200, L"%.0f%%", gr_prop_num(o, pr) * 100.0);
+            }
+            obj_field(v, ui, id, r, text, numeric(pr), 0);
+            break;
+        }
+    }
+}
+
+/* The property's name at the left of its row: its tip, and for a layer's, a click binds it to an expression */
+static GrRectF prop_label(Props* v, GrUi* ui, float x, float y, float w, int slot, int i, const GrProp* pr, const wchar_t* label) {
+    GrPanel* p = &v->panel;
+    const bool layer = slot == 0 && v->sel.obj_type == GR_OBJ_LAYER;
+    const uint32_t lid = gr_id(KIND_OLABEL, (uint32_t)(slot << 16 | i));
+    const float lw = fminf(w * 0.42f, gr_px(ui, 110.0f)), h = gr_px(ui, GR_CONTROL_H);
+    if (layer && p->hot == lid) gr_canvas_rect(ui->canvas, (GrRectF){ x - gr_px(ui, 4.0f), y, lw, h }, GR_C_HOVER, gr_px(ui, 3.0f));
+    const GrRectF r = obj_row(ui, x, y, w, label);
+    gr_hit_add(p, lid, (GrRectF){ x, r.y, r.x - x, r.h }, layer ? GR_CURSOR_HAND : GR_CURSOR_ARROW);
+    const wchar_t* tip = prop_tip(pr->name);
+    wchar_t buf[400];
+    if (layer) {
+        swprintf(buf, 400, L"%ls%ls%hs\nClick the name to bind it to an expression: {name}, {i * 120}, {team | home: #E33, away: #36F, else: #888}",
+                 tip ? tip : label, tip ? L"" : L"\nProperty ", tip ? "" : pr->name);
+        gr_hit_tip(p, buf);
+    } else if (tip) gr_hit_tip(p, tip);
+    return r;
+}
 
 static float obj_props(Props* v, GrUi* ui, float x, float y, float w, int slot, GrObjType t, void* o) {
-    GrPanel* p = &v->panel;
     int n = 0;
     const GrProp* props = gr_props(t, &n);
     const float rh = gr_px(ui, GR_CONTROL_H), gap = gr_px(ui, 5.0f);
-    wchar_t text[200];
-    for (int i = 0; i < n && i < OBJ_PROPS; ++i) {
+    for (int i = 0; i < n; ++i) {
         const GrProp* pr = &props[i];
         /* What does not apply to this one stays out of the way */
         if (t == GR_OBJ_SOURCE) {
@@ -695,8 +845,10 @@ static float obj_props(Props* v, GrUi* ui, float x, float y, float w, int slot, 
             if ((!strncmp(pr->name, "replay", 6) || !strcmp(pr->name, "play_mark")) && s->kind != GR_SRC_REPLAY) continue;
             if (!strncmp(pr->name, "fx.", 3)) continue;          /* the sound's processing: edited in Audio Processing */
             if (!strncmp(pr->name, "mix.", 4)) continue;         /* its place in the mix: edited in the Mixer */
+            if (!strncmp(pr->name, "grade.", 6)) continue;       /* its picture processing: edited in Video Processing */
         }
         if (t == GR_OBJ_BANK && (!strcmp(pr->name, "running") || !strcmp(pr->name, "manual") || !strcmp(pr->name, "pos") || !strcmp(pr->name, "from") || !strcmp(pr->name, "to"))) continue;
+        if (t == GR_OBJ_SCENE && !strcmp(pr->name, "draft_of")) continue;      /* kept by Greedy: which scene a draft prepares */
         wchar_t label[32];
         static const char* const kNames[][2] = {
             { "x", "Left" }, { "y", "Top" }, { "w", "Width" }, { "h", "Height" }, { "rot", "Rotation" },
@@ -713,47 +865,12 @@ static float obj_props(Props* v, GrUi* ui, float x, float y, float w, int slot, 
         swprintf(label, 32, L"%hs", nice ? nice : pr->name);
         for (wchar_t* c = label; *c; ++c) if (*c == L'_') *c = L' ';
         label[0] = (wchar_t)towupper(label[0]);
-        const GrRectF r = obj_row(ui, x, y, w, label);
-        const uint32_t id = gr_id(KIND_OBJ0 + (uint32_t)slot, (uint32_t)i);
-        const wchar_t* tip = prop_tip(pr->name);
-        if (tip) { gr_hit_add(p, gr_id(KIND_OTIP, (uint32_t)(slot * OBJ_PROPS + i)), (GrRectF){ x, r.y, r.x - x, r.h }, GR_CURSOR_ARROW); gr_hit_tip(p, tip); }
-        switch (pr->type) {
-            case GR_P_BOOL: {
-                const bool on = gr_prop_num(o, pr) != 0.0;
-                gr_switch_row(ui, p, id, (GrRectF){ r.x, r.y, r.w, r.h }, on ? L"On" : L"Off", on, true);
-                break;
-            }
-            case GR_P_ENUM:
-                if (pr->count <= 4 && r.w >= gr_px(ui, 52.0f) * (float)pr->count) {
-                    const wchar_t* names[4];
-                    wchar_t buf[4][24];
-                    for (int k = 0; k < pr->count; ++k) { swprintf(buf[k], 24, L"%hs", pr->names[k]); buf[k][0] = (wchar_t)towupper(buf[k][0]); names[k] = buf[k]; }
-                    gr_segmented(ui, p, KIND_OSEG + (uint32_t)slot * OBJ_PROPS + (uint32_t)i, r, names, pr->count, (int)gr_prop_num(o, pr), true);
-                } else {
-                    /* Many choices: a click steps through them, the wheel both ways */
-                    gr_prop_get(o, pr, text, 200);
-                    wcscat(text, L"  \x25BE");
-                    obj_field(v, ui, id, r, text, false, 0);
-                }
-                break;
-            case GR_P_COLOR:
-                gr_prop_get(o, pr, text, 200);
-                obj_field(v, ui, id, r, text, false, (GrColor)gr_prop_num(o, pr) | 0xFF000000u);
-                break;
-            case GR_P_ID:
-                id_text((uint32_t)gr_prop_num(o, pr), text, 200);
-                obj_field(v, ui, id, r, text, false, 0);
-                break;
-            default: {
-                gr_prop_get(o, pr, text, 200);
-                if (pr->type == GR_P_TIME || !strcmp(pr->name + (strlen(pr->name) > 3 ? strlen(pr->name) - 3 : 0), "_ms")) wcscat(text, L" ms");
-                else if (!strcmp(pr->name, "rot")) wcscat(text, L"\x00B0");
-                else if (!strcmp(pr->name, "gain_db") || !strcmp(pr->name, "key_tol")) wcscat(text, !strcmp(pr->name, "gain_db") ? L" dB" : L"");
-                obj_field(v, ui, id, r, text, numeric(pr), 0);
-                break;
-            }
-        }
+        const GrRectF r = prop_label(v, ui, x, y, w, slot, i, pr, label);
+        prop_control(v, ui, slot, i, pr, o, r, NULL);
         y += rh + gap;
+        if (pr->type == GR_P_COLOR && v->pick_slot == slot && v->pick_prop == i) {
+            y = pick_draw(v, ui, x, y, w, o, pr);
+        }
     }
     return y;
 }
@@ -763,6 +880,371 @@ static void obj_line(Props* v, GrUi* ui, float x, float y, float w, uint32_t id,
     const float rh = gr_px(ui, GR_CONTROL_H), bw = gr_px(ui, 22.0f);
     obj_field(v, ui, id, (GrRectF){ x, y, w - bw - gr_px(ui, 4.0f), rh }, text, false, 0);
     gr_icon_button(ui, &v->panel, del, (GrRectF){ x + w - bw, y + (rh - bw) * 0.5f, bw, bw }, GR_ICON_CLOSE, false);
+}
+
+/* ---- Design elements: a layer's own sections ---------------------------------------------------- */
+
+static int lp_index(const char* name) {
+    int n = 0;
+    const GrProp* ps = gr_props(GR_OBJ_LAYER, &n);
+    for (int i = 0; i < n; ++i) if (!strcmp(ps[i].name, name)) return i;
+    return -1;
+}
+
+/* One of the layer's properties as a labelled row (and its colour picker under it, if open) */
+static void lrow(Props* v, GrUi* ui, float x, float* y, float w, GrLayer* l, const char* name, const wchar_t* label, const wchar_t* const* labels) {
+    const int i = lp_index(name);
+    if (i < 0) return;
+    int n = 0;
+    const GrProp* pr = &gr_props(GR_OBJ_LAYER, &n)[i];
+    const GrRectF r = prop_label(v, ui, x, *y, w, 0, i, pr, label);
+    prop_control(v, ui, 0, i, pr, l, r, labels);
+    *y += gr_px(ui, GR_CONTROL_H) + gr_px(ui, 5.0f);
+    if (pr->type == GR_P_COLOR && v->pick_slot == 0 && v->pick_prop == i) *y = pick_draw(v, ui, x, *y, w, l, pr);
+}
+
+/* Two numbers side by side under one label: x and y, width and height */
+static void lpair(Props* v, GrUi* ui, float x, float* y, float w, GrLayer* l, const wchar_t* label, const char* a, const wchar_t* la, const char* b, const wchar_t* lb) {
+    GrFont* f = font(ui, 400, GR_LABEL_PX);
+    const float h = gr_px(ui, GR_CONTROL_H), lw = fminf(w * 0.42f, gr_px(ui, 110.0f)), gap = gr_px(ui, 6.0f);
+    const float cw = (w - lw - gap) * 0.5f, tag = gr_px(ui, 16.0f);
+    if (f && label) gr_text(ui->canvas, f, x, roundf(*y + h * 0.5f + gr_font_cap(f) * 0.5f), label, GR_C_TEXT_FAINT, lw - gr_px(ui, 6.0f));
+    const char* names[2] = { a, b };
+    const wchar_t* tags[2] = { la, lb };
+    int n = 0;
+    const GrProp* ps = gr_props(GR_OBJ_LAYER, &n);
+    for (int k = 0; k < 2; ++k) {
+        const int i = lp_index(names[k]);
+        if (i < 0) continue;
+        const float cx = x + lw + (cw + gap) * (float)k;
+        const GrRectF lab = { cx, *y, tag, h };
+        const uint32_t lid = gr_id(KIND_OLABEL, (uint32_t)i);
+        if (v->panel.hot == lid) gr_canvas_rect(ui->canvas, lab, GR_C_HOVER, gr_px(ui, 3.0f));
+        if (f) gr_text(ui->canvas, f, lab.x + gr_px(ui, 2.0f), roundf(*y + h * 0.5f + gr_font_cap(f) * 0.5f), tags[k], GR_C_TEXT_FAINT, 0.0f);
+        gr_hit_add(&v->panel, lid, lab, GR_CURSOR_HAND);
+        wchar_t tip[300];
+        const wchar_t* pt = prop_tip(ps[i].name);
+        swprintf(tip, 300, L"%ls\nClick the letter to bind it to an expression", pt ? pt : tags[k]);
+        gr_hit_tip(&v->panel, tip);
+        prop_control(v, ui, 0, i, &ps[i], l, (GrRectF){ cx + tag, *y, cw - tag, h }, NULL);
+    }
+    *y += h + gr_px(ui, 5.0f);
+}
+
+/* ---- The colour picker: saturation and value, hue, opacity, the colour as text, colours used lately ---- */
+
+static void pick_sync(Props* v, GrColor c) {
+    if (c == v->pick_was) return;
+    float h = v->pick_h, s = v->pick_s, val;
+    gr_color_hsv(c, &h, &s, &val);
+    if (val > 0.0f) v->pick_s = s;              /* black keeps the saturation it had too */
+    v->pick_h = h;
+    v->pick_v = val;
+    v->pick_was = c;
+}
+
+static void checker(GrCanvas* c, GrRectF r, float q) {
+    gr_canvas_rect(c, r, GR_RGB(0xCCCCCC), 0.0f);
+    for (int k = 0; (float)k * q < r.w; ++k) {
+        const float cx = r.x + (float)k * q, cw = fminf(q, r.x + r.w - cx);
+        for (int j = 0; (float)j * q < r.h; ++j)
+            if ((k + j) & 1) gr_canvas_rect(c, (GrRectF){ cx, r.y + (float)j * q, cw, fminf(q, r.y + r.h - (r.y + (float)j * q)) }, GR_RGB(0x888888), 0.0f);
+    }
+}
+
+static float pick_draw(Props* v, GrUi* ui, float x, float y, float w, void* o, const GrProp* pr) {
+    GrPanel* p = &v->panel;
+    GrCanvas* c = ui->canvas;
+    const GrColor col = color_of(o, pr);
+    pick_sync(v, col);
+    const float line = fmaxf(1.0f, gr_px(ui, 1.0f)), strip = gr_px(ui, 14.0f), gap = gr_px(ui, 8.0f);
+    /* the square: across, white to the hue; down, to black */
+    const GrRectF S = { x, y, w, roundf(fminf(w * 0.62f, gr_px(ui, 170.0f))) };
+    gr_canvas_gradient(c, S, GR_RGB(0xFFFFFF), gr_color_of_hsv(v->pick_h, 1.0f, 1.0f, 0xFF), gr_px(ui, 4.0f), GR_GRAD_ACROSS_DARKEN);
+    const float mx = S.x + v->pick_s * S.w, my = S.y + (1.0f - v->pick_v) * S.h, rr = gr_px(ui, 6.0f);
+    gr_canvas_frame(c, (GrRectF){ mx - rr - line, my - rr - line, (rr + line) * 2.0f, (rr + line) * 2.0f }, 0, rr + line, line, GR_RGBA(0x000000, 0x90));
+    gr_canvas_frame(c, (GrRectF){ mx - rr, my - rr, rr * 2.0f, rr * 2.0f }, 0, rr, line * 2.0f, GR_RGB(0xFFFFFF));
+    gr_hit_add(p, gr_id(KIND_PICK, 0), S, GR_CURSOR_CROSS);
+    gr_hit_tip(p, L"Saturation (across) and brightness (down)\nDrag to pick; Shift: slower");
+    v->r_pick[0] = S;
+    y += S.h + gap;
+    /* hue: the wheel unrolled, six spans */
+    const GrRectF H = { roundf(x), y, roundf(w), strip };
+    for (int k = 0; k < 6; ++k) {
+        const float x0 = roundf(H.x + H.w * (float)k / 6.0f), x1 = roundf(H.x + H.w * (float)(k + 1) / 6.0f);   /* whole pixels: no seams */
+        gr_canvas_gradient(c, (GrRectF){ x0, H.y, x1 - x0, H.h }, gr_color_of_hsv(60.0f * (float)k, 1, 1, 0xFF), gr_color_of_hsv(60.0f * (float)(k + 1), 1, 1, 0xFF), 0.0f, GR_GRAD_ACROSS);
+    }
+    const float hx = roundf(H.x + H.w * v->pick_h / 360.0f);
+    gr_canvas_frame(c, (GrRectF){ hx - gr_px(ui, 3.0f), H.y - line * 2.0f, gr_px(ui, 6.0f), H.h + line * 4.0f }, 0, gr_px(ui, 2.0f), line * 2.0f, GR_RGB(0xFFFFFF));
+    gr_hit_add(p, gr_id(KIND_PICK, 1), (GrRectF){ H.x, H.y - gr_px(ui, 3.0f), H.w, H.h + gr_px(ui, 6.0f) }, GR_CURSOR_SIZEWE);
+    gr_hit_tip(p, L"Hue");
+    v->r_pick[1] = H;
+    y += strip + gap;
+    /* opacity, over a checkerboard */
+    const GrRectF A = { x, y, w, strip };
+    checker(c, A, strip * 0.5f);
+    gr_canvas_gradient(c, A, col & 0x00FFFFFFu, col | 0xFF000000u, 0.0f, GR_GRAD_ACROSS);
+    const float ax = roundf(A.x + A.w * (float)(col >> 24) / 255.0f);
+    gr_canvas_frame(c, (GrRectF){ ax - gr_px(ui, 3.0f), A.y - line * 2.0f, gr_px(ui, 6.0f), A.h + line * 4.0f }, 0, gr_px(ui, 2.0f), line * 2.0f, GR_RGB(0xFFFFFF));
+    gr_hit_add(p, gr_id(KIND_PICK, 2), (GrRectF){ A.x, A.y - gr_px(ui, 3.0f), A.w, A.h + gr_px(ui, 6.0f) }, GR_CURSOR_SIZEWE);
+    gr_hit_tip(p, L"Opacity");
+    v->r_pick[2] = A;
+    y += strip + gap;
+    /* the colour as text, and in numbers */
+    wchar_t text[64];
+    const float rh = gr_px(ui, GR_CONTROL_H), tw = fminf(w * 0.5f, gr_px(ui, 130.0f));
+    gr_color_text(col, text, 64);
+    obj_field(v, ui, gr_id(KIND_PICK, 3), (GrRectF){ x, y, tw, rh }, text, false, col ? col : 0x01000000u);
+    gr_hit_tip(p, L"The colour as text\n#RRGGBB, #AARRGGBB (AA: opacity, 00 clear to FF solid) or #RGB");
+    swprintf(text, 64, L"H %.0f\x00B0  S %.0f  B %.0f  A %.0f%%", v->pick_h, v->pick_s * 100.0f, v->pick_v * 100.0f, (float)(col >> 24) * 100.0f / 255.0f);
+    GrFont* fs = font(ui, 400, 10.0f);
+    if (fs) gr_text(c, fs, x + tw + gr_px(ui, 8.0f), roundf(y + rh * 0.5f + gr_font_cap(fs) * 0.5f), text, GR_C_TEXT_FAINT, w - tw - gr_px(ui, 8.0f));
+    y += rh + gap;
+    /* colours picked lately */
+    if (v->nrecent) {
+        const float s = gr_px(ui, 18.0f), sg = gr_px(ui, 5.0f);
+        for (int k = 0; k < v->nrecent && (s + sg) * (float)(k + 1) <= w + sg; ++k) {
+            const GrRectF b = { x + (s + sg) * (float)k, y, s, s };
+            checker(c, b, s * 0.5f);
+            gr_canvas_frame(c, b, v->recent[k], 0.0f, line, p->hot == gr_id(KIND_PICKREC, (uint32_t)k) ? GR_RGB(0xFFFFFF) : GR_RGBA(0xFFFFFF, 0x30));
+            gr_hit_add(p, gr_id(KIND_PICKREC, (uint32_t)k), b, GR_CURSOR_HAND);
+            gr_color_text(v->recent[k], text, 64);
+            gr_hit_tip(p, text);
+        }
+        y += s + gap;
+    }
+    return y + gr_px(ui, 2.0f);
+}
+
+/* ---- Paints: none, a colour, or a gradient with its stops ---- */
+
+static GrPaint* paint_of(GrLayer* l, int which) { return which ? &l->stroke.paint : &l->fill; }
+
+static float paint_editor(Props* v, GrUi* ui, float x, float y, float w, GrLayer* l, int which) {
+    GrPanel* p = &v->panel;
+    GrCanvas* c = ui->canvas;
+    GrPaint* pt = paint_of(l, which);
+    const char* pre = which ? "stroke" : "fill";
+    char nm[40];
+    const float rh = gr_px(ui, GR_CONTROL_H), gap = gr_px(ui, 5.0f), line = fmaxf(1.0f, gr_px(ui, 1.0f));
+    static const wchar_t* const kWhat[] = { L"None", L"Colour", L"Gradient" };
+    static const wchar_t* const kGrad[] = { L"Linear", L"Radial", L"Angle", L"Diamond" };
+    const int what = pt->kind == GR_PAINT_NONE ? 0 : pt->kind == GR_PAINT_SOLID ? 1 : 2;
+    /* the whole width: the section's title says what it paints */
+    GrRectF r = { x, y, w, rh };
+    gr_segmented(ui, p, which ? KIND_OPAINT1 : KIND_OPAINT0, r, kWhat, 3, what, true);
+    gr_hit_tip_id(p, gr_id(which ? KIND_OPAINT1 : KIND_OPAINT0, 2), L"Gradient\nTwo to eight colours blended across the shape: linear, radial, around an angle, or diamond");
+    y += rh + gap;
+    if (what == 1) { snprintf(nm, 40, "%s.color", pre); lrow(v, ui, x, &y, w, l, nm, L"Colour", NULL); return y; }
+    if (what != 2) return y;
+    r = (GrRectF){ x, y, w, rh };
+    gr_segmented(ui, p, which ? KIND_OGRAD1 : KIND_OGRAD0, r, kGrad, 4, GR_CLAMP(pt->kind - GR_PAINT_LINEAR, 0, 3), true);
+    y += rh + gap;
+    /* The bar: the gradient as it is, its stops under it */
+    const int n = GR_CLAMP(pt->stops, 1, GR_STOPS);
+    int* sel = &v->stop_sel[which];
+    if (*sel >= n) *sel = n - 1;
+    if (*sel < 0) *sel = 0;
+    const float hw = gr_px(ui, 6.0f);
+    const GrRectF B = { roundf(x + hw), y, roundf(w - hw * 2.0f), gr_px(ui, 22.0f) };
+    v->r_gbar[which] = B;
+    checker(c, B, B.h * 0.5f);
+    /* each span between stops blended as the renderer blends it (premultiplied), so the bar is the truth */
+    gr_canvas_rect(c, (GrRectF){ B.x, B.y, fmaxf(0.0f, roundf(B.x + B.w * pt->stop[0].at) - B.x), B.h }, pt->stop[0].color, 0.0f);
+    for (int k = 0; k + 1 < n; ++k) {
+        const float x0 = roundf(B.x + B.w * pt->stop[k].at), x1 = roundf(B.x + B.w * pt->stop[k + 1].at);
+        if (x1 - x0 >= 0.5f) gr_canvas_gradient(c, (GrRectF){ x0, B.y, x1 - x0, B.h }, pt->stop[k].color, pt->stop[k + 1].color, 0.0f, GR_GRAD_ACROSS);
+    }
+    const float xe = roundf(B.x + B.w * pt->stop[n - 1].at);
+    gr_canvas_rect(c, (GrRectF){ xe, B.y, B.x + B.w - xe, B.h }, pt->stop[n - 1].color, 0.0f);
+    gr_canvas_frame(c, B, 0, 0.0f, line, GR_RGBA(0xFFFFFF, 0x30));
+    gr_hit_add(p, gr_id(KIND_OGBAR, (uint32_t)which), B, GR_CURSOR_CROSS);
+    gr_hit_tip(p, L"Gradient\nClick the bar to add a stop there, coloured as the gradient is; drag a stop to move it, or down off the bar to remove it");
+    y += B.h + gr_px(ui, 3.0f);
+    const float th = gr_px(ui, 14.0f);
+    for (int k = 0; k < n; ++k) {
+        const bool on = k == *sel, going = v->stop_drag == ((which << 8 | k) + 1) && v->stop_off;
+        const float sx = roundf(B.x + B.w * pt->stop[k].at);
+        const GrRectF hb = { sx - hw, y, hw * 2.0f, th };
+        gr_canvas_rect(c, (GrRectF){ sx - line * 0.5f, y - gr_px(ui, 3.0f), line, gr_px(ui, 3.0f) }, on ? GR_RGB(0xFFFFFF) : GR_C_TEXT_FAINT, 0.0f);
+        if (!going) checker(c, (GrRectF){ hb.x + line, hb.y + line, hb.w - line * 2.0f, hb.h - line * 2.0f }, hw * 0.5f);
+        gr_canvas_frame(c, hb, going ? GR_RGBA(0xFFFFFF, 0x10) : pt->stop[k].color, gr_px(ui, 3.0f), on ? line * 2.0f : line, on ? GR_RGB(0xFFFFFF) : GR_RGBA(0xFFFFFF, 0x60));
+        gr_hit_add(p, gr_id(KIND_OSTOPH, (uint32_t)(which << 8 | k)), (GrRectF){ hb.x - gr_px(ui, 2.0f), hb.y - gr_px(ui, 2.0f), hb.w + gr_px(ui, 4.0f), hb.h + gr_px(ui, 4.0f) }, GR_CURSOR_SIZEWE);
+        gr_hit_tip(p, going ? L"Let go to remove this stop" : L"A stop\nDrag along to move it, down off the bar to remove it; its colour and place are below");
+    }
+    y += th + gr_px(ui, 8.0f);
+    /* the stop selected: its colour and place; a stop removed, the gradient turned round */
+    snprintf(nm, 40, "%s.stop%d.color", pre, *sel + 1);
+    lrow(v, ui, x, &y, w, l, nm, L"Stop colour", NULL);
+    snprintf(nm, 40, "%s.stop%d.at", pre, *sel + 1);
+    lrow(v, ui, x, &y, w, l, nm, L"Stop place", NULL);
+    {
+        const float bw = gr_px(ui, 26.0f), bx = x + w - bw * 2.0f - gr_px(ui, 4.0f);
+        gr_icon_button(ui, p, gr_id(KIND_OSTOPACT, (uint32_t)(which << 4 | 0)), (GrRectF){ bx, y, bw, rh }, GR_ICON_SWAP, false);
+        gr_hit_tip(p, L"Reverse\nThe gradient turned end for end");
+        gr_icon_button(ui, p, gr_id(KIND_OSTOPACT, (uint32_t)(which << 4 | 1)), (GrRectF){ bx + bw + gr_px(ui, 4.0f), y, bw, rh }, GR_ICON_TRASH, false);
+        gr_hit_tip(p, n > 2 ? L"Remove the stop selected" : L"A gradient keeps two stops at least");
+        GrFont* fs = font(ui, 400, 10.0f);
+        wchar_t cnt[40];
+        swprintf(cnt, 40, L"%d of %d stops", n, GR_STOPS);
+        if (fs) gr_text(c, fs, x, roundf(y + rh * 0.5f + gr_font_cap(fs) * 0.5f), cnt, GR_C_TEXT_FAINT, bx - x);
+        y += rh + gap;
+    }
+    if (pt->kind == GR_PAINT_LINEAR || pt->kind == GR_PAINT_ANGULAR) { snprintf(nm, 40, "%s.angle", pre); lrow(v, ui, x, &y, w, l, nm, L"Angle", NULL); }
+    if (pt->kind != GR_PAINT_LINEAR) {
+        char a[40], b[40];
+        snprintf(a, 40, "%s.cx", pre);
+        snprintf(b, 40, "%s.cy", pre);
+        lpair(v, ui, x, &y, w, l, L"Centre", a, L"X", b, L"Y");
+    }
+    snprintf(nm, 40, "%s.scale", pre);
+    lrow(v, ui, x, &y, w, l, nm, L"Scale", NULL);
+    return y;
+}
+
+/* A layer's sections: what it is and where, then (an element's) shape, fill, stroke, text, effects, parameters */
+static float layer_sections(Props* v, GrUi* ui, GrRectF E, float x, float w, float y, GrLayer* l) {
+    GrPanel* p = &v->panel;
+    const float rh = gr_px(ui, GR_CONTROL_H), gap = gr_px(ui, 5.0f);
+    const bool element = l->kind != GR_LK_SOURCE, group = l->kind == GR_LK_GROUP;
+    wchar_t text[300];
+    if (section(v, ui, E.x, E.w, &y, PS_LAYER)) {
+        lrow(v, ui, x, &y, w, l, "name", L"Name", NULL);
+        if (!element) lrow(v, ui, x, &y, w, l, "source", L"Source", NULL);
+        lpair(v, ui, x, &y, w, l, L"Position", "x", L"X", "y", L"Y");
+        lpair(v, ui, x, &y, w, l, L"Size", "w", L"W", "h", L"H");
+        lrow(v, ui, x, &y, w, l, "rot", L"Rotation", NULL);
+        lrow(v, ui, x, &y, w, l, "opacity", L"Opacity", NULL);
+        lrow(v, ui, x, &y, w, l, "blend", L"Blend", NULL);
+        lrow(v, ui, x, &y, w, l, "visible", L"Shown", NULL);
+        lrow(v, ui, x, &y, w, l, "locked", L"Locked", NULL);
+        lrow(v, ui, x, &y, w, l, "clipped", L"Clip to below", NULL);
+        if (element) lrow(v, ui, x, &y, w, l, "blur", L"Blur", NULL);
+        y += gr_px(ui, 4.0f);
+    }
+    if (!element) {
+        /* a source's picture and sound, as layers always had */
+        if (section(v, ui, E.x, E.w, &y, PS_PICTURE)) {
+            lpair(v, ui, x, &y, w, l, L"Crop", "crop_l", L"L", "crop_r", L"R");
+            lpair(v, ui, x, &y, w, l, NULL, "crop_t", L"T", "crop_b", L"B");
+            lrow(v, ui, x, &y, w, l, "key_color", L"Key colour", NULL);
+            lrow(v, ui, x, &y, w, l, "key_tol", L"Key tolerance", NULL);
+            lrow(v, ui, x, &y, w, l, "in_ms", L"Fade in", NULL);
+            lrow(v, ui, x, &y, w, l, "out_ms", L"Fade out", NULL);
+            y += gr_px(ui, 4.0f);
+        }
+        if (section(v, ui, E.x, E.w, &y, PS_SOUND)) {
+            lrow(v, ui, x, &y, w, l, "gain_db", L"Gain", NULL);
+            lrow(v, ui, x, &y, w, l, "pan", L"Pan", NULL);
+            lrow(v, ui, x, &y, w, l, "mute", L"Mute", NULL);
+            lrow(v, ui, x, &y, w, l, "delay_ms", L"Delay", NULL);
+            lrow(v, ui, x, &y, w, l, "sync", L"Sync group", NULL);
+            y += gr_px(ui, 4.0f);
+        }
+        return y;
+    }
+    const bool shaped = l->kind == GR_LK_RECT || l->kind == GR_LK_POLYGON || l->kind == GR_LK_STAR || group;
+    if (shaped && section(v, ui, E.x, E.w, &y, PS_SHAPE)) {
+        if (l->kind == GR_LK_RECT || group) {
+            /* the corners: all at once, or each */
+            const GrRectF r = obj_row(ui, x, y, w, L"Corners");
+            const bool same = l->radius[0] == l->radius[1] && l->radius[1] == l->radius[2] && l->radius[2] == l->radius[3];
+            if (same) swprintf(text, 300, L"%g", l->radius[0]);
+            else swprintf(text, 300, L"%g  %g  %g  %g", l->radius[0], l->radius[1], l->radius[2], l->radius[3]);
+            obj_field(v, ui, gr_id(KIND_OCORNERS, 0), r, text, same, 0);
+            gr_hit_tip(p, L"Corner radius\nOne number rounds every corner (drag to change it); four (top left, top right, bottom right, bottom left) round each its own");
+            y += rh + gap;
+        }
+        if (l->kind == GR_LK_POLYGON) lrow(v, ui, x, &y, w, l, "sides", L"Sides", NULL);
+        if (l->kind == GR_LK_STAR) { lrow(v, ui, x, &y, w, l, "sides", L"Points", NULL); lrow(v, ui, x, &y, w, l, "inner", L"Inner radius", NULL); }
+        if (group) {
+            lrow(v, ui, x, &y, w, l, "clip", L"Clip content", NULL);
+            lrow(v, ui, x, &y, w, l, "repeat", L"Repeat", NULL);
+            if (l->repeat > 0 || gr_layer_bound(l, "repeat")) {
+                lpair(v, ui, x, &y, w, l, L"Each copy", "repeat.dx", L"X", "repeat.dy", L"Y");
+                note_wrap(ui, x, &y, w, L"Inside, {i} is the copy's number (from 0) and {n} how many. Bind Repeat to a parameter for a row per entry.", GR_C_TEXT_FAINT);
+            }
+        }
+        y += gr_px(ui, 4.0f);
+    }
+    if (section(v, ui, E.x, E.w, &y, PS_FILL)) { y = paint_editor(v, ui, x, y, w, l, 0); y += gr_px(ui, 4.0f); }
+    if (!group && section(v, ui, E.x, E.w, &y, PS_STROKE)) {
+        y = paint_editor(v, ui, x, y, w, l, 1);
+        if (l->stroke.paint.kind != GR_PAINT_NONE) {
+            static const wchar_t* const kAlign[] = { L"Inside", L"Centre", L"Outside" };
+            static const wchar_t* const kJoin[] = { L"Miter", L"Round", L"Bevel" };
+            static const wchar_t* const kCap[] = { L"Butt", L"Round", L"Square" };
+            lrow(v, ui, x, &y, w, l, "stroke.width", L"Width", NULL);
+            lrow(v, ui, x, &y, w, l, "stroke.align", L"Align", kAlign);
+            lrow(v, ui, x, &y, w, l, "stroke.join", L"Corners", kJoin);
+            if (l->stroke.join == GR_JOIN_MITER) lrow(v, ui, x, &y, w, l, "stroke.miter", L"Miter limit", NULL);
+            lrow(v, ui, x, &y, w, l, "stroke.cap", L"Ends", kCap);
+            lpair(v, ui, x, &y, w, l, L"Dash, gap", "stroke.dash", L"D", "stroke.gap", L"G");
+        }
+        y += gr_px(ui, 4.0f);
+    }
+    if (l->kind == GR_LK_TEXT && section(v, ui, E.x, E.w, &y, PS_TEXT)) {
+        static const wchar_t* const kAlign[] = { L"Left", L"Centre", L"Right" };
+        static const wchar_t* const kV[] = { L"Top", L"Middle", L"Bottom" };
+        static const wchar_t* const kFit[] = { L"As set", L"Shrink" };
+        lrow(v, ui, x, &y, w, l, "text", L"Text", NULL);
+        lrow(v, ui, x, &y, w, l, "text.font", L"Font", NULL);
+        lpair(v, ui, x, &y, w, l, L"Size, weight", "text.size", L"S", "text.weight", L"W");
+        lrow(v, ui, x, &y, w, l, "text.italic", L"Italic", NULL);
+        lrow(v, ui, x, &y, w, l, "text.upper", L"Capitals", NULL);
+        lrow(v, ui, x, &y, w, l, "text.align", L"Align", kAlign);
+        lrow(v, ui, x, &y, w, l, "text.valign", L"Vertical", kV);
+        lrow(v, ui, x, &y, w, l, "text.fit", L"Fit", kFit);
+        lrow(v, ui, x, &y, w, l, "text.line", L"Line height", NULL);
+        lrow(v, ui, x, &y, w, l, "text.tracking", L"Tracking", NULL);
+        y += gr_px(ui, 4.0f);
+    }
+    if (section(v, ui, E.x, E.w, &y, PS_EFFECTS)) {
+        static const char* const kFx[GR_FX_KINDS] = { "shadow", "inner_shadow", "glow", "inner_glow" };
+        static const wchar_t* const kFxName[GR_FX_KINDS] = { L"Drop shadow", L"Inner shadow", L"Outer glow", L"Inner glow" };
+        char nm[48];
+        for (int k = 0; k < GR_FX_KINDS; ++k) {
+            snprintf(nm, 48, "%s.on", kFx[k]);
+            lrow(v, ui, x, &y, w, l, nm, kFxName[k], NULL);
+            if (!l->fx[k].on) continue;
+            const float ix = x + gr_px(ui, 10.0f), iw = w - gr_px(ui, 10.0f);
+            snprintf(nm, 48, "%s.color", kFx[k]);    lrow(v, ui, ix, &y, iw, l, nm, L"Colour", NULL);
+            snprintf(nm, 48, "%s.opacity", kFx[k]);  lrow(v, ui, ix, &y, iw, l, nm, L"Opacity", NULL);
+            snprintf(nm, 48, "%s.blend", kFx[k]);    lrow(v, ui, ix, &y, iw, l, nm, L"Blend", NULL);
+            if (k == GR_FX_SHADOW || k == GR_FX_INNER_SHADOW) {
+                snprintf(nm, 48, "%s.angle", kFx[k]);    lrow(v, ui, ix, &y, iw, l, nm, L"Angle", NULL);
+                snprintf(nm, 48, "%s.distance", kFx[k]); lrow(v, ui, ix, &y, iw, l, nm, L"Distance", NULL);
+            }
+            snprintf(nm, 48, "%s.size", kFx[k]);     lrow(v, ui, ix, &y, iw, l, nm, L"Size", NULL);
+            snprintf(nm, 48, "%s.spread", kFx[k]);   lrow(v, ui, ix, &y, iw, l, nm, k == GR_FX_INNER_SHADOW || k == GR_FX_INNER_GLOW ? L"Choke" : L"Spread", NULL);
+        }
+        note_wrap(ui, x, &y, w, L"Each effect is made from the shape itself, never from another effect's result.", GR_C_TEXT_FAINT);
+    }
+    if (group && section(v, ui, E.x, E.w, &y, PS_LPARAMS)) {
+        /* a container's parameters: what its layers' expressions read ({name}), set live by tasks */
+        for (size_t i = 0; i < l->params.count; ++i) {
+            swprintf(text, 300, L"%ls = %ls", l->params.items[i].name, l->params.items[i].def);
+            obj_line(v, ui, x, y, w, gr_id(KIND_OLPARAM, (uint32_t)i), gr_id(KIND_ODEL, (uint32_t)(0x40000 | i)), text);
+            y += rh + gap;
+        }
+        if (v->ed_kind == ED_NEW_LPARAM) obj_field(v, ui, gr_id(KIND_OLPARAM, 0xFFFF), (GrRectF){ x, y, w, rh }, L"", false, 0);
+        else gr_button(ui, p, gr_id(KIND_OLPARAM, 0xFFFF), (GrRectF){ x, y, gr_button_width(ui, L"Parameter", GR_ICON_PLUS), rh }, L"Parameter", GR_ICON_PLUS, false, true);
+        gr_hit_tip(p, L"A parameter\nname = value. Layers inside read it as {name}: in a text, a colour mapped from an option ({team | home: #E33, else: #888}), a number, or as Repeat's count. Tasks change it live.");
+        y += rh + gap;
+        note_wrap(ui, x, &y, w, L"name = value \x00B7 tasks: set Scene/Group param.name value", GR_C_TEXT_FAINT);
+    }
+    if (section(v, ui, E.x, E.w, &y, PS_BINDS)) {
+        for (size_t i = 0; i < l->binds.count; ++i) {
+            swprintf(text, 300, L"%hs = %ls", l->binds.items[i].prop, l->binds.items[i].expr);
+            obj_line(v, ui, x, y, w, gr_id(KIND_OBIND, (uint32_t)i), gr_id(KIND_ODEL, (uint32_t)(0x80000 | i)), text);
+            y += rh + gap;
+        }
+        if (v->ed_kind == ED_NEW_BIND) obj_field(v, ui, gr_id(KIND_OBIND, 0xFFFF), (GrRectF){ x, y, w, rh }, L"", false, 0);
+        else gr_button(ui, p, gr_id(KIND_OBIND, 0xFFFF), (GrRectF){ x, y, gr_button_width(ui, L"Bind", GR_ICON_PLUS), rh }, L"Bind", GR_ICON_PLUS, false, true);
+        gr_hit_tip(p, L"Bind a property\nproperty = expression, such as  text = Goal for {team}!  or  fill.color = {team | home: #E33, away: #36F, else: #888}. Or click a property's name above.");
+        y += rh + gap;
+    }
+    return y;
 }
 
 static float draw_object(Props* v, GrUi* ui, GrRectF E) {
@@ -777,7 +1259,11 @@ static float draw_object(Props* v, GrUi* ui, GrRectF E) {
         void* o = obj_at(v, slot, &t);
         if (!o) continue;
         static const int kSec[GR_OBJ_TYPES] = { PS_SOURCE, PS_SCENE, PS_LAYER, PS_BANK, PS_TASK };
-        if (section(v, ui, E.x, E.w, &y, kSec[t])) {
+        if (t == GR_OBJ_LAYER) {
+            /* a layer: its own sections, an element's design ones among them */
+            y = layer_sections(v, ui, E, x, w, y, (GrLayer*)o);
+            if (((GrLayer*)o)->kind != GR_LK_SOURCE) break;      /* an element shows no source */
+        } else if (section(v, ui, E.x, E.w, &y, kSec[t])) {
             y = obj_props(v, ui, x, y, w, slot, t, o);
             y += gr_px(ui, 4.0f);
         }
@@ -914,7 +1400,7 @@ static void obj_commit(Props* v) {
             break;
         }
         case ED_ARGS: wcsncpy(v->args, t, GR_COUNT(v->args) - 1); break;
-        default: break;
+        default: design_commit(v, kind, id, t); break;
     }
     gr_panel_damage_all(&v->panel);
 }
@@ -937,19 +1423,391 @@ static void obj_run(Props* v) {
     gr_task_run(gr_studio(), tk->id, (const wchar_t* const*)args, n, gr_now());
 }
 
+/* ---- Design elements: input ------------------------------------------------------------------------ */
+
+static GrLayer* sel_layer(Props* v) {
+    GrObjType t;
+    void* o = obj_at(v, 0, &t);
+    return o && t == GR_OBJ_LAYER ? (GrLayer*)o : NULL;
+}
+
+/* A colour property set (through its text, so it is told and recorded like any other change) */
+static void set_color(Props* v, int slot, int prop, GrColor c) {
+    wchar_t text[16];
+    swprintf(text, 16, L"#%08X", c);
+    obj_set_text(v, slot, prop, text);
+}
+
+static void recent_push(Props* v, GrColor c) {
+    int k = 0;
+    while (k < v->nrecent && v->recent[k] != c) k++;
+    if (k == v->nrecent && v->nrecent < (int)GR_COUNT(v->recent)) v->nrecent++;
+    if (k >= v->nrecent) k = v->nrecent - 1;
+    memmove(&v->recent[1], &v->recent[0], sizeof(GrColor) * (size_t)k);
+    v->recent[0] = c;
+}
+
+/* The picker closed: the colour it ended at is one of the recent ones */
+static void pick_close(Props* v) {
+    if (v->pick_prop < 0) return;
+    GrObjType t;
+    void* o = obj_at(v, v->pick_slot, &t);
+    int n = 0;
+    const GrProp* ps = o ? gr_props(t, &n) : NULL;
+    if (o && v->pick_prop < n && ps[v->pick_prop].type == GR_P_COLOR) recent_push(v, color_of(o, &ps[v->pick_prop]));
+    v->pick_prop = -1;
+    v->pick_drag = 0;
+}
+
+static void pick_toggle(Props* v, int slot, int prop) {
+    const bool same = v->pick_slot == slot && v->pick_prop == prop;
+    pick_close(v);
+    if (same) return;
+    v->pick_slot = slot;
+    v->pick_prop = prop;
+    v->pick_was = 0x00ABCDEFu;               /* not a colour anyone has: worked out again */
+    v->pick_s = 1.0f;
+}
+
+/* The picker's square or strips at (x, y) */
+static void pick_at(Props* v, float x, float y) {
+    GrObjType t;
+    void* o = obj_at(v, v->pick_slot, &t);
+    int n = 0;
+    const GrProp* ps = o ? gr_props(t, &n) : NULL;
+    if (!o || v->pick_prop < 0 || v->pick_prop >= n) return;
+    const GrColor was = color_of(o, &ps[v->pick_prop]);
+    const uint8_t a = (uint8_t)(was >> 24);
+    GrColor c = was;
+    if (v->pick_drag == 1) {
+        const GrRectF S = v->r_pick[0];
+        v->pick_s = GR_CLAMP((x - S.x) / fmaxf(1.0f, S.w), 0.0f, 1.0f);
+        v->pick_v = GR_CLAMP(1.0f - (y - S.y) / fmaxf(1.0f, S.h), 0.0f, 1.0f);
+        c = gr_color_of_hsv(v->pick_h, v->pick_s, v->pick_v, a ? a : 0xFF);
+    } else if (v->pick_drag == 2) {
+        const GrRectF H = v->r_pick[1];
+        v->pick_h = GR_CLAMP((x - H.x) / fmaxf(1.0f, H.w), 0.0f, 0.9999f) * 360.0f;
+        c = gr_color_of_hsv(v->pick_h, v->pick_s, v->pick_v, a ? a : 0xFF);
+    } else if (v->pick_drag == 3) {
+        const GrRectF A = v->r_pick[2];
+        const float k = GR_CLAMP((x - A.x) / fmaxf(1.0f, A.w), 0.0f, 1.0f);
+        c = (was & 0x00FFFFFFu) | ((uint32_t)lroundf(k * 255.0f) << 24);
+    }
+    if (c == was) return;
+    v->pick_was = c;                          /* the HSV here is the truth: a grey keeps its hue */
+    set_color(v, v->pick_slot, v->pick_prop, c);
+}
+
+/* The stop being dragged along (or off) its bar */
+static void stop_at(Props* v, float x, float y) {
+    GrLayer* l = sel_layer(v);
+    if (!l || !v->stop_drag) return;
+    const int which = (v->stop_drag - 1) >> 8, k = (v->stop_drag - 1) & 0xFF;
+    GrPaint* pt = paint_of(l, which);
+    const GrRectF B = v->r_gbar[which];
+    const float reach = gr_px(&v->panel.ui, 36.0f);
+    const bool off = pt->stops > 2 && (y > B.y + B.h + reach || y < B.y - reach);
+    if (off != v->stop_off) { v->stop_off = off; gr_panel_damage_all(&v->panel); }
+    if (off) return;
+    const float t = GR_CLAMP((x - B.x) / fmaxf(1.0f, B.w), 0.0f, 1.0f);
+    if (fabsf(pt->stop[k].at - t) < 1e-4f) return;
+    const int nk = gr_paint_move_stop(pt, k, roundf(t * 1000.0f) / 1000.0f);
+    v->stop_drag = (which << 8 | nk) + 1;
+    v->stop_sel[which] = nk;
+    gr_prod_touch(gr_studio(), GR_OBJ_LAYER, l->id);
+}
+
+/* A press on a design control; true if it was one */
+static bool design_press(Props* v, uint32_t id, float x, float y, int clicks) {
+    const uint32_t kind = gr_id_kind(id), idx = gr_id_index(id);
+    GrProduction* P = gr_studio();
+    GrLayer* l = sel_layer(v);
+    int n = 0;
+    const GrProp* ps = gr_props(GR_OBJ_LAYER, &n);
+    if (kind == KIND_PICK && idx < 3) { v->pick_drag = (int)idx + 1; pick_at(v, x, y); return true; }
+    if (kind == KIND_PICK && idx == 3) {
+        GrObjType t;
+        void* o = obj_at(v, v->pick_slot, &t);
+        int m = 0;
+        const GrProp* qs = o ? gr_props(t, &m) : NULL;
+        wchar_t text[16];
+        if (o && v->pick_prop >= 0 && v->pick_prop < m) { gr_color_text(color_of(o, &qs[v->pick_prop]), text, 16); obj_edit(v, ED_PICK, id, text, x); }
+        return true;
+    }
+    if (kind == KIND_PICKREC) { if (idx < (uint32_t)v->nrecent && v->pick_prop >= 0) { v->pick_was = 0x00ABCDEFu; set_color(v, v->pick_slot, v->pick_prop, v->recent[idx]); } return true; }
+    if (kind == KIND_OLABEL) {
+        const int slot = (int)(idx >> 16), prop = (int)(idx & 0xFFFF);
+        if (slot != 0 || !l || prop >= n) return true;
+        /* the name of a layer's property: its expression, in its field */
+        const wchar_t* b = gr_layer_bound(l, ps[prop].name);
+        obj_edit(v, ED_BIND, gr_id(KIND_OBJ0, (uint32_t)prop), b && b[0] ? b : L"{}", x);
+        if (!(b && b[0])) { v->ed.caret = 1; v->ed.anchor = 1; }
+        return true;
+    }
+    if (kind == KIND_OBJ0 || kind == KIND_OBJ1) {
+        const int slot = (int)(kind - KIND_OBJ0);
+        GrObjType t;
+        void* o = obj_at(v, slot, &t);
+        int m = 0;
+        const GrProp* qs = o ? gr_props(t, &m) : NULL;
+        if (!o || (int)idx >= m) return false;
+        const GrProp* pr = &qs[idx];
+        const wchar_t* b = slot == 0 && l ? gr_layer_bound(l, pr->name) : NULL;
+        if (b && b[0]) { obj_edit(v, ED_BIND, id, b, x); return true; }
+        if (pr->type == GR_P_COLOR) { pick_toggle(v, slot, (int)idx); return true; }
+        return false;
+    }
+    if (!l) return false;
+    if (kind == KIND_OPAINT0 || kind == KIND_OPAINT1) {
+        GrPaint* pt = paint_of(l, kind == KIND_OPAINT1);
+        const GrPaintKind k = idx == 0 ? GR_PAINT_NONE : idx == 1 ? GR_PAINT_SOLID : pt->kind >= GR_PAINT_LINEAR ? (GrPaintKind)pt->kind : GR_PAINT_LINEAR;
+        if (kind == KIND_OPAINT1 && k != GR_PAINT_NONE && l->stroke.width <= 0.0f) l->stroke.width = 4.0f;   /* a stroke turned on is seen */
+        gr_paint_kind(pt, k);
+        gr_prod_touch(P, GR_OBJ_LAYER, l->id);
+        return true;
+    }
+    if (kind == KIND_OGRAD0 || kind == KIND_OGRAD1) {
+        gr_paint_kind(paint_of(l, kind == KIND_OGRAD1), (GrPaintKind)(GR_PAINT_LINEAR + GR_MIN(idx, 3u)));
+        gr_prod_touch(P, GR_OBJ_LAYER, l->id);
+        return true;
+    }
+    if (kind == KIND_OGBAR && idx < 2) {
+        GrPaint* pt = paint_of(l, (int)idx);
+        const GrRectF B = v->r_gbar[idx];
+        const int k = gr_paint_add_stop(pt, roundf(GR_CLAMP((x - B.x) / fmaxf(1.0f, B.w), 0.0f, 1.0f) * 1000.0f) / 1000.0f);
+        if (k < 0) { swprintf(P->error, 160, L"A gradient has %d stops at most", GR_STOPS); return true; }
+        v->stop_sel[idx] = k;
+        v->stop_drag = ((int)idx << 8 | k) + 1;
+        v->stop_off = false;
+        gr_prod_touch(P, GR_OBJ_LAYER, l->id);
+        return true;
+    }
+    if (kind == KIND_OSTOPH) {
+        const int which = (int)(idx >> 8) & 1, k = (int)(idx & 0xFF);
+        v->stop_sel[which] = k;
+        v->stop_drag = (which << 8 | k) + 1;
+        v->stop_off = false;
+        /* the stop's colour picker follows the selection, if one is open on this paint */
+        char nm[40];
+        snprintf(nm, 40, "%s.stop%d.color", which ? "stroke" : "fill", k + 1);
+        char pre[16];
+        snprintf(pre, 16, "%s.stop", which ? "stroke" : "fill");
+        if (v->pick_prop >= 0 && v->pick_slot == 0 && v->pick_prop < n && !strncmp(ps[v->pick_prop].name, pre, strlen(pre)) && strstr(ps[v->pick_prop].name, ".color")) { pick_close(v); pick_toggle(v, 0, lp_index(nm)); }
+        gr_panel_damage_all(&v->panel);
+        return true;
+    }
+    if (kind == KIND_OCORNERS) {
+        const bool same = l->radius[0] == l->radius[1] && l->radius[1] == l->radius[2] && l->radius[2] == l->radius[3];
+        if (same && clicks < 2) { v->odrag = id; v->odrag_x = x; v->odrag_from = l->radius[0]; v->odrag_moved = false; return true; }
+        wchar_t text[80];
+        swprintf(text, 80, L"%g %g %g %g", l->radius[0], l->radius[1], l->radius[2], l->radius[3]);
+        obj_edit(v, ED_CORNERS, id, text, x);
+        return true;
+    }
+    if (kind == KIND_OLPARAM) {
+        if (idx < l->params.count) {
+            wchar_t text[160];
+            swprintf(text, 160, L"%ls = %ls", l->params.items[idx].name, l->params.items[idx].def);
+            obj_edit(v, ED_LPARAM, id, text, x);
+        }
+        return true;                                        /* the button: on release */
+    }
+    if (kind == KIND_OBIND) {
+        if (idx < l->binds.count) {
+            wchar_t text[200];
+            swprintf(text, 200, L"%hs = %ls", l->binds.items[idx].prop, l->binds.items[idx].expr);
+            obj_edit(v, ED_NEW_BIND, id, text, x);
+        }
+        return true;
+    }
+    if (kind == KIND_OSTOPACT) return true;                 /* on release */
+    return false;
+}
+
+static void corners_set(Props* v, GrLayer* l, const float r[4]) {
+    static const char* const k[4] = { "radius.tl", "radius.tr", "radius.br", "radius.bl" };
+    for (int i = 0; i < 4; ++i) {
+        const int p = lp_index(k[i]);
+        if (p >= 0 && l->radius[i] != r[i]) obj_set_num(v, 0, p, r[i]);
+    }
+}
+
+/* A release on a design control; true if it was one */
+static bool design_release(Props* v, uint32_t id, bool inside) {
+    const uint32_t kind = gr_id_kind(id), idx = gr_id_index(id);
+    GrProduction* P = gr_studio();
+    GrLayer* l = sel_layer(v);
+    if (v->pick_drag) { v->pick_drag = 0; return true; }
+    if (v->stop_drag) {
+        const int which = (v->stop_drag - 1) >> 8, k = (v->stop_drag - 1) & 0xFF;
+        if (l && v->stop_off && gr_paint_remove_stop(paint_of(l, which), k)) {
+            v->stop_sel[which] = GR_MAX(0, k - 1);
+            gr_prod_touch(P, GR_OBJ_LAYER, l->id);
+        }
+        v->stop_drag = 0;
+        v->stop_off = false;
+        gr_panel_damage_all(&v->panel);
+        return true;
+    }
+    if (v->odrag && gr_id_kind(v->odrag) == KIND_OCORNERS && id == v->odrag) {
+        v->odrag = 0;
+        if (!v->odrag_moved && inside && l) {
+            wchar_t text[80];
+            swprintf(text, 80, L"%g", l->radius[0]);
+            obj_edit(v, ED_CORNERS, id, text, 0.0f);
+        }
+        return true;
+    }
+    if (!inside || !l) return false;
+    if (kind == KIND_OSTOPACT) {
+        GrPaint* pt = paint_of(l, (int)(idx >> 4) & 1);
+        const int n = GR_CLAMP(pt->stops, 1, GR_STOPS);
+        if ((idx & 15) == 0) {
+            /* turned end for end */
+            GrStop s[GR_STOPS];
+            for (int i = 0; i < n; ++i) s[i] = (GrStop){ 1.0f - pt->stop[n - 1 - i].at, pt->stop[n - 1 - i].color };
+            memcpy(pt->stop, s, sizeof(GrStop) * (size_t)n);
+            int* sel = &v->stop_sel[(idx >> 4) & 1];
+            *sel = n - 1 - *sel;
+        } else {
+            int* sel = &v->stop_sel[(idx >> 4) & 1];
+            if (!gr_paint_remove_stop(pt, *sel)) { swprintf(P->error, 160, L"A gradient keeps two stops at least"); return true; }
+            *sel = GR_MAX(0, *sel - 1);
+        }
+        gr_prod_touch(P, GR_OBJ_LAYER, l->id);
+        return true;
+    }
+    if (kind == KIND_OLPARAM && idx == 0xFFFF) { obj_edit(v, ED_NEW_LPARAM, id, L"name = value", 0.0f); return true; }
+    if (kind == KIND_OBIND && idx == 0xFFFF) { obj_edit(v, ED_NEW_BIND, id, L"text = {name}", 0.0f); return true; }
+    if (kind == KIND_ODEL && (idx & 0x40000)) {
+        const size_t i = idx & 0xFFFF;
+        if (i < l->params.count) { wchar_t nm[32]; wcscpy(nm, l->params.items[i].name); gr_param_remove(P, GR_OBJ_LAYER, l->id, &l->params, nm); }
+        return true;
+    }
+    if (kind == KIND_ODEL && (idx & 0x80000)) {
+        const size_t i = idx & 0xFFFF;
+        if (i < l->binds.count) { char pr[32]; strcpy(pr, l->binds.items[i].prop); gr_layer_bind(P, l, pr, NULL); }
+        return true;
+    }
+    return false;
+}
+
+/* A design control dragged; true if it was one */
+static bool design_drag(Props* v, uint32_t id, float x, float y) {
+    if (v->pick_drag) { pick_at(v, x, y); return true; }
+    if (v->stop_drag) { stop_at(v, x, y); return true; }
+    if (v->odrag && gr_id_kind(v->odrag) == KIND_OCORNERS && id == v->odrag) {
+        GrLayer* l = sel_layer(v);
+        const float d = (x - v->odrag_x) / gr_px(&v->panel.ui, 1.0f);
+        if (!l || (!v->odrag_moved && fabsf(d) < 3.0f)) return true;
+        v->odrag_moved = true;
+        const double k = GetKeyState(VK_SHIFT) < 0 ? 0.1 : GetKeyState(VK_CONTROL) < 0 ? 10.0 : 1.0;
+        const float r = (float)fmax(0.0, round((v->odrag_from + d * k) * 10.0) / 10.0);
+        const float all[4] = { r, r, r, r };
+        corners_set(v, l, all);
+        return true;
+    }
+    return false;
+}
+
+/* What a text typed into a design control does; true if it was one */
+static bool design_commit(Props* v, int kind, uint32_t id, const wchar_t* t) {
+    GrProduction* P = gr_studio();
+    GrLayer* l = sel_layer(v);
+    switch (kind) {
+        case ED_PICK: {
+            GrColor c;
+            if (!gr_color_parse(t, &c)) { swprintf(P->error, 160, L"Not a colour: %.30ls (#RRGGBB, #AARRGGBB or #RGB)", t); return true; }
+            if (v->pick_prop >= 0) { v->pick_was = 0x00ABCDEFu; set_color(v, v->pick_slot, v->pick_prop, c); }
+            return true;
+        }
+        case ED_BIND: {
+            if (!l) return true;
+            int n = 0;
+            const GrProp* ps = gr_props(GR_OBJ_LAYER, &n);
+            const uint32_t prop = gr_id_index(id);
+            if ((int)prop >= n) return true;
+            wchar_t ex[120];
+            /* a value with no braces is one expression */
+            if (t[0] && !wcschr(t, L'{')) swprintf(ex, 120, L"{%ls}", t);
+            else wcsncpy(ex, t, 119), ex[119] = 0;
+            if (!wcscmp(ex, L"{}")) ex[0] = 0;
+            gr_layer_bind(P, l, ps[prop].name, ex);
+            return true;
+        }
+        case ED_NEW_BIND: {
+            if (!l) return true;
+            const wchar_t* eq = wcschr(t, L'=');
+            if (!eq) { swprintf(P->error, 160, L"A binding is property = expression"); return true; }
+            char prop[32];
+            int n = 0;
+            for (const wchar_t* c = t; c < eq && n < 31; ++c) if (*c != L' ') prop[n++] = (char)(*c < 128 ? *c : '_');
+            prop[n] = 0;
+            const wchar_t* ex = eq + 1;
+            while (*ex == L' ') ex++;
+            const uint32_t idx = gr_id_index(id);
+            /* an existing one renamed: the old name unbound */
+            if (idx < l->binds.count && strcmp(l->binds.items[idx].prop, prop)) { char old[32]; strcpy(old, l->binds.items[idx].prop); gr_layer_bind(P, l, old, NULL); }
+            if (lp_index(prop) < 0) { swprintf(P->error, 160, L"No property is called %hs", prop); return true; }
+            wchar_t e2[120];
+            if (ex[0] && !wcschr(ex, L'{')) swprintf(e2, 120, L"{%ls}", ex);
+            else wcsncpy(e2, ex, 119), e2[119] = 0;
+            gr_layer_bind(P, l, prop, e2);
+            return true;
+        }
+        case ED_LPARAM: case ED_NEW_LPARAM: {
+            if (!l) return true;
+            const wchar_t* s = t;
+            while (*s == L' ' || *s == L'$' || *s == L'{') s++;
+            const wchar_t* eq = wcschr(s, L'=');
+            wchar_t name[32];
+            int n = 0;
+            for (const wchar_t* c = s; *c && c != eq && n < 31; ++c) if (*c != L' ' && *c != L'}') name[n++] = *c;
+            name[n] = 0;
+            if (!n) return true;
+            const wchar_t* val = eq ? eq + 1 : L"";
+            while (*val == L' ') val++;
+            const uint32_t idx = gr_id_index(id);
+            if (kind == ED_LPARAM && idx < l->params.count && wcscmp(l->params.items[idx].name, name)) {
+                wchar_t old[32];
+                wcscpy(old, l->params.items[idx].name);
+                gr_param_remove(P, GR_OBJ_LAYER, l->id, &l->params, old);
+            }
+            gr_param_set(P, GR_OBJ_LAYER, l->id, &l->params, name, val);
+            return true;
+        }
+        case ED_CORNERS: {
+            if (!l) return true;
+            float r[4];
+            const int got = swscanf(t, L"%f %f %f %f", &r[0], &r[1], &r[2], &r[3]);
+            if (got == 1) r[1] = r[2] = r[3] = r[0];
+            else if (got != 4) { swprintf(P->error, 160, L"Corners: one number for all, or four (top left, top right, bottom right, bottom left)"); return true; }
+            for (int i = 0; i < 4; ++i) r[i] = fmaxf(0.0f, r[i]);
+            corners_set(v, l, r);
+            return true;
+        }
+        default: return false;
+    }
+}
+
 /* A press on the object editor; true if it was one of its controls */
-static bool obj_press(Props* v, uint32_t id, float x, int clicks) {
+static bool obj_press(Props* v, uint32_t id, float x, float y, int clicks) {
     const uint32_t kind = gr_id_kind(id), idx = gr_id_index(id);
     GrProduction* P = gr_studio();
     GrObjType t;
     if (v->ed_kind >= 0 && id == v->ed_id) { gr_textbox_click(&v->ed, &v->panel.ui, v->r_ed, x, false, clicks); gr_panel_damage(&v->panel, v->r_ed); return true; }
     obj_commit(v);
-    if (kind >= KIND_OSEG && kind < KIND_OSEG + 2u * OBJ_PROPS) {
-        /* a segmented choice: kind encodes which property, the index which value */
-        const int slot = (int)((kind - KIND_OSEG) / OBJ_PROPS), prop = (int)((kind - KIND_OSEG) % OBJ_PROPS);
-        obj_set_num(v, slot, prop, (double)idx);
+    if (kind >= KIND_OSEG && (int)(kind - KIND_OSEG) < v->nsegs) {
+        /* a segmented choice: which property it was drawn for this frame, and the index which value */
+        const uint16_t s = v->segs[kind - KIND_OSEG];
+        obj_set_num(v, s >> 12, s & 0xFFF, (double)idx);
         return true;
     }
+    /* a press on anything but the picker, a stop or a field closes the colour picker */
+    if (v->pick_prop >= 0 && kind != KIND_PICK && kind != KIND_PICKREC && kind != KIND_OSTOPH && kind != KIND_OBJ0 && kind != KIND_OBJ1) { pick_close(v); gr_panel_damage_all(&v->panel); }
+    if (design_press(v, id, x, y, clicks)) { gr_panel_damage_all(&v->panel); return true; }
+    /* a press anywhere else closes the colour picker */
+    if (v->pick_prop >= 0 && kind != KIND_PICK && kind != KIND_PICKREC) { pick_close(v); gr_panel_damage_all(&v->panel); }
     if (kind == KIND_OBJ0 || kind == KIND_OBJ1) {
         const int slot = (int)(kind - KIND_OBJ0);
         void* o = obj_at(v, slot, &t);
@@ -995,6 +1853,7 @@ static bool obj_press(Props* v, uint32_t id, float x, int clicks) {
 static void obj_release(Props* v, uint32_t id, bool inside) {
     GrObjType t;
     GrProduction* P = gr_studio();
+    if (design_release(v, id, inside)) { gr_panel_damage_all(&v->panel); return; }
     if (v->odrag && id == v->odrag) {
         /* A click without a drag: typed instead */
         const uint32_t d = v->odrag;
@@ -1034,8 +1893,9 @@ static void obj_release(Props* v, uint32_t id, bool inside) {
 }
 
 /* Scrubbing a number: a pixel a step, Shift a tenth of it, Ctrl ten */
-static bool obj_drag(Props* v, uint32_t id, float x) {
+static bool obj_drag(Props* v, uint32_t id, float x, float y) {
     if (v->ed_kind >= 0 && id == v->ed_id) { gr_textbox_drag(&v->ed, &v->panel.ui, v->r_ed, x); gr_panel_damage(&v->panel, v->r_ed); return true; }
+    if (design_drag(v, id, x, y)) { gr_panel_damage_all(&v->panel); return true; }
     if (!v->odrag || id != v->odrag) return false;
     GrObjType t;
     const int slot = (int)(gr_id_kind(id) - KIND_OBJ0), prop = (int)gr_id_index(id);
@@ -1084,6 +1944,7 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     Props* v = props_of(p);
     GrCanvas* c = ui->canvas;
     resolve(v);
+    v->nsegs = 0;
     const float pad = gr_px(ui, GR_PAD);
     GrFont* tf = font(ui, 600, 13.0f);
     GrFont* small = font(ui, 400, 10.5f);
@@ -1099,14 +1960,21 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
         wchar_t sub[160];
         GrObjType st;
         const GrSource* src = ot == GR_OBJ_LAYER ? (const GrSource*)obj_at(v, 1, &st) : ot == GR_OBJ_SOURCE ? (const GrSource*)obj : NULL;
-        if (ot == GR_OBJ_LAYER) {
+        const GrLayer* lay = ot == GR_OBJ_LAYER ? (const GrLayer*)obj : NULL;
+        if (lay && lay->kind != GR_LK_SOURCE) {
+            const GrScene* sc = gr_scene_get(gr_studio(), v->sel.scene);
+            const GrScene* live = sc && sc->draft_of ? gr_scene_get(gr_studio(), sc->draft_of) : sc;
+            swprintf(sub, 160, L"%ls in %ls%ls", gr_layer_kind_labels[GR_CLAMP(lay->kind, 0, GR_LK_KINDS - 1)], live ? live->name : L"?", sc && sc->draft_of ? L" \x00B7 preparing" : L"");
+        } else if (ot == GR_OBJ_LAYER) {
             const GrScene* sc = gr_scene_get(gr_studio(), v->sel.scene);
             swprintf(sub, 160, L"Layer of %ls \x00B7 shows %ls", sc ? sc->name : L"?", src ? src->name : L"nothing");
         } else if (src) swprintf(sub, 160, L"Source \x00B7 %hs%ls", gr_src_kind_names[src->kind], src->kind == GR_SRC_DEVICE && !src->res ? (src->using_spare ? L" \x00B7 on its spare" : L" \x00B7 missing") : L"");
         else if (ot == GR_OBJ_SCENE) { const GrScene* sc = (const GrScene*)obj; swprintf(sub, 160, L"Scene \x00B7 %d \x00D7 %d \x00B7 %zu layer%ls", sc->w, sc->h, sc->layers.count, sc->layers.count == 1 ? L"" : L"s"); }
         else if (ot == GR_OBJ_TASK) { const GrTask* tk = (const GrTask*)obj; swprintf(sub, 160, L"Task \x00B7 %zu step%ls%ls", tk->steps.count, tk->steps.count == 1 ? L"" : L"s", gr_studio_recording() == tk->id ? L" \x00B7 recording" : L""); }
         else swprintf(sub, 160, L"%ls", kWhat[ot]);
-        const GrIconId icon = ot == GR_OBJ_TASK ? GR_ICON_PLAY : ot == GR_OBJ_SCENE ? GR_ICON_MONITOR : src && src->kind == GR_SRC_DEVICE ? GR_ICON_CAMERA : src && src->kind == GR_SRC_FILE ? GR_ICON_FILE_VIDEO : GR_ICON_WINDOW;
+        static const GrIconId kKindIcon[GR_LK_KINDS] = { GR_ICON_WINDOW, GR_ICON_RECT, GR_ICON_ELLIPSE, GR_ICON_POLYGON, GR_ICON_STAR, GR_ICON_POLYGON, GR_ICON_TEXT, GR_ICON_GROUP };
+        const GrIconId icon = lay && lay->kind != GR_LK_SOURCE ? kKindIcon[GR_CLAMP(lay->kind, 0, GR_LK_KINDS - 1)] :
+                              ot == GR_OBJ_TASK ? GR_ICON_PLAY : ot == GR_OBJ_SCENE ? GR_ICON_MONITOR : src && src->kind == GR_SRC_DEVICE ? GR_ICON_CAMERA : src && src->kind == GR_SRC_FILE ? GR_ICON_FILE_VIDEO : GR_ICON_WINDOW;
         const float is = gr_px(ui, 28.0f);
         gr_canvas_rect(c, (GrRectF){ body.x + pad, body.y + (hh - is) * 0.5f, is, is }, GR_C_FIELD, gr_px(ui, 6.0f));
         gr_draw_icon(ui, icon, (GrRectF){ body.x + pad, body.y + (hh - is) * 0.5f, is, is }, 12.0f, GR_C_ACCENT_HI);
@@ -1205,7 +2073,7 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
     if (id != HIT_NAME && v->naming) commit_name(v);
     if (id != HIT_APP && v->adding) { v->adding = false; gr_panel_damage(p, v->r_app); }
     if (gr_id_kind(id) == KIND_FOLD) { obj_commit(v); fold(v, (int)gr_id_index(id)); return; }
-    if (v->sel.kind == GR_SEL_OBJECT && id != HIT_SCROLL) { obj_press(v, id, x, clicks); return; }
+    if (v->sel.kind == GR_SEL_OBJECT && id != HIT_SCROLL) { obj_press(v, id, x, y, clicks); return; }
     if (id == HIT_SCROLL) { gr_scroll_press(&v->scroll, &p->ui, v->view, y); gr_panel_damage(p, v->view); return; }
     if (v->bus < 0) return;
     GrBusConfig cfg = v->info.cfg;
@@ -1258,7 +2126,7 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
 
 static void drag(GrPanel* p, uint32_t id, float x, float y) {
     Props* v = props_of(p);
-    if (v->sel.kind == GR_SEL_OBJECT && obj_drag(v, id, x)) return;
+    if (v->sel.kind == GR_SEL_OBJECT && obj_drag(v, id, x, y)) return;
     if (id == HIT_NAME) { gr_textbox_drag(&v->name, &p->ui, v->r_name, x); gr_panel_damage(p, v->r_name); }
     else if (id == HIT_APP) { gr_textbox_drag(&v->app, &p->ui, v->r_app, x); gr_panel_damage(p, v->r_app); }
     else if (id == HIT_SCROLL && gr_scroll_drag(&v->scroll, &p->ui, v->view, y)) gr_panel_damage(p, v->view);
@@ -1336,6 +2204,7 @@ static void visible(GrPanel* p, bool on) { Props* v = props_of(p); watch(v, on &
 GrPanel* gr_props_panel_create(void) {
     Props* v = (Props*)calloc(1, sizeof *v);
     if (!v) return NULL;
+    v->pick_prop = -1;
     v->bus = -1;
     v->seq = UINT32_MAX;
     char k[48];

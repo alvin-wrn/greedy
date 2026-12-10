@@ -6,6 +6,7 @@
 #include "scene/gr_gradeedit.h"
 #include "scene/gr_expr.h"
 #include "scene/gr_arrange.h"
+#include "scene/gr_paint.h"
 #include "scene/gr_layout.h"
 #include "scene/gr_taskedit.h"
 #include "media/gr_colorscope.h"
@@ -1111,12 +1112,63 @@ static void arrange(void) {
     gr_drawlist_free(&L);
     gr_prod_free(&P);
 }
+static void paint(void) {
+    printf("Colours and paints:\n");
+    float h = -1, s, v;
+    gr_color_hsv(0xFFFF0000u, &h, &s, &v);
+    CHECK(fabsf(h) < 1e-3f && fabsf(s - 1) < 1e-3f && fabsf(v - 1) < 1e-3f, "red is hue 0, full");
+    bool round_trip = true;
+    for (uint32_t c = 0; c < 0x1000000u && round_trip; c += 0x010307u) {
+        float hh = 0, ss, vv;
+        gr_color_hsv(0xFF000000u | c, &hh, &ss, &vv);
+        round_trip = gr_color_of_hsv(hh, ss, vv, 0xFF) == (0xFF000000u | c);
+    }
+    CHECK(round_trip, "every colour through HSV and back, exactly");
+    h = 123.0f;
+    gr_color_hsv(0xFF808080u, &h, &s, &v);
+    CHECK(h == 123.0f && s == 0.0f, "a grey keeps the hue it had");
+    GrColor c = 0;
+    CHECK(gr_color_parse(L"#8A69F8", &c) && c == 0xFF8A69F8u && gr_color_parse(L"80ff0000", &c) && c == 0x80FF0000u && gr_color_parse(L" #fff ", &c) && c == 0xFFFFFFFFu,
+          "colours read as text: six, eight and three digits");
+    CHECK(!gr_color_parse(L"#12345", &c) && !gr_color_parse(L"blue", &c) && !gr_color_parse(L"#123456789", &c), "nor anything else");
+    wchar_t txt[16];
+    gr_color_text(0xFF8A69F8u, txt, 16);
+    bool ok = !wcscmp(txt, L"#8A69F8");
+    gr_color_text(0x408A69F8u, txt, 16);
+    CHECK(ok && !wcscmp(txt, L"#408A69F8"), "and written back");
+    GrPaint p;
+    memset(&p, 0, sizeof p);
+    p.kind = GR_PAINT_SOLID;
+    p.color = 0xFF204080u;
+    gr_paint_kind(&p, GR_PAINT_LINEAR);
+    CHECK(p.stops == 2 && p.stop[0].color == 0xFF204080u && p.stop[1].at == 1.0f && p.stop[1].color != p.stop[0].color && p.scale == 1.0f,
+          "a solid colour made a gradient: from it to a lighter one");
+    p.stop[0] = (GrStop){ 0.0f, 0xFF000000u };
+    p.stop[1] = (GrStop){ 1.0f, 0xFFFFFFFFu };
+    CHECK(gr_paint_at(&p, 0.5f) == 0xFF808080u && gr_paint_at(&p, -1.0f) == 0xFF000000u && gr_paint_at(&p, 2.0f) == 0xFFFFFFFFu, "the colour along it, held at the ends");
+    p.stop[1].color = 0x00FF0000u;
+    CHECK((gr_paint_at(&p, 0.5f) & 0xFFFFFFu) == 0x000000u && (gr_paint_at(&p, 0.5f) >> 24) == 0x80, "fading to clear mixes premultiplied: no red creeps in");
+    p.stop[1].color = 0xFFFFFFFFu;
+    int i = gr_paint_add_stop(&p, 0.25f);
+    CHECK(i == 1 && p.stops == 3 && p.stop[1].at == 0.25f && p.stop[1].color == 0xFF404040u, "a stop added in between, as coloured as the gradient was there");
+    i = gr_paint_move_stop(&p, 1, 0.9f);
+    CHECK(i == 1 && p.stop[1].at == 0.9f, "moved, still in order");
+    i = gr_paint_move_stop(&p, 0, 0.95f);
+    CHECK(i == 1 && p.stop[0].at == 0.9f && p.stop[1].at == 0.95f && p.stop[1].color == 0xFF000000u, "moved past another: they swap places");
+    CHECK(gr_paint_remove_stop(&p, 0) && p.stops == 2 && !gr_paint_remove_stop(&p, 0), "a stop taken away, never below two");
+    for (int k = 0; k < 10; ++k) gr_paint_add_stop(&p, 0.1f * (float)k);
+    CHECK(p.stops == GR_STOPS && gr_paint_add_stop(&p, 0.5f) == -1, "no more than eight");
+    gr_paint_kind(&p, GR_PAINT_SOLID);
+    CHECK(p.kind == GR_PAINT_SOLID && p.color == p.stop[0].color, "back to solid: the first stop's colour");
+}
+
 int main(void) {
     gr_clock_init();
     expressions();
     design();
     preparation();
     arrange();
+    paint();
     hdr_math();
     timelines();
     layouts();
