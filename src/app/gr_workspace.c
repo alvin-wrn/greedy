@@ -1309,6 +1309,39 @@ void gr_ws_set_motion(GrWorkspace* ws, bool reduced) {
     for (size_t k = 0; k < ws->floats.count; ++k) gr_panelwin_set_motion(&ws->floats.items[k]->win, reduced);
 }
 
+bool gr_ws_to_screen(GrWorkspace* ws, const GrPanel* p, float x, float y, POINT* out) {
+    const GrWsGroup* G = group_of(ws, p, NULL);
+    if (!G) return false;
+    *out = (POINT){ (LONG)x, (LONG)y };
+    return ClientToScreen(floating(G) ? G->win.hwnd : ws->host.hwnd, out) != 0;
+}
+
+/* The panel of group G at a point of its window's client area */
+static GrPanel* body_at(GrWsGroup* G, HWND h, POINT s, float* x, float* y) {
+    ScreenToClient(h, &s);
+    *x = (float)s.x;
+    *y = (float)s.y;
+    return gr_rectf_has(G->g.dock.body, *x, *y) ? gr_group_panel(&G->g) : NULL;
+}
+
+GrPanel* gr_ws_panel_at(GrWorkspace* ws, POINT s, float* x, float* y) {
+    HWND at = WindowFromPoint(s);
+    for (size_t k = 0; k < ws->floats.count; ++k) if (ws->floats.items[k]->win.hwnd == at) return body_at(ws->floats.items[k], at, s, x, y);
+    if (at != ws->host.hwnd) {
+        if (!g_framestat_on) return NULL;
+        /* Being measured, under other windows: whichever of ours holds the point */
+        for (size_t k = 0; k < ws->floats.count; ++k) {
+            RECT r;
+            if (GetWindowRect(ws->floats.items[k]->win.hwnd, &r) && PtInRect(&r, s)) return body_at(ws->floats.items[k], ws->floats.items[k]->win.hwnd, s, x, y);
+        }
+    }
+    POINT c = s;
+    ScreenToClient(ws->host.hwnd, &c);
+    GrDockHit hit;
+    GrWsGroup* G = docked_at(ws, (float)c.x, (float)c.y, &hit, NULL);
+    return G ? body_at(G, ws->host.hwnd, s, x, y) : NULL;
+}
+
 bool gr_ws_owns(const GrWorkspace* ws, HWND h) {
     for (size_t k = 0; k < ws->floats.count; ++k) if (ws->floats.items[k]->win.hwnd == h) return true;
     return false;

@@ -1,5 +1,6 @@
 #include "media/gr_preview.h"
 #include "ui/gr_media_panel.h"
+#include "ui/gr_dnd.h"
 #include "base/gr_select.h"
 #include "base/gr_events.h"
 #include "base/gr_settings.h"
@@ -40,6 +41,7 @@ typedef struct View {
     int            range_which;
     uint32_t       sel;
     GrScroll       scroll;
+    float          px, py;                   /* the press */
     GrRectF        r_search, r_range, list;
     float          row_h;
 } View;
@@ -488,6 +490,8 @@ static void toggle(View* v, uint32_t node) {
 static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool shift, bool ctrl) {
     (void)ctrl;
     View* v = view_of(p);
+    v->px = x;
+    v->py = y;
     const bool was_typing = v->typing;
     v->typing = id == HIT_SEARCH;
     if (was_typing != v->typing) gr_panel_damage(p, v->r_search);
@@ -560,12 +564,29 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
 }
 
 static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
-    (void)x; (void)y;
+    if (gr_dnd_end(p, x, y)) return;
     if (id == HIT_ADD && inside) pick_folder(view_of(p));
 }
 
 static void drag(GrPanel* p, uint32_t id, float x, float y) {
     View* v = view_of(p);
+    if (gr_id_kind(id) == KIND_ROW) {
+        /* A file dragged out: into a scene, its layers... */
+        const GrMtNode* n = gr_mt_node(v->tree, v->sel);
+        if (!gr_dnd_active(p) && fabsf(x - v->px) + fabsf(y - v->py) > gr_px(&p->ui, 6.0f) && n && !(n->flags & GR_MT_DIR) &&
+            (n->type == GR_MT_IMAGE || n->type == GR_MT_VIDEO || n->type == GR_MT_AUDIO)) {
+            GrDragItem d;
+            memset(&d, 0, sizeof d);
+            d.kind = GR_DRAG_FILE;
+            if (gr_mt_path(v->tree, v->sel, d.path, MAX_PATH) > 0) {
+                const wchar_t* slash = wcsrchr(d.path, L'\\');
+                wcsncpy(d.name, slash ? slash + 1 : d.path, 127);
+                gr_dnd_begin(p, &d);
+            }
+        }
+        gr_dnd_move(p, x, y);
+        return;
+    }
     if (id == HIT_SEARCH) { gr_textbox_drag(&v->search, &p->ui, v->r_search, x); gr_panel_damage(p, v->r_search); }
     else if (id == HIT_SCROLL) { if (gr_scroll_drag(&v->scroll, &p->ui, v->list, y)) gr_panel_damage(p, v->list); }
     else if (id >= HIT_RANGE && id <= HIT_RANGE + 2) { if (gr_range_drag(&v->size, v->r_range, &p->ui, v->range_which, x)) filter_changed(v); }

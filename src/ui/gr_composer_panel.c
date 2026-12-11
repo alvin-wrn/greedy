@@ -1,4 +1,5 @@
 #include "ui/gr_composer_panel.h"
+#include "ui/gr_dnd.h"
 #include "base/gr_events.h"
 #include "base/gr_select.h"
 #include "media/gr_preview.h"
@@ -100,6 +101,7 @@ typedef struct Comp {
     float      start_x[SEL_MAX], start_y[SEL_MAX];  /* the selection's places when a move began */
     GrObjId    row_layer, drop_target;  /* a row dragged in the list, and where it would go */
     int        drop_where;              /* GrDrop; -1: nowhere */
+    int        dnd;                     /* something from another panel is over: 1 the list of layers, 2 the stage */
     GrDrawList plan;                    /* what the stage shows, for picking */
 } Comp;
 
@@ -431,7 +433,7 @@ static void draw_scenes(Comp* v, GrUi* ui, GrRectF r, bool header) {
         gr_text(c, fs, row.x + row.w - pad - gr_font_width(fs, n, -1), base, n, GR_C_TEXT_FAINT, 0.0f);
         gr_hit_add(p, id, row, GR_CURSOR_ARROW);
         wchar_t tip[200];
-        swprintf(tip, 200, L"%ls%ls\nClick: edit it \x00B7 Double-click: show it in the Preview window, next to go on air \x00B7 Drag onto the stage: nest it in the scene being edited",
+        swprintf(tip, 200, L"%ls%ls\nClick: edit it \x00B7 Double-click: show it in the Preview window, next to go on air \x00B7 Drag onto the stage or the layers: nest it in the scene being edited",
                  sc->name, on ? L" (on air)" : next ? L" (in preview)" : L"");
         gr_hit_tip(p, tip);
     }
@@ -499,7 +501,7 @@ static void draw_layers(Comp* v, GrUi* ui, GrRectF r, bool header) {
         gr_hit_add(p, id, row, GR_CURSOR_ARROW);
         gr_hit_tip(p, L"Select the layer (Ctrl: add or take away, Shift: a run of them)\nDrag it up or down the list to put it elsewhere: between layers, or onto a group to go inside it");
         /* Being dropped: a line where it would go, or the group it would go into */
-        if (v->drag == DRAG_ROW && v->drop_target == l->id && v->drop_where >= 0) {
+        if ((v->drag == DRAG_ROW || v->drag == DRAG_SCENE || v->dnd == 1) && v->drop_target == l->id && v->drop_where >= 0) {
             if (v->drop_where == GR_DROP_INTO) gr_canvas_frame(c, row, GR_C_ACCENT_SOFT, 0.0f, line * 2.0f, GR_C_ACCENT);
             else gr_canvas_rect(c, (GrRectF){ row.x + pad + indent * rw->depth, v->drop_where == GR_DROP_ABOVE ? row.y - line : row.y + row.h - line, row.w - pad, line * 2.0f }, GR_C_ACCENT, 0.0f);
         }
@@ -534,6 +536,7 @@ static void draw_layers(Comp* v, GrUi* ui, GrRectF r, bool header) {
         if (name_w > gr_px(ui, 40.0f))
             gr_text(c, fs, row.x + row.w - pad - kw, base, kind, s && s->kind == GR_SRC_DEVICE && !s->res && !s->using_spare ? GR_C_WARN : GR_C_TEXT_FAINT, 0.0f);
     }
+    if (v->dnd == 1 && !v->drop_target) gr_canvas_frame(c, v->r_layers, 0, 0.0f, line * 2.0f, GR_C_ACCENT);
     if (!n) gr_text(c, font(ui, 400, 11.0f), r.x + pad, v->r_layers.y + gr_px(ui, 14.0f), L"Empty: add a source above, or draw with the tools over the stage", GR_C_TEXT_FAINT, r.w - pad * 2.0f);
     gr_canvas_clip(c, o);
     gr_scroll_draw(ui, p, HIT_SCROLL_L, &v->s_layers, v->r_layers);
@@ -766,7 +769,7 @@ static void draw_stage(Comp* v, GrUi* ui, GrRectF r) {
         if (v->guide_x >= 0.0f) gr_canvas_rect(c, (GrRectF){ roundf(st.x + v->guide_x * v->k), st.y, line, st.h }, GR_RGB(0xE06CB0), 0.0f);
         if (v->guide_y >= 0.0f) gr_canvas_rect(c, (GrRectF){ st.x, roundf(st.y + v->guide_y * v->k), st.w, line }, GR_RGB(0xE06CB0), 0.0f);
     }
-    if (v->drag == DRAG_SCENE) gr_canvas_frame(c, st, GR_C_ACCENT_SOFT, 0.0f, line * 2.0f, GR_C_ACCENT);
+    if (v->drag == DRAG_SCENE || v->dnd == 2) gr_canvas_frame(c, st, GR_C_ACCENT_SOFT, 0.0f, line * 2.0f, GR_C_ACCENT);
     gr_canvas_clip(c, ov);
     draw_rulers(v, ui, sc);
     /* What the scene costs in time, or what went wrong */
@@ -1236,6 +1239,61 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
     }
 }
 
+/* Where something dropped on the list of layers would go: the row under the mouse, above or below it, or into
+   a group from its middle; never beside itself or inside itself (moved) */
+static void row_target(Comp* v, float y, GrObjId moved) {
+    GrScene* sc = scene_of(v);
+    const float rh = gr_px(&v->panel.ui, GR_ROW_H + 4.0f);
+    const float at = (y - v->r_layers.y + v->s_layers.pos) / rh;
+    v->drop_where = -1;
+    v->drop_target = 0;
+    if (!sc || at < 0.0f || !v->rows.count) return;
+    const size_t r = GR_MIN((size_t)at, v->rows.count - 1);
+    const float frac = at >= (float)v->rows.count ? 1.0f : at - floorf(at);
+    const GrLayerRow* rw = &v->rows.items[r];
+    if (rw->index >= sc->layers.count) return;
+    const GrLayer* t = &sc->layers.items[rw->index];
+    if (moved && (t->id == moved || gr_layer_in(sc, t->id, moved))) return;
+    v->drop_target = t->id;
+    if (rw->group && frac > 0.3f && frac < 0.7f) v->drop_where = GR_DROP_INTO;
+    else v->drop_where = frac < 0.5f ? GR_DROP_ABOVE : GR_DROP_BELOW;
+}
+
+/* A layer just made, put where row_target said */
+static void to_target(Comp* v, GrObjId layer) {
+    GrScene* sc = scene_of(v);
+    if (sc && layer && v->drop_where >= 0 && v->drop_target && v->drop_target != layer) gr_arrange_drop(P_(), sc, layer, v->drop_target, (GrDrop)v->drop_where);
+    v->drop_where = -1;
+    v->drop_target = 0;
+}
+
+/* A device or a file from a browser: onto the list of layers (where it is let go), or the stage (centred there) */
+static bool drop(GrPanel* p, const GrDragItem* it, int phase, float x, float y) {
+    Comp* v = comp_of(p);
+    GrProduction* P = P_();
+    GrScene* sc = scene_of(v);
+    const int over = !sc || phase == GR_DROP_LEAVE ? 0 : gr_rectf_has(v->r_layers, x, y) ? 1 : v->r_stage.w > 0.0f && gr_rectf_has(v->r_view, x, y) ? 2 : 0;
+    if (over == 1) row_target(v, y, 0);
+    else { v->drop_where = -1; v->drop_target = 0; }
+    if (over != v->dnd || over == 1) gr_panel_damage_all(p);
+    v->dnd = over;
+    if (phase != GR_DROP_HERE || !over) return over != 0;
+    v->dnd = 0;
+    gr_panel_damage_all(p);
+    const GrObjId src = gr_compose_source(P, it->kind == GR_DRAG_RES ? it->res : 0, it->kind == GR_DRAG_FILE ? it->path : NULL);
+    const GrObjId lid = src ? gr_compose_add(P, scene_of(v)->id, src) : 0;
+    if (!lid) { v->drop_where = -1; return true; }
+    if (over == 1) to_target(v, lid);
+    else {
+        GrScene* s2 = scene_of(v);
+        GrLayer* l = gr_layer_get(s2, lid, NULL);
+        /* One that fills the canvas stays so; a smaller one goes where it was let go */
+        if (l && (l->w < (float)s2->w - 0.5f || l->h < (float)s2->h - 0.5f)) set_rect(l, roundf(to_cx(v, x) - l->w * 0.5f), roundf(to_cy(v, y) - l->h * 0.5f), l->w, l->h);
+    }
+    added(v, lid);
+    return true;
+}
+
 static void drag(GrPanel* p, uint32_t id, float x, float y) {
     Comp* v = comp_of(p);
     GrProduction* P = P_();
@@ -1252,27 +1310,11 @@ static void drag(GrPanel* p, uint32_t id, float x, float y) {
             gr_panel_damage_all(p);
             return;
         }
-        case DRAG_ROW: {
-            /* Where it would go: the row under the mouse, above or below it, or into a group from its middle */
-            GrScene* sc = scene_of(v);
-            const float rh = gr_px(&p->ui, GR_ROW_H + 4.0f);
-            const float at = (y - v->r_layers.y + v->s_layers.pos) / rh;
-            v->drop_where = -1;
-            v->drop_target = 0;
-            if (sc && at >= 0.0f && v->rows.count) {
-                const size_t r = GR_MIN((size_t)at, v->rows.count - 1);
-                const float frac = at >= (float)v->rows.count ? 1.0f : at - floorf(at);
-                const GrLayerRow* rw = &v->rows.items[r];
-                const GrLayer* t = &sc->layers.items[rw->index];
-                if (t->id != v->row_layer && !gr_layer_in(sc, t->id, v->row_layer)) {
-                    v->drop_target = t->id;
-                    if (rw->group && frac > 0.3f && frac < 0.7f) v->drop_where = GR_DROP_INTO;
-                    else v->drop_where = frac < 0.5f ? GR_DROP_ABOVE : GR_DROP_BELOW;
-                }
-            }
+        case DRAG_SCENE:                    /* over the list of layers: where it would go in it */
+            if (gr_rectf_has(v->r_layers, x, y)) row_target(v, y, 0); else { v->drop_where = -1; v->drop_target = 0; }
             gr_panel_damage_all(p);
             return;
-        }
+        case DRAG_ROW: row_target(v, y, v->row_layer); gr_panel_damage_all(p); return;
         default: break;
     }
     switch (v->drag) {        case DRAG_MOVE: case DRAG_SIZE: drag_layer(v, x, y); gr_panel_damage_all(p); break;
@@ -1363,7 +1405,12 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
         return;
     }
     if (was == DRAG_SCENE) {
-        if (gr_rectf_has(v->r_stage, x, y) && sc) added(v, gr_compose_nest(P, sc->id, dropped, to_cx(v, x), to_cy(v, y)));
+        if (sc && gr_rectf_has(v->r_layers, x, y)) {
+            const GrObjId nl = gr_compose_nest(P, sc->id, dropped, -1.0f, 0.0f);
+            to_target(v, nl);
+            added(v, nl);
+        }
+        else if (gr_rectf_has(v->r_stage, x, y) && sc) added(v, gr_compose_nest(P, sc->id, dropped, to_cx(v, x), to_cy(v, y)));
         gr_panel_damage_all(p);
         return;
     }
@@ -1542,6 +1589,7 @@ GrPanel* gr_composer_panel_create(void) {
     p->press = press;
     p->drag = drag;
     p->release = release;
+    p->drop = drop;
     p->wheel = wheel;
     p->key = key;
     return p;

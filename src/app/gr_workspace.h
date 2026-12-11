@@ -123,6 +123,9 @@ bool     gr_ws_set_cursor(GrWorkspace* ws, float x, float y);
 void     gr_ws_capture_lost(GrWorkspace* ws);
 bool     gr_ws_dragging(const GrWorkspace* ws);  /* a splitter or a press is held */
 
+/* The windows as dragging between panels sees them (ui/gr_dnd) */
+bool     gr_ws_to_screen(GrWorkspace* ws, const GrPanel* p, float x, float y, POINT* out);
+GrPanel* gr_ws_panel_at(GrWorkspace* ws, POINT screen, float* x, float* y);
 /* Floating windows */
 void     gr_ws_set_active(GrWorkspace* ws, bool active);
 void     gr_ws_set_motion(GrWorkspace* ws, bool reduced);

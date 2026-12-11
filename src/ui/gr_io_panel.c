@@ -1,5 +1,6 @@
 #include "media/gr_preview.h"
 #include "ui/gr_io_panel.h"
+#include "ui/gr_dnd.h"
 #include "asio/gr_buses.h"
 #include "base/gr_cmd.h"
 #include "base/gr_events.h"
@@ -50,6 +51,7 @@ typedef struct View {
     bool       rows_dirty;
     GrResId    sel;
     GrScroll   scroll;
+    float      px, py;                                 /* the press */
     GrRectF    r_search, list;
     float      row_h, head_h;
     int        sub_res, sub_cmd, sub_sel;
@@ -262,6 +264,8 @@ static void save(View* v) {
 static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool shift, bool ctrl) {
     (void)ctrl;
     View* v = view_of(p);
+    v->px = x;
+    v->py = y;
     const bool was = v->typing;
     v->typing = id == HIT_SEARCH;
     if (was != v->typing) gr_panel_damage(p, v->r_search);
@@ -322,13 +326,28 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
 }
 
 static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
-    (void)x; (void)y;
+    if (gr_dnd_end(p, x, y)) { gr_panel_damage_all(p); return; }
     if (id == HIT_NEW_BUS && inside) gr_cmd_run_name("asio.bus.add", 0);     /* the new bus is selected, and shows in Properties */
     gr_panel_damage_all(p);
 }
 
 static void drag(GrPanel* p, uint32_t id, float x, float y) {
     View* v = view_of(p);
+    if (gr_id_kind(id) == KIND_ROW) {
+        /* A device dragged out: into a scene, its layers... */
+        const uint32_t i = gr_id_index(id);
+        if (!gr_dnd_active(p) && fabsf(x - v->px) + fabsf(y - v->py) > gr_px(&p->ui, 6.0f) && i < v->rows.count && v->rows.items[i].item >= 0) {
+            const GrResInfo* it = &v->items[v->rows.items[i].section][v->rows.items[i].item];
+            GrDragItem d;
+            memset(&d, 0, sizeof d);
+            d.kind = GR_DRAG_RES;
+            d.res = it->id;
+            wcsncpy(d.name, it->name, 127);
+            gr_dnd_begin(p, &d);
+        }
+        gr_dnd_move(p, x, y);
+        return;
+    }
     if (id == HIT_SEARCH) { gr_textbox_drag(&v->search, &p->ui, v->r_search, x); gr_panel_damage(p, v->r_search); }
     else if (id == HIT_SCROLL && gr_scroll_drag(&v->scroll, &p->ui, v->list, y)) gr_panel_damage(p, v->list);
 }

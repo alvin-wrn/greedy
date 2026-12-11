@@ -25,6 +25,7 @@ typedef enum GrCursor { GR_CURSOR_ARROW, GR_CURSOR_HAND, GR_CURSOR_IBEAM, GR_CUR
 typedef struct GrHit { uint32_t id; GrRectF r; uint8_t cursor; int32_t tip; } GrHit;   /* tip: offset in the panel's tips, -1 none */
 
 typedef struct GrPanel GrPanel;
+struct GrDragItem;
 
 struct GrPanel {
     const char*    id;                  /* stable: settings keys ("media") */
@@ -41,6 +42,9 @@ struct GrPanel {
     void  (*visible)(GrPanel* p, bool on);                          /* it can be seen, or not any more */
     void  (*hover)(GrPanel* p, uint32_t before, uint32_t now);      /* NULL: both controls are redrawn */
     void  (*move)(GrPanel* p, float x, float y, bool inside);       /* the mouse over the body, or gone (inside false); may be NULL */
+    /* Something dragged from another panel (ui/gr_dnd) is over it, has left, or is let go (GrDropPhase): true if it
+       takes it there */
+    bool  (*drop)(GrPanel* p, const struct GrDragItem* item, int phase, float x, float y);
     /* Set by the workspace */
     int            comp;                /* its component: a crash in it stops only it (see gr_fault) */
     void*          host;
@@ -83,6 +87,7 @@ void     gr_panel_mouse_leave(GrPanel* p);
 bool     gr_panel_wheel(GrPanel* p, float x, float y, float dy);
 bool     gr_panel_key(GrPanel* p, UINT vk, bool ctrl, bool shift);
 bool     gr_panel_char(GrPanel* p, wchar_t c);
+bool     gr_panel_drop(GrPanel* p, const struct GrDragItem* item, int phase, float x, float y);
 GrCursor gr_panel_cursor(const GrPanel* p, float x, float y);
 void     gr_panel_set_visible(GrPanel* p, bool on);
 void     gr_panel_free(GrPanel* p);

@@ -41,6 +41,7 @@
 #include "ui/gr_menu.h"
 #include "ui/gr_tooltip.h"
 #include "ui/gr_perfmon_panel.h"
+#include "ui/gr_dnd.h"
 #include "ui/gr_statusbar.h"
 #include "ui/gr_titlebar.h"
 #include "ui/gr_scenedraw.h"
@@ -943,6 +944,9 @@ static void on_component(void* ctx, const GrEvent* e) {
     if (e->b == GR_COMP_FAULTED) { update_status(a); invalidate_all(a); }          /* the monitor and any panel that shows it */
 }
 
+static bool dnd_to_screen(void* ctx, const GrPanel* p, float x, float y, POINT* out) { return gr_ws_to_screen((GrWorkspace*)ctx, p, x, y, out); }
+static GrPanel* dnd_panel_at(void* ctx, POINT s, float* x, float* y) { return gr_ws_panel_at((GrWorkspace*)ctx, s, x, y); }
+
 static void save_window(App* a) {
     WINDOWPLACEMENT wp = { sizeof wp, 0, 0, { 0, 0 }, { 0, 0 }, { 0, 0, 0, 0 } };
     if (GetWindowPlacement(a->hwnd, &wp)) {
@@ -1359,6 +1363,8 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
 
     const GrWsHost host = { a, a->hwnd, ws_invalidate, ws_render_now, ws_relayout, ws_ui, ws_device, ws_active, ws_key };
     gr_ws_init(&a->ws, &host);
+    const GrDndHost dnd = { &a->ws, a->hwnd, dnd_to_screen, dnd_panel_at };
+    gr_dnd_init(&dnd);
     read_motion(a);
     register_commands(a);
     gr_menubar_init(&a->menubar, a->menus, (int)GR_COUNT(kMenuDefs));
