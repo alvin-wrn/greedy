@@ -1674,11 +1674,12 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
         case HIT_GROUP: if (sc) { const GrLayer* gl = gr_layer_get(sc, v->layer, NULL); group_selected(v, sc, v->nsel == 1 && gl && gl->kind == GR_LK_GROUP); } break;
         case HIT_ALIGN_TO: open_align_to(v, gr_hit_rect(p, HIT_ALIGN_TO)); gr_panel_damage_all(p); break;
         case HIT_SEND:
+            gr_animate_stop(gr_studio_animator(), P);      /* what is sent is the layers, not how a task has them posed */
             if (gr_scene_send(P, v->scene)) select_layer(v, 0);
             follow_mode(v);
             gr_panel_damage_all(p);
             break;
-        case HIT_DISCARD: gr_scene_discard(P, v->scene); select_layer(v, 0); follow_mode(v); gr_panel_damage_all(p); break;
+        case HIT_DISCARD: gr_animate_stop(gr_studio_animator(), P); gr_scene_discard(P, v->scene); select_layer(v, 0); follow_mode(v); gr_panel_damage_all(p); break;
         default: break;
     }
 }

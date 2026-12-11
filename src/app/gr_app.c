@@ -1298,6 +1298,7 @@ static LRESULT wndproc_body(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_GR_SIGNAL:
             gr_signals_midi(wp, lp);
+            if (lp && a->tasks_panel) gr_panel_damage_all(a->tasks_panel);
             return 0;
         case WM_DEVICECHANGE:
             gr_signals_devices_changed();

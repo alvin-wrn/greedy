@@ -24,7 +24,7 @@ const wchar_t* gr_studio_path(void);
 void          gr_studio_edit(GrObjId scene, bool live);
 GrObjId       gr_studio_edited(void);        /* 0: none said: the scene in preview, or on air */
 bool          gr_studio_live(void);
-/* Animating by doing (scene/gr_animate): one at a time; it ticks with the rest and follows the scene edited */
+/* Animating by doing (scene/gr_animate): one at a time; it ticks with the rest, and stops when another scene is edited */
 GrAnimator*   gr_studio_animator(void);
 /* A signal came (a key, a device's button, a MIDI message): the tasks it sets off run; how many */
 int           gr_studio_signal(const GrSignal* s);

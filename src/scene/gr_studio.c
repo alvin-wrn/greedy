@@ -119,10 +119,8 @@ bool gr_studio_tick(void) {
     const GrTime now = gr_now();
     gr_prod_tick(&g_prod, now);
     if (g_anim.on) {
-        /* into Preparation and back: what is posed is what is being looked at */
-        const GrObjId ed = gr_studio_edited(), task = g_anim.task;
-        const float at = g_anim.at_ms;
-        if (ed != g_anim.scene) { gr_animate_stop(&g_anim, &g_prod); gr_animate_start(&g_anim, &g_prod, task, ed, at); }
+        /* another scene, or from Preparation to Live: nothing is posed there unasked, it may be on air */
+        if (gr_studio_edited() != g_anim.scene) gr_animate_stop(&g_anim, &g_prod);
         gr_animate_tick(&g_anim, &g_prod, now);
     }
     /* A transition moving changes no saved state, but the views must follow it */

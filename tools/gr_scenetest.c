@@ -1329,6 +1329,41 @@ static void animation(void) {
     free(t1); free(tt);
     DeleteFileW(path);
     gr_prod_free(&Q);
+    /* How much it costs: 200 tracks on 50 layers of 1 000, found by id */
+    {
+        GrProduction B;
+        gr_prod_init(&B);
+        for (int i = 0; i < 10; ++i) {
+            wchar_t nm[32];
+            swprintf(nm, 32, L"S%d", i);
+            const GrObjId bs = gr_scene_add(&B, nm, 1920, 1080, (GrRate){ 60, 1 })->id;
+            for (int k = 0; k < 100; ++k) {
+                GrLayer* bl = gr_layer_add_kind(&B, gr_scene_get(&B, bs), GR_LK_RECT, 0, 0, 0, 10, 10);
+                wchar_t tg[32];
+                swprintf(tg, 32, L"id-%d-%d", i, k);
+                if (k % 2) gr_prop_set(&B, GR_OBJ_LAYER, bl, id, tg); else gr_prop_set(&B, GR_OBJ_LAYER, bl, gr_prop_find(GR_OBJ_LAYER, "name"), tg);
+            }
+        }
+        const GrObjId bt = gr_task_add(&B, L"Big")->id;
+        static const char* const pr[4] = { "x", "y", "opacity", "rot" };
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int i = 0; i < 50; ++i) for (int q = 0; q < 4; ++q) {
+                wchar_t tg[32];
+                swprintf(tg, 32, pass ? L"S9/id-9-%d" : L"#id-9-%d", i % 50 * 2 + (pass ? 0 : 1));
+                const int tr = gr_track_of(&B, bt, tg, pr[q], true);
+                gr_key_put(&B, bt, tr, 0, 0);
+                gr_key_put(&B, bt, tr, 10000, 1);
+            }
+            gr_task_run(&B, bt, NULL, 0, 0);
+            const int64_t b0 = gr_clock_ticks();
+            for (int i = 1; i <= 100; ++i) gr_prod_tick(&B, (GrTime)i * 16000000);
+            const double ms = gr_clock_ticks_ms(gr_clock_ticks() - b0) / 100.0;
+            printf("  %d tracks on layers of 1 000, by %s: %.3f ms a tick\n", pass ? 400 : 200, pass ? "id and name" : "id", ms);
+            CHECK(ms < 1.0, "tracks cost little");
+            gr_task_stop(&B, bt);
+        }
+        gr_prod_free(&B);
+    }
     /* A copy of a layer is another thing */
     const GrLayer* dup = gr_layer_duplicate(&P, gr_scene_get(&P, scid), a);
     CHECK(dup && !dup->tag[0] && gr_class_has(dup->classes, L"ad"), "a copy keeps the classes, not the id");

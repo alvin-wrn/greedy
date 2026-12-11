@@ -35,7 +35,9 @@ static Dev g_dev[DEVS];
 static int g_ndev;
 static HMIDIIN g_midi[MIDIS];
 static int g_nmidi;
-static bool g_midi_on;
+static bool g_midi_on;                          /* asked for */
+static HANDLE g_thread, g_wake;                  /* the thread that has them open (g_midi and g_nmidi are its own) */
+static volatile LONG g_want, g_midis;            /* what it is asked; how many it has */
 static int g_listed;                            /* devices raw input was asked for */
 
 static bool tell(const GrSignal* s) {
@@ -175,6 +177,8 @@ void gr_signals_input(HRAWINPUT in) {
     }
 }
 
+static void midi_ask(bool on);
+
 /* Every kind of device there is now, but the ones Windows already turns into keys and a pointer, touch
    screens, and sensors that never stop talking */
 static void register_devices(void) {
@@ -209,7 +213,7 @@ void gr_signals_devices_changed(void) {
     for (int i = 0; i < g_ndev; ++i) dev_free(&g_dev[i]);
     g_ndev = 0;
     register_devices();
-    if (g_midi_on) { g_midi_on = false; for (int i = 0; i < g_nmidi; ++i) { midiInStop(g_midi[i]); midiInClose(g_midi[i]); } g_nmidi = 0; }
+    if (g_midi_on) midi_ask(true);              /* opened again: there may be others */
 }
 
 /* ---- MIDI ---- */
@@ -223,7 +227,7 @@ static void CALLBACK midi_in(HMIDIIN h, UINT msg, DWORD_PTR inst, DWORD_PTR a, D
 }
 
 void gr_signals_midi(WPARAM wp, LPARAM lp) {
-    (void)lp;
+    if (lp) return;
     static uint8_t ctl[16][128];
     const uint32_t st = (uint32_t)wp & 0xF0u, ch = (uint32_t)wp & 0x0Fu, no = (uint32_t)(wp >> 8) & 0x7Fu, val = (uint32_t)(wp >> 16) & 0x7Fu;
     if (st == 0xB0) { const bool rose = val >= 64 && ctl[ch][no] < 64; ctl[ch][no] = (uint8_t)val; if (!rose) return; }
@@ -236,27 +240,63 @@ void gr_signals_midi(WPARAM wp, LPARAM lp) {
     tell(&s);
 }
 
+/* Opening and closing MIDI inputs, on a thread of its own: Windows' driver for them can take a second and
+   more to answer, and the interface must not wait for it */
+static void midi_close(void) {
+    for (int i = 0; i < g_nmidi; ++i) { midiInStop(g_midi[i]); midiInClose(g_midi[i]); }
+    g_nmidi = 0;
+    InterlockedExchange(&g_midis, 0);
+}
+
+static DWORD WINAPI midi_main(void* arg) {
+    (void)arg;
+    LONG done = 0;                              /* the request last attended to */
+    while (WaitForSingleObject(g_wake, INFINITE) == WAIT_OBJECT_0) {
+        const LONG want = InterlockedCompareExchange(&g_want, 0, 0);
+        if (want < 0) break;
+        if (want == done) continue;
+        done = want;
+        midi_close();
+        if (!(want & 1)) continue;
+        const UINT n = midiInGetNumDevs();
+        for (UINT i = 0; i < n && g_nmidi < MIDIS; ++i) {
+            HMIDIIN h;
+            if (midiInOpen(&h, i, (DWORD_PTR)midi_in, 0, CALLBACK_FUNCTION) != MMSYSERR_NOERROR) continue;     /* another program's */
+            midiInStart(h);
+            g_midi[g_nmidi++] = h;
+            InterlockedExchange(&g_midis, g_nmidi);
+        }
+        PostMessageW(g_hwnd, g_msg, 0, 1);      /* so that how many is shown */
+    }
+    midi_close();
+    return 0;
+}
+
+/* A request: odd to have them open, even to have them closed; always another number */
+static void midi_ask(bool on) {
+    if (!g_thread) {
+        if (!on) return;
+        g_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        g_thread = g_wake ? CreateThread(NULL, 0, midi_main, NULL, 0, NULL) : NULL;
+        if (!g_thread) return;
+    }
+    LONG w = InterlockedCompareExchange(&g_want, 0, 0) + 1;
+    if ((w & 1) != (on ? 1 : 0)) w++;
+    InterlockedExchange(&g_want, w);
+    SetEvent(g_wake);
+}
+
 void gr_signals_tick(void) {
     const bool want = g_hwnd && (g_fn || (g_used && g_used(g_ctx, GR_SIG_MIDI)));
     if (want == g_midi_on) return;
     g_midi_on = want;
-    if (!want) {
-        for (int i = 0; i < g_nmidi; ++i) { midiInStop(g_midi[i]); midiInClose(g_midi[i]); }
-        g_nmidi = 0;
-        return;
-    }
-    const UINT n = midiInGetNumDevs();
-    for (UINT i = 0; i < n && g_nmidi < MIDIS; ++i) {
-        HMIDIIN h;
-        if (midiInOpen(&h, i, (DWORD_PTR)midi_in, 0, CALLBACK_FUNCTION) != MMSYSERR_NOERROR) continue;     /* another program's */
-        midiInStart(h);
-        g_midi[g_nmidi++] = h;
-    }
+    midi_ask(want);
 }
 
 const wchar_t* gr_signals_devices(void) {
     static wchar_t t[96];
-    swprintf(t, 96, L"Listening to the keyboard, %d device%ls and %d MIDI input%ls", g_listed, g_listed == 1 ? L"" : L"s", g_nmidi, g_nmidi == 1 ? L"" : L"s");
+    const LONG midis = InterlockedCompareExchange(&g_midis, 0, 0);
+    swprintf(t, 96, L"Listening to the keyboard, %d device%ls and %d MIDI input%ls", g_listed, g_listed == 1 ? L"" : L"s", (int)midis, midis == 1 ? L"" : L"s");
     return t;
 }
 
@@ -271,8 +311,13 @@ void gr_signals_start(HWND hwnd, UINT msg, bool (*heard)(void*, const GrSignal*)
 }
 
 void gr_signals_stop(void) {
-    for (int i = 0; i < g_nmidi; ++i) { midiInStop(g_midi[i]); midiInClose(g_midi[i]); }
-    g_nmidi = 0;
+    if (g_thread) {
+        InterlockedExchange(&g_want, -1);
+        SetEvent(g_wake);
+        WaitForSingleObject(g_thread, 500);     /* a driver that doesn't answer doesn't hold the program open */
+        CloseHandle(g_thread);
+        g_thread = NULL;
+    }
     for (int i = 0; i < g_ndev; ++i) dev_free(&g_dev[i]);
     g_ndev = 0;
     g_hwnd = NULL;

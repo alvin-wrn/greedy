@@ -7,8 +7,8 @@
 
    Keyboard keys count only in Greedy's own windows and never while a text is being written; devices count
    always. MIDI inputs are opened only while a task uses one or a signal is being chosen: some drivers let a
-   single program at a time have them. Everything here runs on the interface's thread but the MIDI callback,
-   which only posts a message. */
+   single program at a time have them. Everything here runs on the interface's thread but MIDI, whose inputs a
+   thread of its own opens (drivers can take seconds) and whose messages come posted. */
 
 #include "scene/gr_scene.h"
 #include <windows.h>
@@ -23,7 +23,7 @@ void  gr_signals_capture(void (*fn)(void* ctx, const GrSignal* s), void* ctx);
 /* A key went down in one of Greedy's windows; true: it was a signal, nothing else should use it */
 bool  gr_signals_key(UINT vk, bool typing);
 void  gr_signals_input(HRAWINPUT in);                 /* WM_INPUT */
-void  gr_signals_midi(WPARAM wp, LPARAM lp);          /* the message given to start */
+void  gr_signals_midi(WPARAM wp, LPARAM lp);          /* the message given to start (lp: only that how many inputs there are changed) */
 void  gr_signals_devices_changed(void);
 /* For people: "Listening to 2 devices and 1 MIDI input" */
 const wchar_t* gr_signals_devices(void);

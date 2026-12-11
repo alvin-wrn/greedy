@@ -294,7 +294,7 @@ static void draw_devices(Mixer* v, GrUi* ui, GrRectF r, const GrMixIoStatus* st,
     float y = r.y + gr_px(ui, 2.0f);
     wchar_t t[96];
     gr_text(c, fh, x, y + gr_font_cap(fh), L"Programme out", GR_C_TEXT_DIM, w);
-    y += gr_px(ui, 7.0f);
+    y += gr_px(ui, 15.0f);
     picker(v, ui, gr_id(K_OUTPICK, 0), (GrRectF){ x, y, w, ch }, gr_sound_output(), L"None (not heard)", st->out_state, st->out_why,
            L"Programme out\nWhere the programme is heard; its clock drives the mixer. None: nothing is heard and the mixer keeps time on its own");
     y += ch + gr_px(ui, 3.0f);
@@ -307,7 +307,7 @@ static void draw_devices(Mixer* v, GrUi* ui, GrRectF r, const GrMixIoStatus* st,
     gr_hit_tip(p, L"The output's state\nWhat its buffer holds (the output's latency) and the times it ran dry");
     y += gr_px(ui, 18.0f);
     gr_text(c, fh, x, y + gr_font_cap(fh), L"Monitor out", GR_C_TEXT_DIM, w);
-    y += gr_px(ui, 7.0f);
+    y += gr_px(ui, 15.0f);
     picker(v, ui, gr_id(K_MONPICK, 0), (GrRectF){ x, y, w, ch }, gr_sound_monitor(), L"No monitor", st->mon_state, st->mon_why,
            L"Monitor out\nHeadphones or speakers for the operator: the programme, or what is soloed. On its own clock, any device");
     y += ch + gr_px(ui, 4.0f);
@@ -328,7 +328,7 @@ static void draw_programme(Mixer* v, GrUi* ui, GrRectF r, const GrMixMaster* ms,
     GrFont* fh = font(ui, 600, 10.5f), *f = font(ui, 400, 9.5f), *fb = font(ui, 600, 10.5f);
     wchar_t t[96];
     gr_text(c, fh, r.x, r.y + gr_px(ui, 2.0f) + gr_font_cap(fh), L"Programme", GR_C_TEXT_DIM, r.w);
-    const float top = r.y + gr_px(ui, 14.0f), foot = gr_px(ui, 30.0f), mh = fmaxf(gr_px(ui, 30.0f), r.y + r.h - top - foot);
+    const float top = r.y + gr_px(ui, 24.0f), foot = gr_px(ui, 30.0f), mh = fmaxf(gr_px(ui, 30.0f), r.y + r.h - top - foot);
     const float bw = gr_px(ui, 9.0f);
     float x = r.x;
     meter(ui, (GrRectF){ x, top, bw, mh }, v->prog_l);
@@ -446,7 +446,7 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
         area = (GrRectF){ body.x, body.y, body.w, body.h - mh };
     }
     v->strips = area;
-    const float pad = gr_px(ui, 8.0f), sw = gr_px(ui, 84.0f), gap = gr_px(ui, 4.0f);
+    const float pad = gr_px(ui, 8.0f), sw = gr_px(ui, 92.0f), gap = gr_px(ui, 4.0f);
     bool moving = false;
     if (!v->n) {
         GrFont* fb = font(ui, 600, 13.0f), *f = font(ui, 400, 11.0f);

@@ -1643,21 +1643,26 @@ static void play_tracks(GrProduction* P, size_t ri, GrTime now) {
     const GrTask* t = gr_task_get(P, r->task);
     if (!t || !t->tracks.count) return;
     const float ms = (float)((double)(now - r->t0) / 1e6);
+    GrTargets ts;
+    const GrTrack* of = NULL;                   /* whose targets ts are: a thing's tracks follow one another */
     for (size_t i = 0; i < t->tracks.count; ++i) {
         const GrTrack* k = &t->tracks.items[i];
         if (k->off || !k->keys.count || r->seen_ms >= k->keys.items[k->keys.count - 1].at_ms) continue;
-        wchar_t target[96];
-        subst(t, r, k->target, target, GR_COUNT(target));
-        GrTargets ts;
-        gr_targets(P, target, 0, &ts);
+        if (!of || wcscmp(of->target, k->target)) {
+            wchar_t target[96];
+            subst(t, r, k->target, target, GR_COUNT(target));
+            if (of) gr_targets_free(&ts);
+            gr_targets(P, target, 0, &ts);
+            of = k;
+        }
         for (size_t q = 0; q < ts.n; ++q) {
             const GrProp* p = gr_prop_find(ts.at[q].type, k->prop);
             if (!p) continue;
             const double v = gr_track_at(k, p->type, ms);
             if (gr_prop_num(ts.at[q].obj, p) != v) gr_prop_set_num(P, ts.at[q].type, ts.at[q].obj, p, v);
         }
-        gr_targets_free(&ts);
     }
+    if (of) gr_targets_free(&ts);
     r->seen_ms = ms;
 }
 
