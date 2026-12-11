@@ -1229,6 +1229,7 @@ static void fxmon_checks(void) {
     gr_fxmon_read(m, &r);
     gr_scope_push(sc, fr, RATE);
     const bool ran = gr_fxmon_run(m, sc, &p);
+    for (int i = 0; i < 1000 && gr_fxmon_run(m, sc, &p); ++i) {}      /* a few milliseconds of work at a time, as frames would */
     gr_fxmon_read(m, &r);
     printf("  monitor: in %.2f dBFS, %.2f LUFS momentary; out %.2f dBFS, %.2f dBTP; limiter %.2f dB; latency %d\n", r.in_peak_db, r.in.momentary,
            r.out_peak_db, r.out.tp_max_db, r.strip.lim_db, r.latency);
