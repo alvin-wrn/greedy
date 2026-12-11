@@ -5,6 +5,7 @@
 #include "scene/gr_arrange.h"
 #include "scene/gr_compose.h"
 #include "scene/gr_layout.h"
+#include "scene/gr_pictures.h"
 #include "scene/gr_studio.h"
 #include "ui/gr_controls.h"
 #include "ui/gr_filepick.h"
@@ -24,7 +25,7 @@
    that don't fit a bar move behind its "more" button: nothing is ever drawn over anything else.
    Everything it changes goes through scene/gr_compose, scene/gr_layout and the property table. */
 
-enum { HIT_STAGE = 1, HIT_SCENES, HIT_LAYERS, HIT_CUT, HIT_AUTO, HIT_TBAR, HIT_OUT, HIT_NEW_SCENE, HIT_ADD, HIT_UP, HIT_DOWN, HIT_DEL_LAYER,
+enum { HIT_STAGE = 1, HIT_SCENES, HIT_LAYERS, HIT_CUT, HIT_AUTO, HIT_TBAR, HIT_NEW_SCENE, HIT_ADD, HIT_UP, HIT_DOWN, HIT_DEL_LAYER,
        HIT_SCROLL_S, HIT_SCROLL_L, HIT_MORE, HIT_LAYOUT, HIT_GUIDES, HIT_SAFE, HIT_RULER_TOP, HIT_RULER_LEFT, HIT_PGM, HIT_PVW,
        HIT_GROUP, HIT_ALIGN_TO, HIT_SEND, HIT_DISCARD,
        HIT_DUR = 100 /* stepper: +1 -, +2 + */ };
@@ -75,7 +76,7 @@ typedef struct Comp {
     int        guide;                   /* the guide dragged */
     bool       guide_new;
     float      dur_from;
-    int        sub_studio, sub_sel;
+    int        sub_studio, sub_sel, sub_pics;
     int        tab, side_tab;           /* narrow: 0 stage 1 layers 2 scenes; two columns: 0 layers 1 scenes */
     bool       fill, margin, show_guides, snap, show_safe;
     GrPopup    pop;
@@ -313,7 +314,7 @@ static void tally(GrUi* ui, GrPanel* p, uint32_t id, GrRectF r, const wchar_t* t
     gr_canvas_rect(ui->canvas, (GrRectF){ r.x, roundf(r.y + (r.h - ph) * 0.5f), pw, ph }, bg, gr_px(ui, 3.0f));
     gr_text(ui->canvas, fp, r.x + gr_px(ui, 4.0f), roundf(r.y + (r.h + gr_font_cap(fp)) * 0.5f), tag, GR_RGB(0xFFFFFF), 0.0f);
     gr_text(ui->canvas, fb, r.x + pw + gr_px(ui, 6.0f), base, name, GR_C_TEXT, r.w - pw - gr_px(ui, 6.0f));
-    gr_hit_add(p, id, r, GR_CURSOR_ARROW);
+    gr_hit_add(p, id, r, GR_CURSOR_HAND);
     gr_hit_tip(p, tip);
 }
 
@@ -337,11 +338,10 @@ static void draw_bar(Comp* v, GrUi* ui, GrRectF r) {
     g[3] = (GrBarGroup){ .w = gr_px(ui, 200.0f), .prio = 3 };
     g[4] = (GrBarGroup){ .w = gr_px(ui, 104.0f), .prio = 2 };
     g[5] = (GrBarGroup){ .w = gr_px(ui, 70.0f), .prio = 4, .flex = true };
-    g[6] = (GrBarGroup){ .w = gr_button_width(ui, L"Show program", GR_ICON_MONITOR), .prio = 5, .right = true };
     GrRectF more;
-    const bool has_more = gr_bar_fit(g, 7, r.x + pad, r.x + r.w - pad, y, h, gap, h, &more);
-    if (g[0].r.w > 0) tally(ui, p, HIT_PGM, g[0].r, L"PGM", pgm_n, PGM_C, L"Program (PGM)\nThe scene on air: what the audience sees now. Its row in the scene list has a red tally.");
-    if (g[1].r.w > 0) tally(ui, p, HIT_PVW, g[1].r, L"PVW", pvw_n, PVW_C, L"Preview (PVW)\nThe scene ready to go on air next. Double-click a scene to put it here; Cut or Auto takes it to air.");
+    const bool has_more = gr_bar_fit(g, 6, r.x + pad, r.x + r.w - pad, y, h, gap, h, &more);
+    if (g[0].r.w > 0) tally(ui, p, HIT_PGM, g[0].r, L"PGM", pgm_n, PGM_C, L"Program (PGM)\nThe scene on air: what the audience sees now. Its row in the scene list has a red tally.\nClick: show it, as it goes on air, in the Preview window");
+    if (g[1].r.w > 0) tally(ui, p, HIT_PVW, g[1].r, L"PVW", pvw_n, PVW_C, L"Preview (PVW)\nThe scene ready to go on air next. Double-click a scene to put it here; Cut or Auto takes it to air.\nClick: show it in the Preview window");
     if (g[2].r.w > 0) {
         float bw = gr_button_width(ui, L"CUT", GR_ICON_COUNT);
         gr_button(ui, p, HIT_CUT, (GrRectF){ g[2].r.x, y, bw, h }, L"CUT", GR_ICON_COUNT, false, pvw != NULL);
@@ -373,10 +373,6 @@ static void draw_bar(Comp* v, GrUi* ui, GrRectF r) {
         gr_canvas_rect(c, (GrRectF){ roundf(hx - gr_px(ui, 3.0f)), y + gr_px(ui, 2.0f), gr_px(ui, 6.0f), h - gr_px(ui, 4.0f) }, b->running ? GR_C_ACCENT : GR_C_TEXT_DIM, gr_px(ui, 2.0f));
         gr_hit_add(p, HIT_TBAR, g[5].r, GR_CURSOR_SIZEWE);
         gr_hit_tip(p, L"T-bar\nDrag to run the transition by hand, at your own pace; let go at the end to finish it");
-    }
-    if (g[6].r.w > 0) {
-        gr_button(ui, p, HIT_OUT, g[6].r, L"Show program", GR_ICON_MONITOR, false, true);
-        gr_hit_tip(p, L"Show program\nShows this switcher's output, as it goes on air, in the Preview window");
     }
     if (has_more) {
         gr_button(ui, p, HIT_MORE, more, L"\x2026", GR_ICON_COUNT, false, true);
@@ -435,7 +431,7 @@ static void draw_scenes(Comp* v, GrUi* ui, GrRectF r, bool header) {
         gr_text(c, fs, row.x + row.w - pad - gr_font_width(fs, n, -1), base, n, GR_C_TEXT_FAINT, 0.0f);
         gr_hit_add(p, id, row, GR_CURSOR_ARROW);
         wchar_t tip[200];
-        swprintf(tip, 200, L"%ls%ls\nClick: edit it \x00B7 Double-click: put it in Preview \x00B7 Drag onto the stage: nest it in the scene being edited",
+        swprintf(tip, 200, L"%ls%ls\nClick: edit it \x00B7 Double-click: show it in the Preview window, next to go on air \x00B7 Drag onto the stage: nest it in the scene being edited",
                  sc->name, on ? L" (on air)" : next ? L" (in preview)" : L"");
         gr_hit_tip(p, tip);
     }
@@ -698,7 +694,9 @@ static void draw_stage(Comp* v, GrUi* ui, GrRectF r) {
     gr_hit_add(p, HIT_STAGE, view, GR_CURSOR_ARROW);
     const GrRectF st = v->r_stage;
     const GrRectI ov = gr_canvas_clip_push(c, gr_recti_of(view));
+    gr_pictures_begin(GR_VIEW_COMPOSER);
     gr_scene_draw(ui, P, sc->id, st, true, 1.0f, &v->scratch);
+    gr_pictures_end();
     const float line = fmaxf(1.0f, gr_px(ui, 1.0f));
     if (v->show_safe)
         for (int k = 0; k < 2; ++k) {
@@ -823,6 +821,7 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
         const float th = gr_px(ui, GR_TAB_H) + gr_px(ui, 6.0f);
         gr_tabs(ui, p, KIND_TAB, (GrRectF){ body.x + gr_px(ui, 8.0f), top + gr_px(ui, 4.0f), body.w - gr_px(ui, 16.0f), gr_px(ui, GR_TAB_H) }, kTabs, 3, v->tab);
         const GrRectF rest = { body.x, top + th, body.w, h - th };
+        if (v->tab) { v->r_stage = (GrRectF){ 0, 0, 0, 0 }; gr_pictures_hide(GR_VIEW_COMPOSER); }
         if (v->tab == 1) draw_layers(v, ui, rest, false);
         else if (v->tab == 2) draw_scenes(v, ui, rest, false);
         else draw_stage(v, ui, rest);
@@ -935,7 +934,32 @@ static void open_more(Comp* v, GrRectF anchor) {
             if (it) it->checked = b && fabsf(b->trans_ms - (float)kMs[i]) < 1.0f;
         }
     }
-    if (g[6].r.w <= 0) gr_popup_add(m, L"Show program", CMD_OUT, true);
+    gr_popup_add(m, L"Show program in Preview", CMD_OUT, true);
+}
+
+/* A scene live in the Preview window (in Preparation, its draft) */
+static void show_scene(GrObjId id) {
+    GrProduction* P = P_();
+    const GrScene* sc = gr_scene_get(P, id), *of = sc && sc->draft_of ? gr_scene_get(P, sc->draft_of) : NULL;
+    if (!sc) return;
+    GrPreviewSource s;
+    memset(&s, 0, sizeof s);
+    s.kind = GR_PREVIEW_SCENE;
+    s.ext = id;
+    wcsncpy(s.name, of ? of->name : sc->name, 127);
+    wcscpy(s.detail, of ? L"preparation" : L"live");
+    gr_preview_show(&s);
+}
+
+/* The Preview window showing the scene edited: it follows the mode */
+static void follow_mode(Comp* v) {
+    GrPreviewSource s;
+    gr_preview_get(&s);
+    if (s.kind != GR_PREVIEW_SCENE || !s.ext) return;
+    const GrScene* x = gr_scene_get(P_(), (GrObjId)s.ext);
+    if (x && x->id != v->scene && x->draft_of != v->scene) return;
+    const GrObjId id = edited_id(v);
+    if (id && id != (GrObjId)s.ext) show_scene(id);
 }
 
 static void show_program(void) {
@@ -1075,7 +1099,9 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
     if (kind == KIND_TAB) { v->tab = (int)idx; gr_panel_damage_all(p); return; }
     if (kind == KIND_SIDETAB) { v->side_tab = (int)idx; gr_panel_damage_all(p); return; }
     if (kind == KIND_SCENE && idx < P->scenes.count) {
-        if (clicks == 2 && b) {     /* to preview, ready to take */
+        if (clicks == 2 && b) {     /* to the Preview window, and next to go on air */
+            v->scene = P->scenes.items[idx].id;
+            show_scene(edited_id(v));
             gr_bank_preview(P, b, P->scenes.items[idx].id);
             if (gr_studio_recording()) gr_studio_record(GR_ACT_PREVIEW, P->scenes.items[idx].name, "", L"");
         } else {
@@ -1127,7 +1153,7 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
     }
     if (kind == KIND_MODE) {
         const bool prep = idx == 1;
-        if (prep != v->prep) { v->prep = prep; select_layer(v, 0); }
+        if (prep != v->prep) { v->prep = prep; select_layer(v, 0); follow_mode(v); }
         gr_panel_damage_all(p);
         return;
     }
@@ -1382,7 +1408,8 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
         case HIT_DUR + 1: case HIT_DUR + 2:
             if (b) gr_prop_set_num(P, GR_OBJ_BANK, b, gr_prop_find(GR_OBJ_BANK, "trans_ms"), GR_MAX(0.0f, b->trans_ms + (id == HIT_DUR + 2 ? 100.0f : -100.0f)));
             break;
-        case HIT_OUT: show_program(); break;
+        case HIT_PGM: show_program(); break;
+        case HIT_PVW: if (b && b->preview) show_scene(b->preview); break;
         case HIT_MORE: open_more(v, gr_hit_rect(p, HIT_MORE)); gr_panel_damage_all(p); break;
         case HIT_ADD: if (sc) { open_add(v, gr_hit_rect(p, HIT_ADD)); gr_panel_damage_all(p); } break;
         case HIT_LAYOUT: if (sc) { open_layout(v, gr_hit_rect(p, HIT_LAYOUT)); gr_panel_damage_all(p); } break;
@@ -1402,9 +1429,10 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
         case HIT_ALIGN_TO: open_align_to(v, gr_hit_rect(p, HIT_ALIGN_TO)); gr_panel_damage_all(p); break;
         case HIT_SEND:
             if (gr_scene_send(P, v->scene)) select_layer(v, 0);
+            follow_mode(v);
             gr_panel_damage_all(p);
             break;
-        case HIT_DISCARD: gr_scene_discard(P, v->scene); select_layer(v, 0); gr_panel_damage_all(p); break;
+        case HIT_DISCARD: gr_scene_discard(P, v->scene); select_layer(v, 0); follow_mode(v); gr_panel_damage_all(p); break;
         default: break;
     }
 }
@@ -1469,6 +1497,17 @@ static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
 
 static void on_studio(void* ctx, const GrEvent* e) { (void)e; gr_panel_damage_all(&((Comp*)ctx)->panel); }
 
+static void on_pics(void* ctx, const GrEvent* e) {
+    (void)e;
+    Comp* v = (Comp*)ctx;
+    if (v->panel.shown && v->r_stage.w > 0.0f) gr_panel_damage(&v->panel, v->r_stage);
+}
+
+static void visible(GrPanel* p, bool on) {
+    if (!on) gr_pictures_hide(GR_VIEW_COMPOSER);
+    gr_panel_damage_all(p);
+}
+
 static void on_sel(void* ctx, const GrEvent* e) {
     Comp* v = (Comp*)ctx;
     (void)e;
@@ -1493,11 +1532,13 @@ GrPanel* gr_composer_panel_create(void) {
     v->margin = v->show_guides = v->snap = v->show_safe = true;
     v->sub_studio = gr_event_subscribe(gr_studio_topic(), on_studio, v);
     v->sub_sel = gr_event_subscribe(gr_select_topic(), on_sel, v);
+    v->sub_pics = gr_event_subscribe(gr_pictures_topic(), on_pics, v);
     GrPanel* p = &v->panel;
     p->id = "composer";
     p->title = L"Scene Composer";
     p->ctx = v;
     p->draw = draw;
+    p->visible = visible;
     p->press = press;
     p->drag = drag;
     p->release = release;
@@ -1511,6 +1552,8 @@ void gr_composer_panel_destroy(GrPanel* p) {
     Comp* v = comp_of(p);
     gr_event_unsubscribe(v->sub_studio);
     gr_event_unsubscribe(v->sub_sel);
+    gr_event_unsubscribe(v->sub_pics);
+    gr_pictures_hide(GR_VIEW_COMPOSER);
     gr_drawlist_free(&v->scratch);
     gr_popup_free(&v->pop);
     gr_panel_free(p);

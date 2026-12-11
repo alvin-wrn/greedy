@@ -1,6 +1,7 @@
 #include "ui/gr_scenedraw.h"
 #include "ui/gr_controls.h"
 #include "gfx/gr_design.h"
+#include "scene/gr_pictures.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -99,6 +100,7 @@ static GrDesign*       s_design;
 static bool            s_design_failed;
 static GrDrawList      s_run;          /* a run whose sources stand in as plain rectangles */
 static GR_VEC(GrLayer) s_stand;        /* those rectangles' looks */
+static GR_VEC(GrDesignPic) s_pics;     /* and their pictures */
 
 void gr_scene_draw_lost(void) { gr_design_lost(s_design); }
 
@@ -108,6 +110,7 @@ void gr_scene_draw_free(void) {
     free(s_run.items);
     memset(&s_run, 0, sizeof s_run);
     gr_vec_free(&s_stand);
+    gr_vec_free(&s_pics);
 }
 
 /* What a source looks like until the card composes its picture: its colour, or a dark slate */
@@ -131,16 +134,17 @@ static void draw_run(GrUi* ui, GrProduction* P, const GrDrawList* L, size_t a, s
     GrRectI cut = gr_canvas_cut(c);
     const GrRectI vis = { GR_MAX(cut.x0, st.x0), GR_MAX(cut.y0, st.y0), GR_MIN(cut.x1, st.x1), GR_MIN(cut.y1, st.y1) };
     if (vis.x1 <= vis.x0 || vis.y1 <= vis.y0) return;
-    /* sources inside the run stand in as rectangles */
+    /* sources inside the run stand in as rectangles, with their pictures */
     const GrDrawList* list = L;
     size_t from = a, to = b, sources = 0;
     for (size_t i = a; i < b; ++i) if (L->items[i].op == GR_OP_ITEM && L->items[i].kind == GR_LK_SOURCE && !(L->items[i].flags & GR_ITEM_FRAME)) sources++;
     if (sources) {
         s_run.count = 0;
         s_stand.count = 0;
-        if (!gr_vec_reserve(&s_run, b - a) || !gr_vec_reserve(&s_stand, sources)) return;
+        if (!gr_vec_reserve(&s_run, b - a) || !gr_vec_reserve(&s_stand, sources) || !gr_vec_reserve(&s_pics, b - a)) return;
         for (size_t i = a; i < b; ++i) {
             GrDrawItem it = L->items[i];
+            GrDesignPic pic = { NULL, false };
             if (it.op == GR_OP_ITEM && it.kind == GR_LK_SOURCE && !(it.flags & GR_ITEM_FRAME)) {
                 GrLayer* r = &s_stand.items[s_stand.count++];
                 memset(r, 0, sizeof *r);
@@ -150,9 +154,28 @@ static void draw_run(GrUi* ui, GrProduction* P, const GrDrawList* L, size_t a, s
                 r->opacity = 1.0f;
                 r->fill.kind = GR_PAINT_SOLID;
                 r->fill.color = stand_color(gr_src_get(P, it.source));
+                if (it.look) {                              /* its styles, corners and key are its layer's */
+                    memcpy(r->fx, it.look->fx, sizeof r->fx);
+                    memcpy(r->radius, it.look->radius, sizeof r->radius);
+                    r->blur = it.look->blur;
+                    r->key_color = it.look->key_color;
+                    r->key_tol = it.look->key_tol;
+                }
+                /* (how large a picture's pixel shows: asked of the picture itself first) */
+                int pw = 0, ph = 0;
+                float ps = 1.0f;
+                for (int t = 0; t < 2; ++t) {
+                    pic.srv = it.state & GR_ITEM_HIDDEN ? NULL : gr_pictures_get(P, it.source, ui->dev, ps, &pw, &ph, &pic.opaque);
+                    if (!pic.srv || pw <= 0 || ph <= 0) break;
+                    const float cw = fmaxf(1e-3f, 1.0f - it.crop_l - it.crop_r), ch = fmaxf(1e-3f, 1.0f - it.crop_t - it.crop_b);
+                    const float s2 = fmaxf(it.w * k / ((float)pw * cw), it.h * k / ((float)ph * ch));
+                    if (s2 >= ps) break;
+                    ps = s2;
+                }
                 it.kind = GR_LK_RECT;
                 it.look = r;
             }
+            s_pics.items[s_run.count] = pic;
             s_run.items[s_run.count++] = it;
         }
         list = &s_run;
@@ -162,7 +185,7 @@ static void draw_run(GrUi* ui, GrProduction* P, const GrDrawList* L, size_t a, s
     const int slot = gr_design_slot(s_design, gr_canvas_serial(c));
     if (slot < 0) return;
     const GrDesignView v = { vis.x1 - vis.x0, vis.y1 - vis.y0, k, ((float)vis.x0 - stage.x) / k, ((float)vis.y0 - stage.y) / k };
-    ID3D11ShaderResourceView* srv = gr_design_draw(s_design, ui->dev, list, from, to, &v, under, slot);
+    ID3D11ShaderResourceView* srv = gr_design_draw(s_design, ui->dev, list, sources ? s_pics.items : NULL, from, to, &v, under, slot);
     if (!srv) return;
     float u, w;
     gr_design_uv(s_design, slot, &u, &w);
@@ -172,17 +195,18 @@ static void draw_run(GrUi* ui, GrProduction* P, const GrDrawList* L, size_t a, s
 void gr_scene_draw(GrUi* ui, GrProduction* P, GrObjId scene, GrRectF stage, bool layout, float alpha, GrDrawList* scratch) {
     GrCanvas* c = ui->canvas;
     const GrScene* sc = gr_scene_get(P, scene);
-    if (!sc || stage.w <= 0.0f || !gr_canvas_visible(c, stage)) return;
+    if (!sc || stage.w <= 0.0f || !gr_canvas_visible(c, stage)) { gr_pictures_skip(); return; }
     const float k = stage.w / (float)sc->w;
     gr_canvas_rect(c, stage, gr_color_alpha(sc->bg | 0xFF000000u, alpha), 0.0f);
     /* Drawn at k screen pixels per canvas pixel: what would be under half a screen pixel is never flattened */
     /* and a view on the window's thread draws a frame's worth at most: the topmost, with a word that it is simplified */
     bool cut = false;
     gr_scene_flatten_at(P, scene, scratch, layout, 0.5f / fmaxf(k, 1e-6f), GR_SCENE_DRAW_MAX, &cut);
+    for (size_t i = 0; i < scratch->count; ++i) if (scratch->items[i].op == GR_OP_ITEM && scratch->items[i].kind == GR_LK_SOURCE) gr_pictures_use(P, scratch->items[i].source);
     const GrRectI outer = gr_canvas_clip_push(c, gr_recti_of(stage));
     const float line = fmaxf(1.0f, gr_px(ui, 1.0f));
     /* Runs of elements (with what sits inside groups and clipping sets drawn apart) go to the card; at the top
-       level, what the canvas draws itself breaks them: titles, and in the layout every source's box */
+       level, what the canvas draws itself breaks them: titles */
     size_t run = 0;                             /* where the run being gathered began */
     int marks = 0;                              /* groups and sets open */
     bool first = true;
@@ -195,57 +219,45 @@ void gr_scene_draw(GrUi* ui, GrProduction* P, GrObjId scene, GrRectF stage, bool
             if (it->op == GR_OP_END) { if (marks) marks--; continue; }
             if (it->kind != GR_LK_SOURCE || (it->flags & GR_ITEM_FRAME) || marks) continue;
             s = gr_src_get(P, it->source);
-            canvas_item = layout || !s || s->kind == GR_SRC_TITLE;
+            canvas_item = !s || s->kind == GR_SRC_TITLE;
             if (!canvas_item) continue;
         }
         /* the run so far, then this item on the canvas */
         if (i > run) {
             draw_run(ui, P, scratch, run, i, stage, k, first ? (sc->bg | 0xFF000000u) : 0, alpha);
             first = false;
-            /* the slates' names over them */
-            if (!layout)
-                for (size_t j = run; j < i; ++j) {
-                    const GrDrawItem* sl = &scratch->items[j];
-                    if (sl->op != GR_OP_ITEM || sl->kind != GR_LK_SOURCE || (sl->flags & GR_ITEM_FRAME) || j + GR_SCENE_LABEL_MAX < scratch->count) continue;
-                    const GrSource* ss = gr_src_get(P, sl->source);
-                    if (!ss || ss->kind == GR_SRC_COLOR) continue;
-                    const GrRectF r = { stage.x + sl->x * k, stage.y + sl->y * k, sl->w * k, sl->h * k };
-                    if (r.w < gr_px(ui, 24.0f) || r.h < gr_px(ui, 14.0f) || !gr_canvas_visible(c, r)) continue;
-                    const float lp = GR_CLAMP(r.h * 0.08f, gr_px(ui, 9.0f), gr_px(ui, 18.0f));
-                    text_in(ui, (GrRectF){ r.x, r.y + r.h * 0.5f - lp, r.w, lp * 1.6f }, ss->name, lp, 600, gr_color_alpha(GR_C_TEXT_DIM, alpha * sl->opacity), true);
-                }
+            /* names over the slates (no picture yet, or why there is none); in the layout, what is hidden or
+               missing as a ghost, so it can still be found and taken */
+            for (size_t j = run; j < i; ++j) {
+                const GrDrawItem* sl = &scratch->items[j];
+                if (sl->op != GR_OP_ITEM || sl->kind != GR_LK_SOURCE || (sl->flags & GR_ITEM_FRAME) || j + GR_SCENE_LABEL_MAX < scratch->count) continue;
+                const GrSource* ss = gr_src_get(P, sl->source);
+                if (!ss || ss->kind == GR_SRC_COLOR) continue;
+                const bool ghost = layout && (sl->state & (GR_ITEM_HIDDEN | GR_ITEM_MISSING));
+                const GrRectF r = { stage.x + sl->x * k, stage.y + sl->y * k, sl->w * k, sl->h * k };
+                if (!gr_canvas_visible(c, r)) continue;
+                int pw, ph;
+                bool op;
+                if (ghost) {
+                    const GrColor kc = sl->state & GR_ITEM_MISSING ? GR_C_WARN : kind_color(ss);
+                    gr_canvas_frame(c, r, gr_color_alpha(kc, 0.06f * alpha), 0.0f, line, gr_color_alpha(kc, 0.45f * alpha));
+                } else if (gr_pictures_get(P, sl->source, ui->dev, 0.0f, &pw, &ph, &op)) continue;
+                if (r.w < gr_px(ui, 24.0f) || r.h < gr_px(ui, 14.0f)) continue;
+                const float lp = GR_CLAMP(r.h * 0.08f, gr_px(ui, 9.0f), gr_px(ui, 18.0f)), a = alpha * (ghost ? 0.5f : sl->opacity);
+                wchar_t why[96];
+                const wchar_t* w = sl->state & GR_ITEM_MISSING ? L"Missing, and no spare to take over" : ghost ? NULL : gr_pictures_why(P, sl->source, why, 96);
+                text_in(ui, (GrRectF){ r.x, r.y + r.h * 0.5f - lp, r.w, lp * 1.6f }, ss->name, lp, 600, gr_color_alpha(GR_C_TEXT_DIM, a), true);
+                if (w && r.h > lp * 4.0f) text_in(ui, (GrRectF){ r.x, r.y + r.h * 0.5f + lp * 0.8f, r.w, lp * 1.4f }, w, lp * 0.8f, 400, gr_color_alpha(GR_C_WARN, a), true);
+            }
         }
         run = i + 1;
         if (!it || !s) continue;
         first = false;
         const GrRectF r = { stage.x + it->x * k, stage.y + it->y * k, it->w * k, it->h * k };
         if (!gr_canvas_visible(c, r)) continue;
-        const bool tiny = r.w < gr_px(ui, 24.0f) || r.h < gr_px(ui, 14.0f) ||   /* too small for any label, */
-                          i + GR_SCENE_LABEL_MAX < scratch->count;                 /* or too far down to read it */
         GrRectI inner = outer;
         if (it->clip_w > 0.0f) inner = gr_canvas_clip_push(c, gr_recti_of((GrRectF){ stage.x + it->clip_x * k, stage.y + it->clip_y * k, it->clip_w * k, it->clip_h * k }));
-        const float a = layout ? alpha * (it->state & GR_ITEM_HIDDEN ? 0.35f : fmaxf(0.5f, it->opacity)) : alpha * it->opacity;
-        if (layout) {
-            const GrColor kc = it->state & GR_ITEM_MISSING ? GR_C_WARN : kind_color(s);
-            gr_canvas_frame(c, r, gr_color_alpha(kc, (s->kind == GR_SRC_COLOR ? 0.55f : 0.16f) * a), 0.0f, line, gr_color_alpha(kc, 0.9f * a));
-            if (s->kind == GR_SRC_TITLE) draw_title(ui, s, r, a * 0.9f);
-            const float lp = GR_CLAMP(r.h * 0.14f, gr_px(ui, 9.0f), gr_px(ui, 12.0f));
-            /* Its name, where it does not cover what a title shows of itself */
-            if (!tiny && (s->kind != GR_SRC_TITLE || r.h > lp * 6.0f)) text_in(ui, (GrRectF){ r.x + gr_px(ui, 5.0f), r.y + gr_px(ui, 3.0f), r.w - gr_px(ui, 10.0f), lp * 1.4f }, s->name, lp, 600, gr_color_alpha(GR_C_TEXT, a), false);
-            if (!tiny && (it->state & GR_ITEM_MISSING)) text_in(ui, (GrRectF){ r.x, r.y + r.h * 0.5f - lp, r.w, lp * 2.0f }, L"Missing, and no spare to take over", lp, 400, gr_color_alpha(GR_C_WARN, a), true);
-        } else {
-            switch (s->kind) {
-                case GR_SRC_COLOR: gr_canvas_rect(c, r, gr_color_alpha(s->color | 0xFF000000u, a), 0.0f); break;
-                case GR_SRC_TITLE: draw_title(ui, s, r, a); break;
-                default: {
-                    /* A slate: what will be there, until its picture is composed on the card */
-                    gr_canvas_frame(c, r, gr_color_alpha(GR_RGB(0x1A1A21), a), 0.0f, line, gr_color_alpha(GR_RGB(0x2E2E38), a));
-                    const float lp = GR_CLAMP(r.h * 0.08f, gr_px(ui, 9.0f), gr_px(ui, 18.0f));
-                    if (!tiny) text_in(ui, (GrRectF){ r.x, r.y + r.h * 0.5f - lp, r.w, lp * 1.6f }, s->name, lp, 600, gr_color_alpha(GR_C_TEXT_DIM, a), true);
-                    break;
-                }
-            }
-        }
+        if (s->kind == GR_SRC_TITLE) draw_title(ui, s, r, alpha * (it->state & GR_ITEM_HIDDEN ? 0.3f : it->opacity));
         if (it->clip_w > 0.0f) gr_canvas_clip(c, inner);
     }
     /* A nested scene is no item of its own: its box is drawn over what it holds, so it can be found and taken */

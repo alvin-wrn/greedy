@@ -31,6 +31,7 @@
 #include "ui/gr_tasks_panel.h"
 #include "ui/gr_videoproc_panel.h"
 #include "ui/gr_mixer_panel.h"
+#include "scene/gr_pictures.h"
 #include "scene/gr_sound.h"
 #include "ui/gr_audioproc_panel.h"
 #include "scene/gr_studio.h"
@@ -361,6 +362,7 @@ static void gpu_down(App* a) {
     gr_pace_retry_off(&a->pace);
     gr_ws_device_lost(&a->ws);                 /* its windows' swap chains and surfaces first: they are the device's */
     gr_preview_device_lost();
+    gr_pictures_lost();
     gr_scene_draw_lost();
     if (a->canvas) gr_canvas_unbind(a->canvas);
     gr_swap_destroy(&a->swap);
@@ -1192,6 +1194,7 @@ static LRESULT wndproc_body(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == TIMER_STUDIO) {
                 const bool fast = gr_studio_tick();
                 gr_sound_tick();
+                gr_pictures_tick(gr_studio());
                 if (fast != a->studio_fast) { a->studio_fast = fast; SetTimer(h, TIMER_STUDIO, fast ? 15 : 250, NULL); }
                 return 0;
             }
@@ -1358,6 +1361,7 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     gr_devices_start();
     gr_buses_start();
     gr_preview_start();
+    gr_pictures_start();
     gr_studio_start();
     gr_sound_start();
     gr_event_subscribe(gr_studio_topic(), on_studio, a);
@@ -1468,6 +1472,7 @@ done:
     gr_mixer_panel_destroy(a->mixer_panel);
     gr_sound_stop();
     gr_studio_stop();
+    gr_pictures_stop();
     gr_preview_stop();
     gr_devices_stop();
     gr_buses_stop();

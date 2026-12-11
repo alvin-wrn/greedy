@@ -3,6 +3,7 @@
 #include "base/gr_events.h"
 #include "media/gr_preview.h"
 #include "scene/gr_studio.h"
+#include "scene/gr_pictures.h"
 #include "ui/gr_scenedraw.h"
 #include "ui/gr_buswire.h"
 #include "ui/gr_controls.h"
@@ -42,7 +43,7 @@ typedef struct View {
     bool            whole;                  /* an audio file: all of it in view */
     float           mx, my;                 /* the mouse, while over the body */
     bool            over;
-    int             sub_studio;
+    int             sub_studio, sub_pictures;
     GrDrawList      scratch;                /* a scene's draw list, kept between frames */
     GrGradeUi*      grade;                  /* the colour tools: tabs in the bar, tools over the picture */
     GrRectF         shown;                  /* where the picture went, fitted */
@@ -60,6 +61,7 @@ static View* view_of(GrPanel* p) { return (View*)p->ctx; }
 static void follow(View* v) {
     const bool on = v->panel.shown;
     if (on != v->watching) { v->watching = on; gr_preview_watch(on); }
+    if (!on || v->src.kind != GR_PREVIEW_SCENE) gr_pictures_hide(GR_VIEW_PREVIEW);
     const bool bus = on && v->src.kind == GR_PREVIEW_BUS;
     if (bus != v->bus_watch) { v->bus_watch = bus; gr_buses_watch(bus); }
 }
@@ -687,8 +689,7 @@ static void centered(GrUi* ui, GrRectF r, const wchar_t* big, const wchar_t* sma
     }
 }
 
-/* A scene, or the bank on air: drawn from the production as it is now, transitions as they move */
-static void draw_scene(View* v, GrUi* ui, GrRectF s) {
+static void scene_picture(View* v, GrUi* ui, GrRectF s) {
     GrProduction* P = gr_studio();
     const GrBank* b = P->banks.count ? &P->banks.items[0] : NULL;
     const GrRectF box = { s.x + gr_px(ui, 8.0f), s.y + gr_px(ui, 8.0f), s.w - gr_px(ui, 16.0f), s.h - gr_px(ui, 16.0f) };
@@ -700,6 +701,20 @@ static void draw_scene(View* v, GrUi* ui, GrRectF s) {
     const GrScene* sc = gr_scene_get(P, (GrObjId)v->src.ext);
     if (!sc) { centered(ui, s, L"This scene is gone", NULL); return; }
     gr_scene_draw(ui, P, sc->id, gr_scene_fit(box, sc->w, sc->h), false, 1.0f, &v->scratch);
+}
+
+/* A scene, or the bank on air: drawn from the production as it is now, transitions as they move, with the live
+   pictures of what is in it */
+static void draw_scene(View* v, GrUi* ui, GrRectF s) {
+    gr_pictures_begin(GR_VIEW_PREVIEW);
+    scene_picture(v, ui, s);
+    gr_pictures_end();
+}
+
+static void on_pictures(void* ctx, const GrEvent* e) {
+    (void)e;
+    View* v = (View*)ctx;
+    if (v->src.kind == GR_PREVIEW_SCENE && v->panel.shown) gr_panel_damage(&v->panel, v->stage);
 }
 
 static void on_studio(void* ctx, const GrEvent* e) {
@@ -859,6 +874,7 @@ GrPanel* gr_preview_panel_create(void) {
     v->sub = gr_event_subscribe(gr_preview_topic(), on_preview, v);
     v->sub_meter = gr_event_subscribe(gr_buses_topic(), on_meter, v);
     v->sub_studio = gr_event_subscribe(gr_studio_topic(), on_studio, v);
+    v->sub_pictures = gr_event_subscribe(gr_pictures_topic(), on_pictures, v);
     return &v->panel;
 }
 
@@ -868,6 +884,8 @@ void gr_preview_panel_destroy(GrPanel* p) {
     gr_event_unsubscribe(v->sub);
     gr_event_unsubscribe(v->sub_meter);
     gr_event_unsubscribe(v->sub_studio);
+    gr_event_unsubscribe(v->sub_pictures);
+    gr_pictures_hide(GR_VIEW_PREVIEW);
     gr_drawlist_free(&v->scratch);
     gr_gradeui_destroy(v->grade);
     if (v->watching) gr_preview_watch(false);

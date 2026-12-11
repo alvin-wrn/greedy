@@ -35,7 +35,7 @@ static GrDrawList L;
 static bool draw(GrColor under) {
     gr_scene_flatten(&P, SC, &L);
     const GrDesignView v = { W, H, 1.0f, 0.0f, 0.0f };
-    if (!gr_design_draw(G, &D, &L, 0, L.count, &v, under, 0)) return false;
+    if (!gr_design_draw(G, &D, &L, NULL, 0, L.count, &v, under, 0)) return false;
     return gr_design_read(G, &D, 0, img);
 }
 /* channels 0..1, premultiplied */
@@ -319,7 +319,7 @@ static double gpu_ms(void (*fn)(void), int reps) {
 }
 
 static GrDesignView BV = { 1920, 1080, 1.0f, 0.0f, 0.0f };
-static void bench_draw(void) { gr_design_draw(G, &D, &L, 0, L.count, &BV, 0xFF000000u, 1); }
+static void bench_draw(void) { gr_design_draw(G, &D, &L, NULL, 0, L.count, &BV, 0xFF000000u, 1); }
 
 static void bench(void) {
     printf("At scale:\n");

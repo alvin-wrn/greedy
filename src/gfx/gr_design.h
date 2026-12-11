@@ -16,7 +16,7 @@
      shadow and inner glow within; a layer blur on its content. Separable Gaussian blurs, made at a reduced
      size for large radii.
 
-   Sources are not drawn here: the caller draws them, and calls this for the runs of elements between. */
+   Sources are given as rectangles with their pictures (GrDesignPic); one that isn't is not drawn. */
 
 #include "gfx/gr_device.h"
 #include "scene/gr_scene.h"
@@ -34,10 +34,14 @@ void      gr_design_lost(GrDesign* g);          /* lets go of everything on the 
 /* The picture: w x h pixels; the canvas point (ox, oy) at its top left; k pixels per canvas pixel */
 typedef struct GrDesignView { int w, h; float k, ox, oy; } GrDesignView;
 
-/* Items [from, to) of a flattened list into picture `slot` (0..GR_DESIGN_SLOTS-1), over `under` (0: transparent; the
+/* A source's picture, drawn in place of its item's fill (the item given as a rectangle): premultiplied; opaque:
+   its alpha is not read. Cropped as the item says, keyed by its look's key when its blend is a key. */
+typedef struct GrDesignPic { ID3D11ShaderResourceView* srv; bool opaque; } GrDesignPic;
+
+/* Items [from, to) of a flattened list (pics: one for each item of the list, or NULL) into picture `slot` (0..GR_DESIGN_SLOTS-1), over `under` (0: transparent; the
    scene's background when nothing else is below, so blend modes have something to work on). Returns the
    picture, premultiplied BGRA, valid until the slot is drawn again; NULL if it couldn't be drawn. */
-ID3D11ShaderResourceView* gr_design_draw(GrDesign* g, GrDevice* d, const GrDrawList* list, size_t from, size_t to,
+ID3D11ShaderResourceView* gr_design_draw(GrDesign* g, GrDevice* d, const GrDrawList* list, const GrDesignPic* pics, size_t from, size_t to,
                                          const GrDesignView* v, GrColor under, int slot);
 
 /* A free picture slot for frame rame (slots taken in an earlier frame are free again, its pictures shown);

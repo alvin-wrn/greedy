@@ -83,7 +83,7 @@ static const char kHlsl[] =
 /* Item: a0 a1 the screen-to-local matrix (i0 i1 i2 i3 / i4 i5) and the box; a2 radii; a3 mode (0 distance
    field, 1 masks), stroke width, align, join; a4 a5 a6 fill (kind angle cx cy / scale row opacity stroke-on /
    solid); a7 a8 a9 stroke (the same / scale row fill-mask stroke-mask / solid); a10 the masks' offsets; a11 a12 where the fill's and the stroke's masks lie on the screen (outside, the atlas holds other masks) */
-"float4 item(VI t) {\n"
+"float4 item(VI t, bool pic) {\n"
 "    float2 px = t.pos.xy;\n"
 "    float2 l = float2(t.a0.x * px.x + t.a0.z * px.y + t.a1.x, t.a0.y * px.x + t.a0.w * px.y + t.a1.y);\n"
 "    float2 sz = t.a1.zw;\n"
@@ -103,11 +103,29 @@ static const char kHlsl[] =
 "    }\n"
 "    if (t.a8.z > 0.5) covF = all(px >= t.a11.xy) && all(px < t.a11.zw) ? masks.Load(int3(px + t.a10.xy, 0)) : 0.0;\n"
 "    if (t.a8.w > 0.5) { float m = all(px >= t.a12.xy) && all(px < t.a12.zw) ? masks.Load(int3(px + t.a10.zw, 0)) : 0.0; covS = t.a3.z < 0.5 ? min(m, covF) : (t.a3.z > 1.5 ? m * (1.0 - covF) : m); }\n"
+/* a picture (a source's): its part in a6 (corner, size), opaque in a5.x; keyed out by a7.x: 1 dark parts, 2 a colour (a9 rgb, a7.y how near) */
+"    if (pic) {\n"
+"        float4 c = t0.SampleBias(lin, t.a6.xy + l / sz * t.a6.zw, -0.6);\n"
+"        if (t.a5.x > 0.5) c.a = 1.0;\n"
+"        if (t.a7.x > 0.5) { float3 s = c.a > 0.0 ? c.rgb / c.a : 0.0; float k;\n"
+"            if (t.a7.x < 1.5) k = smoothstep(t.a7.y, t.a7.y + 0.08, dot(s, float3(0.2126, 0.7152, 0.0722)));\n"
+"            else { float2 cs = float2(s.b - dot(s, float3(0.299, 0.587, 0.114)), s.r - dot(s, float3(0.299, 0.587, 0.114)));\n"
+"                float2 ck = float2(t.a9.b - dot(t.a9.rgb, float3(0.299, 0.587, 0.114)), t.a9.r - dot(t.a9.rgb, float3(0.299, 0.587, 0.114)));\n"
+"                float n = max(length(ck), 1e-4), along = max(dot(cs, ck) / n, 0.0);\n"
+"                k = smoothstep(t.a7.y, t.a7.y + 0.12, length(cs - ck));\n"
+/* what spills of the key's colour onto what stays is taken out */
+"                float2 off = ck / n * along * (1.0 - smoothstep(0.0, t.a7.y * 2.0 + 0.24, length(cs - ck)));\n"
+"                float y = dot(s, float3(0.299, 0.587, 0.114)); cs -= off;\n"
+"                s = saturate(float3(y + cs.y, y - cs.x * 0.194 - cs.y * 0.509, y + cs.x)); }\n"
+"            c = float4(s * c.a * k, c.a * k); }\n"
+"        return c * (covF * t.a5.z);\n"
+"    }\n"
 "    float4 F = t.a4.x > 0.5 ? paint(t.a4, t.a5.x, t.a5.y, t.a6, l, sz) * covF : 0.0;\n"
 "    float4 S = strokeOn ? paint(t.a7, t.a8.x, t.a8.y, t.a9, l, sz) * covS : 0.0;\n"
 "    return (S + F * (1.0 - S.a)) * t.a5.z;\n"
 "}\n"
-"float4 ps_item(VI t) : SV_Target { return item(t); }\n"
+"float4 ps_item(VI t) : SV_Target { return item(t, false); }\n"
+"float4 ps_picture(VI t) : SV_Target { return item(t, true); }\n"
 /* W3C's blend modes, on colours as they are encoded; GrBlend's order */
 "float3 hardlight(float3 b, float3 s) { return s <= 0.5 ? b * 2.0 * s : 1.0 - (1.0 - b) * (1.0 - (2.0 * s - 1.0)); }\n"
 "float3 softd(float3 b) { return b <= 0.25 ? ((16.0 * b - 12.0) * b + 4.0) * b : sqrt(b); }\n"
@@ -194,8 +212,8 @@ static const char kHlsl[] =
 "}\n"
 "float4 ps_final(VO i) : SV_Target { float4 c = t0.Load(int3(i.pos.xy, 0)); c.a = saturate(c.a); c.rgb = clamp(c.rgb, 0.0, c.a); return c; }\n";
 
-enum { PS_ITEM, PS_COMPOSE, PS_DOWN, PS_BLUR, PS_EFFECT, PS_FINAL, NPS };
-static const char* const kEntries[NPS] = { "ps_item", "ps_compose", "ps_down", "ps_blur", "ps_effect", "ps_final" };
+enum { PS_ITEM, PS_COMPOSE, PS_DOWN, PS_BLUR, PS_EFFECT, PS_FINAL, PS_PICTURE, NPS };
+static const char* const kEntries[NPS] = { "ps_item", "ps_compose", "ps_down", "ps_blur", "ps_effect", "ps_final", "ps_picture" };
 
 static GrBytecode    s_vs, s_vsi, s_ps[NPS];
 static volatile LONG s_state;          /* 0 not started, 1 compiling, 2 ready, 3 failed */
@@ -234,6 +252,9 @@ struct GrDesign {
     GR_VEC(float) batch;                /* 56 floats an element: its quad and a0..a12 */
     Tex* batch_to;
     ID3D11BlendState* batch_bs;
+    ID3D11ShaderResourceView* batch_pic;
+    const GrDrawItem* items;            /* the run being drawn, and its items' pictures */
+    const GrDesignPic* pics;
     ID3D11VertexShader* cur_vs;
     ID3D11PixelShader* ps[NPS];
     ID3D11SamplerState* lin;
@@ -474,8 +495,8 @@ static void flush(GrDesign* g) {
     memcpy(m.pData, g->batch.items, n * 224);
     cx->lpVtbl->Unmap(cx, (ID3D11Resource*)g->ibuf, 0);
     Tex* to = g->batch_to;
-    ID3D11ShaderResourceView* none[3] = { NULL, NULL, NULL };
-    setup(g, to->rtv, to->w, to->h, (Box){ 0, 0, to->w, to->h }, g->batch_bs, PS_ITEM, g->vsi, none);
+    ID3D11ShaderResourceView* in[3] = { g->batch_pic, NULL, NULL };
+    setup(g, to->rtv, to->w, to->h, (Box){ 0, 0, to->w, to->h }, g->batch_bs, g->batch_pic ? PS_PICTURE : PS_ITEM, g->vsi, in);
     /* the constant buffer holds the target's size for the vertex shader */
     D3D11_MAPPED_SUBRESOURCE c;
     if (SUCCEEDED(cx->lpVtbl->Map(cx, (ID3D11Resource*)g->cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &c))) {
@@ -488,8 +509,8 @@ static void flush(GrDesign* g) {
 }
 
 /* An element to draw into `to`: its quad and values, drawn with the others like it */
-static void batch_add(GrDesign* g, Tex* to, ID3D11BlendState* bs, Box q, const float* k52) {
-    if (g->batch.count && (g->batch_to != to || g->batch_bs != bs)) flush(g);
+static void batch_add(GrDesign* g, Tex* to, ID3D11BlendState* bs, ID3D11ShaderResourceView* pic, Box q, const float* k52) {
+    if (g->batch.count && (g->batch_to != to || g->batch_bs != bs || g->batch_pic != pic)) flush(g);
     if (!gr_vec_reserve(&g->batch, g->batch.count + 56)) return;
     float* p = g->batch.items + g->batch.count;
     p[0] = (float)q.x0; p[1] = (float)q.y0; p[2] = (float)q.x1; p[3] = (float)q.y1;
@@ -497,6 +518,7 @@ static void batch_add(GrDesign* g, Tex* to, ID3D11BlendState* bs, Box q, const f
     g->batch.count += 56;
     g->batch_to = to;
     g->batch_bs = bs;
+    g->batch_pic = pic;
 }
 
 /* One quad over `area` of `to` (whose size is w x h), through a pixel shader, reading srv (t2..t4) */
@@ -938,7 +960,15 @@ static Box draw_element(GrDesign* g, const GrDrawItem* it, Tex* to, ID3D11BlendS
     if (box_empty(area)) return area;
     /* drawn apart: what will be read of `to` (the styles reach `margin` past it) cleared first */
     if (margin >= 0) clear(g, to, box_grow(area, margin));
-    batch_add(g, to, bs, area, k);
+    const GrDesignPic* pic = g->pics && it->op == GR_OP_ITEM ? &g->pics[it - g->items] : NULL;
+    if (pic && pic->srv) {
+        k[20] = pic->opaque ? 1.0f : 0.0f;
+        k[24] = it->crop_l; k[25] = it->crop_t; k[26] = fmaxf(0.0f, 1.0f - it->crop_l - it->crop_r); k[27] = fmaxf(0.0f, 1.0f - it->crop_t - it->crop_b);
+        k[28] = it->blend == GR_BLEND_LUMA_KEY ? 1.0f : it->blend == GR_BLEND_CHROMA_KEY ? 2.0f : 0.0f;
+        k[29] = l->key_tol;
+        color4(l->key_color | 0xFF000000u, 1.0f, k + 36);
+    }
+    batch_add(g, to, bs, pic ? pic->srv : NULL, area, k);
     return area;
 }
 
@@ -1173,7 +1203,8 @@ static void prefetch(GrDesign* g, const GrDrawList* list, size_t from, size_t to
     work_release(w);
 }
 
-ID3D11ShaderResourceView* gr_design_draw(GrDesign* g, GrDevice* d, const GrDrawList* list, size_t from, size_t to,                                         const GrDesignView* v, GrColor under, int slot) {
+ID3D11ShaderResourceView* gr_design_draw(GrDesign* g, GrDevice* d, const GrDrawList* list, const GrDesignPic* pics, size_t from, size_t to,
+                                         const GrDesignView* v, GrColor under, int slot) {
     if (!g || !d || !list || !v || v->w <= 0 || v->h <= 0 || slot < 0 || slot >= SLOTS || !bind(g, d)) return NULL;
     const int w = GR_MIN(v->w, 8192), h = GR_MIN(v->h, 8192);
     if (!sized(g, w, h)) return NULL;
@@ -1181,6 +1212,8 @@ ID3D11ShaderResourceView* gr_design_draw(GrDesign* g, GrDevice* d, const GrDrawL
     g->rows = 0;
     gr_map_clear(&g->ramp_rows);
     g->rasterised = 0;
+    g->items = list->items;
+    g->pics = pics;
     ID3D11DeviceContext* cx = g->cx;
     cx->lpVtbl->IASetInputLayout(cx, NULL);
     cx->lpVtbl->IASetPrimitiveTopology(cx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -1252,6 +1285,7 @@ ID3D11ShaderResourceView* gr_design_draw(GrDesign* g, GrDevice* d, const GrDrawL
     cx->lpVtbl->RSSetState(cx, NULL);
     cx->lpVtbl->OMSetBlendState(cx, NULL, NULL, 0xFFFFFFFFu);
     g->bound = false;
+    g->pics = NULL;
     return o->srv;
 }
 
