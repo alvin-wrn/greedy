@@ -26,6 +26,8 @@ GrObjId       gr_studio_edited(void);        /* 0: none said: the scene in previ
 bool          gr_studio_live(void);
 /* Animating by doing (scene/gr_animate): one at a time; it ticks with the rest, and stops when another scene is edited */
 GrAnimator*   gr_studio_animator(void);
+/* What went wrong opening the production's file, for the operator ("": nothing) */
+const wchar_t* gr_studio_notice(void);
 /* A signal came (a key, a device's button, a MIDI message): the tasks it sets off run; how many */
 int           gr_studio_signal(const GrSignal* s);
 

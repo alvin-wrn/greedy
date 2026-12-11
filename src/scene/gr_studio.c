@@ -1,6 +1,7 @@
 #include "scene/gr_studio.h"
 #include "base/gr_events.h"
 #include "base/gr_fault.h"
+#include "base/gr_incident.h"
 #include "base/gr_log.h"
 #include "base/gr_settings.h"
 #include "base/gr_writer.h"
@@ -13,7 +14,8 @@ static GrProduction g_prod;
 static uint32_t g_topic;
 static bool g_posted;               /* a change event is on its way: the next changes ride on it */
 static GrTime g_changed_at;
-static wchar_t g_path[MAX_PATH];
+static wchar_t g_path[MAX_PATH];    /* where it is saved (empty: nowhere) */
+static wchar_t g_notice[160];
 static int g_sub, g_files_sub, g_comp_sub;
 
 /* The presence thread found a file come or go: sources follow */
@@ -72,10 +74,27 @@ void gr_studio_start(void) {
         swprintf(g_path, MAX_PATH, L"%ls\\%ls.greedy", dir, gr_settings_workspace() ? gr_settings_workspace() : L"default");
         CoTaskMemFree(appdata);
     }
-    if (g_path[0] && GetFileAttributesW(g_path) != INVALID_FILE_ATTRIBUTES) {
-        if (!gr_prod_load(&g_prod, g_path)) { gr_log("Studio   %ls", g_prod.error); gr_prod_free(&g_prod); fresh(&g_prod); }
-    } else {
-        fresh(&g_prod);
+    wchar_t from[MAX_PATH], kept[MAX_PATH] = L"";
+    wcscpy(from, g_path);
+    const GrOpened how = from[0] ? gr_prod_open(&g_prod, from, g_path, kept) : GR_OPENED_NONE;
+    const wchar_t* name = wcsrchr(kept[0] ? kept : g_path, L'\\');
+    name = name ? name + 1 : L"";
+    g_notice[0] = 0;
+    switch (how) {
+        case GR_OPENED_OK: case GR_OPENED_NONE: break;
+        case GR_OPENED_CUT: swprintf(g_notice, 160, L"The production's file was damaged: what could be read is here, the file is kept as %.80ls", name); break;
+        case GR_OPENED_BAD: swprintf(g_notice, 160, L"The production's file was damaged and couldn't be read: it is kept as %.80ls", name); break;
+        case GR_OPENED_AWAY:
+            if (g_path[0]) swprintf(g_notice, 160, L"The production's file couldn't be opened and is left alone: this is saved as %.80ls", name);
+            else wcscpy(g_notice, L"The production's file couldn't be opened: what you do now is not being saved");
+            break;
+    }
+    if (!g_prod.scenes.count && !g_prod.sources.count && how != GR_OPENED_OK) fresh(&g_prod);
+    if (g_notice[0]) {
+        char u[600] = "";
+        WideCharToMultiByte(CP_UTF8, 0, g_notice, -1, u, (int)sizeof u - 1, NULL, NULL);
+        gr_incident(GR_INC_ERROR, GR_COMP_CORE, "production.open", "%s", u);
+        gr_log("Studio   %ls (%ls)", g_notice, from);
     }
     gr_prod_resolve(&g_prod);
     g_prod.changed = changed;
@@ -102,6 +121,7 @@ void gr_studio_stop(void) {
 GrProduction* gr_studio(void) { return &g_prod; }
 uint32_t gr_studio_topic(void) { return g_topic; }
 const wchar_t* gr_studio_path(void) { return g_path; }
+const wchar_t* gr_studio_notice(void) { return g_notice; }
 
 bool gr_studio_busy(void) { return gr_prod_moving(&g_prod) || g_anim.on; }
 

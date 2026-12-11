@@ -298,6 +298,7 @@ static void update_status(App* a) {
     }
     /* A fault was contained: first of all, until Greedy is started again */
     wchar_t ft[160] = L"";
+    wcsncpy(ft, gr_studio_notice(), 159);
     if (gr_fault_contained()) wcscpy(ft, L"Something failed and was stopped: restart Greedy when you can");
     set_item(a, ITEM_FAULT, GR_STATUS_LEFT, -1, GR_C_WARN, ft);
     set_item(a, ITEM_GPU, GR_STATUS_LEFT, 0, a->has_dev && !a->dev.warp ? GR_C_ACCENT : GR_C_WARN, t);

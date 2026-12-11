@@ -329,6 +329,16 @@ bool      gr_prod_save(GrProduction* P, const wchar_t* path);
 /* The file's contents, malloc'd (NULL: out of memory), to be written elsewhere; the caller clears dirty */
 char*     gr_prod_text(GrProduction* P, size_t* len);
 bool      gr_prod_load(GrProduction* P, const wchar_t* path);   /* replaces what it holds; false: error says why */
+/* Opening the file a production is kept in without ever losing what is there: what can't be read, or not
+   whole, is copied aside before anything is saved over it; if not even that can be done, `save` is another file */
+typedef enum GrOpened {
+    GR_OPENED_OK,                               /* read whole */
+    GR_OPENED_NONE,                             /* there is no such file: a new production */
+    GR_OPENED_CUT,                              /* read in part, the file kept aside */
+    GR_OPENED_BAD,                              /* not a production: P is empty, the file kept aside */
+    GR_OPENED_AWAY                              /* it couldn't be read, or kept aside: it is left alone, and changes go to another file */
+} GrOpened;
+GrOpened  gr_prod_open(GrProduction* P, const wchar_t* path, wchar_t save[MAX_PATH], wchar_t kept[MAX_PATH]);   /* save "": nowhere safe. kept: the copy */
 /* Device sources found again (by kind and key) among the resources present, spares taken where allowed */
 void      gr_prod_resolve(GrProduction* P);
 /* Advances transitions and running tasks to `now`; true if anything changed */

@@ -2817,18 +2817,20 @@ static bool head(const char* s, const char* word, size_t n, unsigned* id) {
     return true;
 }
 
-bool gr_prod_load(GrProduction* P, const wchar_t* path) {
+typedef enum Loaded { LOAD_OK, LOAD_CUT, LOAD_BAD, LOAD_UNREAD, LOAD_NOMEM } Loaded;
+
+static Loaded load_file(GrProduction* P, const wchar_t* path) {
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-    if (h == INVALID_HANDLE_VALUE) { swprintf(P->error, 160, L"Cannot open %ls", path); return false; }
+    if (h == INVALID_HANDLE_VALUE) { swprintf(P->error, 160, L"Cannot open %ls", path); return LOAD_UNREAD; }
     LARGE_INTEGER size;
     char* text = NULL;
     bool read = GetFileSizeEx(h, &size) && size.QuadPart < ((LONGLONG)1 << 31) && (text = (char*)malloc((size_t)size.QuadPart + 1)) != NULL;
     DWORD got = 0;
     read = read && ReadFile(h, text, (DWORD)size.QuadPart, &got, NULL) && got == (DWORD)size.QuadPart;
     CloseHandle(h);
-    if (!read) { free(text); swprintf(P->error, 160, L"Cannot read %ls", path); return false; }
+    if (!read) { free(text); swprintf(P->error, 160, L"Cannot read %ls", path); return LOAD_UNREAD; }
     text[got] = 0;
-    if (strncmp(text, "greedy production", 17)) { free(text); swprintf(P->error, 160, L"Not a Greedy production"); return false; }
+    if (strncmp(text, "greedy production", 17)) { free(text); swprintf(P->error, 160, L"Not a Greedy production"); return LOAD_BAD; }
     gr_prod_free(P);
     GrObjType cur = GR_OBJ_TYPES;
     size_t ci = 0;                  /* index of the object being read */
@@ -3009,6 +3011,8 @@ bool gr_prod_load(GrProduction* P, const wchar_t* path) {
         }
         if (id > maxid) maxid = id;
     }
+    /* ended inside something, or with more after a nought: not as it was written */
+    const bool cut = cur != GR_OBJ_TYPES || in_layer || (size_t)(line - text) < got;
     free(text);
     for (size_t i = 0; i < P->tasks.count; ++i) gr_task_sort(&P->tasks.items[i]);
     stale(P);                                   /* ids and names were set as read */
@@ -3016,7 +3020,46 @@ bool gr_prod_load(GrProduction* P, const wchar_t* path) {
     if (!ok) swprintf(P->error, 160, L"Out of memory reading %ls", path);
     touch(P, GR_OBJ_TYPES, 0);
     P->dirty = false;
-    return ok;
+    return !ok ? LOAD_NOMEM : cut ? LOAD_CUT : LOAD_OK;
+}
+
+bool gr_prod_load(GrProduction* P, const wchar_t* path) {
+    const Loaded r = load_file(P, path);
+    return r == LOAD_OK || r == LOAD_CUT;
+}
+
+/* path with something before its extension */
+static bool beside(const wchar_t* path, const wchar_t* what, const wchar_t* ext, wchar_t out[MAX_PATH]) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    const wchar_t* dot = wcsrchr(path, L'.');
+    const int stem = dot && !wcschr(dot, L'\\') ? (int)(dot - path) : (int)wcslen(path);
+    const int n = swprintf(out, MAX_PATH, L"%.*ls.%ls-%04u%02u%02u-%02u%02u%02u%ls", stem, path, what, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, ext);
+    if (n < 0 || n >= MAX_PATH) out[0] = 0;
+    return out[0] != 0;
+}
+
+GrOpened gr_prod_open(GrProduction* P, const wchar_t* path, wchar_t save[MAX_PATH], wchar_t kept[MAX_PATH]) {
+    wcsncpy(save, path, MAX_PATH - 1);
+    save[MAX_PATH - 1] = 0;
+    kept[0] = 0;
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return GR_OPENED_NONE;
+    }
+    Loaded r = load_file(P, path);
+    for (int i = 0; r == LOAD_UNREAD && i < 5; ++i) { Sleep(100); r = load_file(P, path); }   /* an antivirus or a synced folder has it for a moment */
+    if (r == LOAD_OK) return GR_OPENED_OK;
+    if (r == LOAD_CUT || r == LOAD_BAD) {
+        if (beside(path, L"damaged", L".greedy", kept) && CopyFileW(path, kept, TRUE)) {
+            if (r == LOAD_BAD) gr_prod_free(P);
+            return r == LOAD_CUT ? GR_OPENED_CUT : GR_OPENED_BAD;
+        }
+        kept[0] = 0;
+    }
+    if (r != LOAD_CUT) gr_prod_free(P);
+    beside(path, L"new", L".greedy", save);
+    return GR_OPENED_AWAY;
 }
 
 /* ---- Steps as text ---------------------------------------------------------------------------------- */

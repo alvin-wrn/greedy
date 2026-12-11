@@ -1329,6 +1329,45 @@ static void animation(void) {
     free(t1); free(tt);
     DeleteFileW(path);
     gr_prod_free(&Q);
+    /* A file that can't be read is never saved over */
+    {
+        wchar_t dir[MAX_PATH], file[MAX_PATH], save[MAX_PATH], kept[MAX_PATH];
+        GetTempPathW(MAX_PATH, dir);
+        wcscat(dir, L"gr_opentest");
+        CreateDirectoryW(dir, NULL);
+        swprintf(file, MAX_PATH, L"%ls\\a.b.greedy", dir);
+        gr_prod_init(&Q);
+        CHECK(gr_prod_open(&Q, file, save, kept) == GR_OPENED_NONE && !wcscmp(save, file), "no file: a new production");
+        gr_prod_save(&P, file);
+        CHECK(gr_prod_open(&Q, file, save, kept) == GR_OPENED_OK && !wcscmp(save, file) && !kept[0], "a good one: nothing kept aside");
+        size_t len;
+        char* good = gr_prod_text(&P, &len);
+        FILE* f = _wfopen(file, L"wb"); fwrite(good, 1, len / 2, f); fclose(f);
+        CHECK(gr_prod_open(&Q, file, save, kept) == GR_OPENED_CUT && Q.scenes.count && GetFileAttributesW(kept) != INVALID_FILE_ATTRIBUTES, "cut short: what there is, and the file kept");
+        DeleteFileW(kept);
+        f = _wfopen(file, L"wb"); fwrite(good, 1, len, f); fclose(f);
+        f = _wfopen(file, L"r+b"); fseek(f, (long)(len / 2), SEEK_SET); for (size_t i = len / 2; i < len; ++i) fputc(0, f); fclose(f);
+        CHECK(gr_prod_open(&Q, file, save, kept) == GR_OPENED_CUT, "its second half all noughts");
+        DeleteFileW(kept);
+        f = _wfopen(file, L"wb"); fputs("not it", f); fclose(f);
+        CHECK(gr_prod_open(&Q, file, save, kept) == GR_OPENED_BAD && !Q.scenes.count && !wcscmp(save, file), "not a production: empty");
+        char back[16] = "";
+        f = _wfopen(kept, L"rb"); if (f) { fread(back, 1, 15, f); fclose(f); }
+        CHECK(!strcmp(back, "not it"), "the file kept byte for byte");
+        DeleteFileW(kept);
+        f = _wfopen(file, L"wb"); fclose(f);
+        CHECK(gr_prod_open(&Q, file, save, kept) == GR_OPENED_BAD, "an empty file too");
+        DeleteFileW(kept);
+        f = _wfopen(file, L"wb"); fwrite(good, 1, len, f); fclose(f);
+        HANDLE lock = CreateFileW(file, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(gr_prod_open(&Q, file, save, kept) == GR_OPENED_AWAY && wcscmp(save, file) && wcsstr(save, L"a.b.new-") && !kept[0], "held by another program: left alone, saved elsewhere");
+        CloseHandle(lock);
+        CHECK(gr_prod_open(&Q, file, save, kept) == GR_OPENED_OK, "and there the next time");
+        free(good);
+        gr_prod_free(&Q);
+        DeleteFileW(file);
+        RemoveDirectoryW(dir);
+    }
     /* How much it costs: 200 tracks on 50 layers of 1 000, found by id */
     {
         GrProduction B;
