@@ -57,6 +57,7 @@ struct GrPanelWin {
     POINT          press;
     /* Moved by its header with the window's own code, not Windows' move loop: the thread keeps running */
     bool           dragging, moved;
+    bool        rescaling;              /* taking another screen's scale: not asked again meanwhile */
     bool           occluded;        /* nothing of it to see: it looks again now and then */
     GrFrameStat    fstat;
     POINT          grab;            /* the cursor's offset from the window's top left corner */

@@ -1961,7 +1961,7 @@ static void layer_mat(const GrLayer* l, float* m) {
     m[5] = l->y + hh - (s * hw + c * hh);
 }
 /* The box a matrix puts a w x h layer in, as the older fields have it: centre, size, turn */
-static void item_box(GrDrawItem* it) {
+static inline void item_box(GrDrawItem* it) {
     const float* m = it->m;
     if (m[1] == 0.0f && m[2] == 0.0f && m[0] > 0.0f && m[3] > 0.0f) {          /* not turned: most layers */
         it->w = it->lw * m[0]; it->h = it->lh * m[3]; it->x = m[4]; it->y = m[5]; it->rot = 0.0f;
@@ -1974,16 +1974,20 @@ static void item_box(GrDrawItem* it) {
     it->rot = atan2f(m[1], m[0]) * 180.0f / 3.14159265f;
 }
 
+/* Compared by hand: without fast-math, fmaxf is a call into the C library, a thousand times a frame */
 static bool unseen(const GrDrawItem* it, float rw, float rh, bool plan, float minpx, float pad) {
     if (!plan && it->opacity < FLATTEN_MIN_OPAC) return true;
-    if (fmaxf(fabsf(it->w), fabsf(it->h)) + pad * 2.0f < minpx) return true;
-    /* Off the top canvas: by a circle round its box (and what its stroke and effects reach), which any rotation stays inside */
-    const float r = 0.5f * sqrtf(it->w * it->w + it->h * it->h) + pad, cx = it->x + it->w * 0.5f, cy = it->y + it->h * 0.5f;
-    if (cx + r < 0.0f || cy + r < 0.0f || cx - r > rw || cy - r > rh) return !plan;
-    if (it->clip_w > 0.0f && (it->clip_x + it->clip_w < 0.0f || it->clip_y + it->clip_h < 0.0f || it->clip_x > rw || it->clip_y > rh)) return !plan;
-    return false;
+    const float aw = fabsf(it->w), ah = fabsf(it->h);
+    if ((aw > ah ? aw : ah) + pad * 2.0f < minpx) return true;
+    if (plan) return false;
+    if (it->rot == 0.0f) {                              /* not turned, most layers: its box, as it is */
+        if (it->x + it->w + pad < 0.0f || it->y + it->h + pad < 0.0f || it->x - pad > rw || it->y - pad > rh) return true;
+    } else {                                            /* turned: the circle round its box, which any turn stays inside */
+        const float r = 0.5f * sqrtf(it->w * it->w + it->h * it->h) + pad, cx = it->x + it->w * 0.5f, cy = it->y + it->h * 0.5f;
+        if (cx + r < 0.0f || cy + r < 0.0f || cx - r > rw || cy - r > rh) return true;
+    }
+    return it->clip_w > 0.0f && (it->clip_x + it->clip_w < 0.0f || it->clip_y + it->clip_h < 0.0f || it->clip_x > rw || it->clip_y > rh);
 }
-
 /* How far past its box an element can draw: its stroke, its shadows and glows */
 static float reach(const GrLayer* l) {
     float p = 0.0f;
@@ -2002,7 +2006,7 @@ static bool isolates(const GrLayer* g) {
 }
 
 static void push_item(Flat* f, const GrDrawItem* it, int32_t look) {
-    if (!gr_vec_reserve(f->out, f->out->count + 1)) return;
+    if (f->out->count == f->out->cap && !gr_vec_reserve(f->out, f->out->count + 1)) return;
     GrDrawItem* x = &f->out->items[f->out->count++];
     *x = *it;
     if (look >= 0) x->look = (const GrLayer*)(intptr_t)(-(intptr_t)look - 2);    /* a copy's place: finish_list makes it a pointer */
@@ -2087,9 +2091,15 @@ static void flatten_layer(Flat* f, const GrScene* sc, const Tree* tr, const GrLa
     it.clip_x = cx->clip_x; it.clip_y = cx->clip_y; it.clip_w = cx->clip_w; it.clip_h = cx->clip_h;
     it.lw = look->w; it.lh = look->h;
     it.look = look;
-    float lm[6];
-    layer_mat(look, lm);
-    mat_mul(cx->m, lm, it.m);
+    if (look->rot == 0.0f) {                            /* not turned, most layers: only moved */
+        memcpy(it.m, cx->m, 4 * sizeof(float));
+        it.m[4] = cx->m[0] * look->x + cx->m[2] * look->y + cx->m[4];
+        it.m[5] = cx->m[1] * look->x + cx->m[3] * look->y + cx->m[5];
+    } else {
+        float lm[6];
+        layer_mat(look, lm);
+        mat_mul(cx->m, lm, it.m);
+    }
     item_box(&it);
     /* (a group's content can reach past its frame, unless the frame clips it) */
     if (depth > 0 && (l->kind != GR_LK_GROUP || look->clip_content) &&

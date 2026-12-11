@@ -211,6 +211,21 @@ static void drag_to(GrPanelWin* p, POINT screen) {
     emit(p, GR_PANEL_MOVING, screen.x, screen.y);
 }
 
+/* Dropped on a screen of another scale: its size there, about the mouse, once */
+static void take_scale(GrPanelWin* p) {
+    const UINT dpi = GetDpiForWindow(p->hwnd);
+    if (!dpi || dpi == p->dpi) return;
+    RECT wr;
+    GetWindowRect(p->hwnd, &wr);
+    const int w = MulDiv(wr.right - wr.left, (int)dpi, (int)p->dpi), h = MulDiv(wr.bottom - wr.top, (int)dpi, (int)p->dpi);
+    const int x = wr.left + p->grab.x - MulDiv(p->grab.x, (int)dpi, (int)p->dpi), y = wr.top + p->grab.y - MulDiv(p->grab.y, (int)dpi, (int)p->dpi);
+    p->rescaling = true;
+    p->dpi = dpi;
+    SetWindowPos(p->hwnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    p->rescaling = false;
+    gr_panelwin_invalidate(p, (GrRectI){ 0, 0, 0, 0 });
+}
+
 /* The drag ends (cancel: back where it was). The host may close this window: nothing after it. */
 static void drag_end(GrPanelWin* p, bool cancel) {
     if (!p->dragging) return;
@@ -218,6 +233,7 @@ static void drag_end(GrPanelWin* p, bool cancel) {
     const bool moved = p->moved;
     p->moved = false;
     if (GetCapture() == p->hwnd) ReleaseCapture();
+    take_scale(p);
     if (cancel && moved) {
         SetWindowPos(p->hwnd, NULL, p->drag_from.left, p->drag_from.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         emit(p, GR_PANEL_MOVING, -100000, -100000);              /* nowhere: no dock target */
@@ -492,6 +508,9 @@ static LRESULT proc_body(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DPICHANGED: {
+            /* Dragged across two screens: resized under the mouse it could fall back on the first one, be
+               resized again, and so on for ever, inside these very calls. It takes its new size when dropped. */
+            if (p->dragging || p->rescaling) return 0;
             p->dpi = HIWORD(wp);
             const RECT* r = (const RECT*)lp;
             SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
