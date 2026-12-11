@@ -291,19 +291,23 @@ static void fill(const Shape* sh, int w, int h, float* cov) {
     gr_vec_free(&row);
 }
 
-static float seg_cov(Pt p, Pt a, Pt b, float hw) {
+static float seg_cov(Pt p, Pt a, Pt b, float hw, bool round) {
     float dx = b.x - a.x, dy = b.y - a.y, len = sqrtf(dx * dx + dy * dy);
     float ux = 1.0f, uy = 0.0f;
     if (len > 1e-6f) { ux = dx / len; uy = dy / len; }
     float px = p.x - a.x, py = p.y - a.y;
     float u = px * ux + py * uy - len * 0.5f, v = -px * uy + py * ux;
+    if (round) {                                        /* round ends and joins: the distance to the segment */
+        const float along = fmaxf(fabsf(u) - len * 0.5f, 0.0f);
+        return GR_CLAMP(0.5f - (sqrtf(along * along + v * v) - hw), 0.0f, 1.0f);
+    }
     float qx = fabsf(u) - (len * 0.5f + hw), qy = fabsf(v) - hw;     /* square caps: a box around the segment */
     float ox = fmaxf(qx, 0.0f), oy = fmaxf(qy, 0.0f);
     float sd = sqrtf(ox * ox + oy * oy) + fminf(fmaxf(qx, qy), 0.0f);
     return GR_CLAMP(0.5f - sd, 0.0f, 1.0f);
 }
 
-static void stroke(const Shape* sh, int w, int h, float width, float* cov) {
+static void stroke(const Shape* sh, int w, int h, float width, bool round, float* cov) {
     const float hw = width * 0.5f;
     for (size_t c = 0; c < sh->start.count; ++c) {
         int a = sh->start.items[c];
@@ -316,7 +320,7 @@ static void stroke(const Shape* sh, int w, int h, float width, float* cov) {
             x0 = GR_MAX(x0, 0); y0 = GR_MAX(y0, 0); x1 = GR_MIN(x1, w); y1 = GR_MIN(y1, h);
             for (int y = y0; y < y1; ++y)
                 for (int x = x0; x < x1; ++x) {
-                    float k = seg_cov((Pt){ (float)x + 0.5f, (float)y + 0.5f }, p, q, hw);
+                    float k = seg_cov((Pt){ (float)x + 0.5f, (float)y + 0.5f }, p, q, hw, round);
                     float* o = &cov[(size_t)y * (size_t)w + (size_t)x];
                     if (k > *o) *o = k;
                 }
@@ -349,7 +353,7 @@ bool gr_svg_raster(const GrSvg* svg, int w, int h, float stroke_px, uint8_t* out
         memset(&sh, 0, sizeof sh);
         parse(&sh, &m, svg->paths[p]);
         memset(layer, 0, n * sizeof(float));
-        if (svg->stroke > 0.0f) stroke(&sh, w, h, width, layer);
+        if (svg->stroke > 0.0f) stroke(&sh, w, h, width, !svg->snap, layer);
         else                    fill(&sh, w, h, layer);
         for (size_t i = 0; i < n; ++i) {                     /* layers: a over b */
             float a = GR_CLAMP(layer[i], 0.0f, 1.0f);

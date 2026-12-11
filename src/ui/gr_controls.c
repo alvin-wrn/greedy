@@ -61,7 +61,7 @@ void gr_icon_button(GrUi* ui, GrPanel* p, uint32_t id, GrRectF r, GrIconId icon,
     const GrColor pl = plate(p, id);
     if (on) gr_canvas_rect(ui->canvas, r, GR_C_ACCENT_SOFT, gr_px(ui, 4.0f));
     if (pl) gr_canvas_rect(ui->canvas, r, pl, gr_px(ui, 4.0f));
-    gr_draw_icon(ui, icon, r, 12.0f, on ? GR_C_ACCENT_HI : p->hot == id ? GR_C_TEXT : GR_C_TEXT_DIM);
+    gr_draw_icon(ui, icon, r, 14.0f, on ? GR_C_ACCENT_HI : p->hot == id ? GR_C_TEXT : GR_C_TEXT_DIM);
 }
 
 /* ---- Tabs and segmented controls ---- */

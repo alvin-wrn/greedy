@@ -15,6 +15,8 @@
 #define KP_HOLD     0.1             /* and after: 1 ms off, 100 ppm, a sixth of a cent (the rate itself comes from the timestamps) */
 #define CREW_MAX    8               /* worker threads beside the clock thread: channels are shared out among them */
 #define PER_HAND    4               /* a worker is called in for every this many channels */
+#define LATE_SHARE  0.6             /* a worker not back after this much of the block's length is left behind */
+#define LATE_MIN    1.0             /* ms: but never sooner than this */
 #define SNAPS       32              /* a snapshot every half second: the rates are measured over up to 16 s */
 
 enum { SLOT_FREE, SLOT_ACTIVE, SLOT_CLOSING, SLOT_DEAD };
@@ -85,28 +87,57 @@ struct GrMixer {
     double      busy_ms, span_ms;   /* processing time over the last second, and the time processed */
     volatile float load;
     /* The crew: each block, the channels are taken one by one by whoever is free (the clock thread too),
-       each hand summing into its own buses; the clock thread adds those up in a fixed order */
+       each hand summing into its own buses; the clock thread adds those up in a fixed order.
+       A worker that isn't back by the block's deadline is left behind: the block goes out without what it
+       had taken, and neither it nor the channel it still holds is touched until it lets go. So the ticket
+       carries the block's number (a late worker can't take from the next one), each worker has its own
+       copy of the block's terms, and says what it holds before taking it. */
     int         crew_n;
-    HANDLE      crew_th[CREW_MAX], crew_go[CREW_MAX], crew_done;
-    volatile LONG crew_quit, next, left;
+    HANDLE      crew_th[CREW_MAX], crew_go[CREW_MAX], crew_done, crew_timer;
+    volatile LONG crew_quit;
+    volatile LONG64 ticket;         /* the block's number (high 32 bits) and the next channel to take */
+    uint32_t    block_no;
     Chan*       job[GR_MIX_MAX];
-    int         job_n, job_frames, job_lat;
-    bool        job_pfl;
-    GrTime      job_now;
+    struct Hand { volatile LONG busy, took; Chan* volatile holds; uint32_t no; int n, jobs, lat; bool pfl; GrTime now; } hand[CREW_MAX + 1];
     float*      hsum[CREW_MAX + 1][2], *hpfl[CREW_MAX + 1][2];
+    volatile LONG late;             /* blocks that went out without a worker's share */
+    volatile LONG stall_ms;         /* tests: the next worker to take a channel sleeps this long */
+    volatile LONG top;              /* slots past this one were never used */
 };
 
 static void chan_block(GrMixer* m, Chan* c, int n, int lat_max, bool pfl, float* const* sum, float* const* pf, GrTime now);
 
+/* The next channel of block `no`, NULL when none is left or the block is closed */
+static Chan* take(GrMixer* m, struct Hand* d) {
+    for (;;) {
+        const LONG64 k = InterlockedCompareExchange64(&m->ticket, 0, 0);
+        const uint32_t i = (uint32_t)k;
+        if ((uint32_t)((uint64_t)k >> 32) != d->no || i >= (uint32_t)d->jobs) break;
+        Chan* c = m->job[i];
+        InterlockedExchangePointer((void* volatile*)&d->holds, c);
+        if (InterlockedCompareExchange64(&m->ticket, k + 1, k) == k) return c;
+    }
+    InterlockedExchangePointer((void* volatile*)&d->holds, NULL);
+    return NULL;
+}
+
 /* One hand's share of the block: its buses cleared, then channels until none is left */
 static void hand(GrMixer* m, int h) {
-    const int n = m->job_frames;
+    struct Hand* d = &m->hand[h];
+    const int n = d->n;
     for (int c = 0; c < 2; ++c) { memset(m->hsum[h][c], 0, (size_t)n * sizeof(float)); memset(m->hpfl[h][c], 0, (size_t)n * sizeof(float)); }
-    for (;;) {
-        const LONG i = InterlockedIncrement(&m->next) - 1;
-        if (i >= m->job_n) break;
-        chan_block(m, m->job[i], n, m->job_lat, m->job_pfl, m->hsum[h], m->hpfl[h], m->job_now);
+    Chan* ch;
+    while ((ch = take(m, d)) != NULL) {
+        InterlockedExchange(&d->took, 1);
+        if (h && m->stall_ms) { const LONG ms = InterlockedExchange(&m->stall_ms, 0); if (ms) Sleep((DWORD)ms); }
+        chan_block(m, ch, n, d->lat, d->pfl, m->hsum[h], m->hpfl[h], d->now);
     }
+}
+
+/* A channel a worker left behind still holds */
+static bool held(const GrMixer* m, const Chan* c) {
+    for (int h = 1; h <= m->crew_n; ++h) if (m->hand[h].busy && m->hand[h].holds == c) return true;
+    return false;
 }
 
 typedef struct { GrMixer* m; int h; } CrewArg;
@@ -121,11 +152,11 @@ static DWORD WINAPI crew_main(LPVOID arg) {
         WaitForSingleObject(m->crew_go[h - 1], INFINITE);
         if (m->crew_quit) break;
         hand(m, h);
-        if (InterlockedDecrement(&m->left) == 0) SetEvent(m->crew_done);
+        InterlockedExchange(&m->hand[h].busy, 0);
+        SetEvent(m->crew_done);
     }
     return 0;
 }
-
 GrMixer* gr_mix_create(double rate) {
     if (rate < GR_DSP_MIN_RATE || rate > GR_DSP_MAX_RATE) return NULL;
     GrMixer* m = (GrMixer*)calloc(1, sizeof *m);
@@ -151,6 +182,8 @@ GrMixer* gr_mix_create(double rate) {
     const int cores = (int)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     const int want = GR_CLAMP(cores - 1, 0, CREW_MAX);
     m->crew_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    m->crew_timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    if (!m->crew_timer) m->crew_timer = CreateWaitableTimerW(NULL, FALSE, NULL);
     for (int h = 1; h <= want && m->crew_done; ++h) {
         bool fine = true;
         for (int c = 0; c < 2; ++c)
@@ -184,7 +217,10 @@ void gr_mix_free(GrMixer* m) {
     if (!m) return;
     m->crew_quit = 1;
     for (int h = 0; h < m->crew_n; ++h) SetEvent(m->crew_go[h]);
-    for (int h = 0; h < m->crew_n; ++h) { WaitForSingleObject(m->crew_th[h], INFINITE); CloseHandle(m->crew_th[h]); CloseHandle(m->crew_go[h]); }
+    /* A worker that never comes back keeps what it may still touch: leaving it is safer than freeing under it */
+    if (m->crew_n && WaitForMultipleObjects((DWORD)m->crew_n, m->crew_th, TRUE, 5000) == WAIT_TIMEOUT) return;
+    for (int h = 0; h < m->crew_n; ++h) { CloseHandle(m->crew_th[h]); CloseHandle(m->crew_go[h]); }
+    if (m->crew_timer) CloseHandle(m->crew_timer);
     for (int h = 1; h <= CREW_MAX; ++h) for (int c = 0; c < 2; ++c) { free(m->hsum[h][c]); free(m->hpfl[h][c]); }
     if (m->crew_done) CloseHandle(m->crew_done);
     for (int i = 0; i < GR_MIX_MAX; ++i) chan_free(m->ch[i]);
@@ -231,7 +267,7 @@ static Chan* chan_new(GrMixer* m, int channels, double rate) {
 
 static int place(GrMixer* m, Chan* c) {
     for (int i = 0; i < GR_MIX_MAX; ++i)
-        if (!m->ch[i]) { m->ch[i] = c; MemoryBarrier(); c->slot_state = SLOT_ACTIVE; return i; }
+        if (!m->ch[i]) { m->ch[i] = c; if (i >= m->top) m->top = i + 1; MemoryBarrier(); c->slot_state = SLOT_ACTIVE; return i; }
     chan_free(c);
     return -1;
 }
@@ -544,40 +580,65 @@ static void chan_block(GrMixer* m, Chan* c, int n, int lat_max, bool pfl, float*
 
 static void block(GrMixer* m, float* const* prog, float* const* mon, int n, GrTime now) {
     /* Who goes, who soloes, how late the slowest is */
+    const double t0 = gr_clock_ms();
     bool pfl = false;
-    int lat_max = 0;
-    m->job_n = 0;
-    for (int i = 0; i < GR_MIX_MAX; ++i) {
+    int lat_max = 0, jobs = 0;
+    bool away = false;                                                  /* some worker is still out with an earlier block */
+    for (int h = 1; h <= m->crew_n; ++h) away = away || m->hand[h].busy;
+    const int top = m->top;
+    for (int i = 0; i < top; ++i) {
         Chan* c = m->ch[i];
-        if (!c) continue;
+        if (!c || (away && held(m, c))) continue;
         if (c->slot_state == SLOT_CLOSING) { c->slot_state = SLOT_DEAD; continue; }
         if (c->slot_state != SLOT_ACTIVE) continue;
         if (c->p.solo) pfl = true;
         lat_max = GR_MAX(lat_max, gr_strip_latency(c->strip));
-        m->job[m->job_n++] = c;
+        m->job[jobs++] = c;
     }
     /* Shared out: as many hands as the channels call for */
-    m->job_frames = n;
-    m->job_lat = lat_max;
-    m->job_pfl = pfl;
-    m->job_now = now;
-    m->next = 0;
-    const int helpers = GR_MIN(m->crew_n, m->job_n / PER_HAND);
-    m->left = helpers;
-    MemoryBarrier();
-    for (int h = 0; h < helpers; ++h) SetEvent(m->crew_go[h]);
-    hand(m, 0);
-    if (helpers > 0) {
-        while (m->left > 0) WaitForSingleObject(m->crew_done, 1);
+    const uint32_t no = ++m->block_no;
+    InterlockedExchange64(&m->ticket, (LONG64)((uint64_t)no << 32));
+    const struct Hand terms = { 1, 0, NULL, no, n, jobs, lat_max, pfl, now };
+    int called[CREW_MAX], calls = 0;
+    const int helpers = GR_MIN(m->crew_n, jobs / PER_HAND);
+    for (int h = 1; h <= m->crew_n && calls < helpers; ++h) {
+        if (m->hand[h].busy) continue;
+        m->hand[h] = terms;
         MemoryBarrier();
-        for (int h = 1; h <= helpers; ++h)
+        called[calls++] = h;
+        SetEvent(m->crew_go[h - 1]);
+    }
+    m->hand[0] = terms;
+    hand(m, 0);
+    if (calls > 0) {
+        /* Waited for, but not past the block's deadline */
+        const double limit = fmax(LATE_MIN, (double)n / m->rate * 1000.0 * LATE_SHARE);
+        for (;;) {
+            int out = 0;
+            for (int k = 0; k < calls; ++k) out += m->hand[called[k]].busy != 0;
+            if (!out) break;
+            const double left = limit - (gr_clock_ms() - t0);
+            if (left <= 0.0) break;
+            LARGE_INTEGER due;
+            due.QuadPart = -(LONGLONG)(left * 10000.0) - 1;
+            SetWaitableTimer(m->crew_timer, &due, 0, NULL, NULL, FALSE);
+            const HANDLE w[2] = { m->crew_done, m->crew_timer };
+            WaitForMultipleObjects(2, w, FALSE, 1000);
+        }
+        InterlockedExchange64(&m->ticket, (LONG64)(((uint64_t)no << 32) | 0x7FFFFFFFu));   /* closed: nothing more is taken from it */
+        MemoryBarrier();
+        bool missed = false;
+        for (int k = 0; k < calls; ++k) {
+            const int h = called[k];
+            if (m->hand[h].busy) { missed = missed || m->hand[h].took || m->hand[h].holds; continue; }
             for (int c = 0; c < 2; ++c) {
                 float* s = m->sum[c], *p = m->pfl[c];
                 const float* hs = m->hsum[h][c], *hp = m->hpfl[h][c];
                 for (int i = 0; i < n; ++i) { s[i] += hs[i]; p[i] += hp[i]; }
             }
-    }
-    /* The programme: master gain, gliding, then the safety limiter */
+        }
+        if (missed) InterlockedIncrement(&m->late);
+    }    /* The programme: master gain, gliding, then the safety limiter */
     if (m->mver != m->mseen) {
         m->mseen = m->mver;
         GrLimParams lp = { GR_CLAMP(m->mp.ceiling_dbtp, -20.0f, 0.0f), 50.0f };
@@ -655,6 +716,9 @@ void gr_mix_meters(GrMixer* m, GrMixMeters* out) {
     out->frames = (uint64_t)m->frames;
     out->load = m->load;
     out->hands = m->crew_n + 1;
+    out->late = (uint32_t)m->late;
 }
 
 void gr_mix_reset_loudness(GrMixer* m) { InterlockedExchange(&m->loud_reset, 1); }
+uint32_t gr_mix_late(const GrMixer* m) { return (uint32_t)m->late; }
+void gr_mix_test_stall(GrMixer* m, int ms) { InterlockedExchange(&m->stall_ms, ms); }

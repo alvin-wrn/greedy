@@ -488,7 +488,7 @@ static void draw_layers(Comp* v, GrUi* ui, GrRectF r, bool header) {
     v->s_layers.content = rh * (float)n;
     gr_scroll_clamp(&v->s_layers);
     const GrRectI o = gr_canvas_clip_push(c, gr_recti_of(v->r_layers));
-    const float line = fmaxf(1.0f, gr_px(ui, 1.0f)), ip = gr_px(ui, 12.0f), indent = gr_px(ui, 14.0f);
+    const float line = fmaxf(1.0f, gr_px(ui, 1.0f)), ip = gr_px(ui, 14.0f), indent = gr_px(ui, 14.0f);
     for (size_t row_i = (size_t)(v->s_layers.pos / rh); row_i < n; ++row_i) {
         const GrLayerRow* rw = &v->rows.items[row_i];
         const size_t i = rw->index;
@@ -511,12 +511,12 @@ static void draw_layers(Comp* v, GrUi* ui, GrRectF r, bool header) {
         /* Shown and locked, as an eye and a padlock */
         float x = row.x + gr_px(ui, 6.0f);
         const GrRectF eye = { x, row.y, ip + gr_px(ui, 8.0f), row.h };
-        gr_draw_icon(ui, l->visible ? GR_ICON_EYE : GR_ICON_EYE_OFF, (GrRectF){ x + gr_px(ui, 4.0f), row.y + (row.h - ip) * 0.5f, ip, ip }, 12.0f, l->visible ? GR_C_TEXT : GR_C_TEXT_FAINT);
+        gr_draw_icon(ui, l->visible ? GR_ICON_EYE : GR_ICON_EYE_OFF, (GrRectF){ x + gr_px(ui, 4.0f), row.y + (row.h - ip) * 0.5f, ip, ip }, 14.0f, l->visible ? GR_C_TEXT : GR_C_TEXT_FAINT);
         gr_hit_add(p, gr_id(KIND_EYE, (uint32_t)i), eye, GR_CURSOR_HAND);
         gr_hit_tip(p, l->visible ? L"Shown\nClick to hide this layer (it stays in the scene)" : L"Hidden\nClick to show this layer");
         x += eye.w;
         const GrRectF lock = { x, row.y, ip + gr_px(ui, 8.0f), row.h };
-        gr_draw_icon(ui, l->locked ? GR_ICON_LOCK : GR_ICON_UNLOCK, (GrRectF){ x + gr_px(ui, 4.0f), row.y + (row.h - ip) * 0.5f, ip, ip }, 12.0f, l->locked ? GR_C_WARN : GR_RGBA(0x62626E, 0x90));
+        gr_draw_icon(ui, l->locked ? GR_ICON_LOCK : GR_ICON_UNLOCK, (GrRectF){ x + gr_px(ui, 4.0f), row.y + (row.h - ip) * 0.5f, ip, ip }, 14.0f, l->locked ? GR_C_WARN : GR_RGBA(0x62626E, 0x90));
         gr_hit_add(p, gr_id(KIND_LOCK, (uint32_t)i), lock, GR_CURSOR_HAND);
         gr_hit_tip(p, l->locked ? L"Locked\nIt can't be moved, resized or aligned; click to unlock" : L"Unlocked\nClick to lock it in place");
         x += lock.w + indent * rw->depth;
@@ -524,7 +524,7 @@ static void draw_layers(Comp* v, GrUi* ui, GrRectF r, bool header) {
         if (rw->group) {
             const GrRectF fold = { x, row.y, ip + gr_px(ui, 4.0f), row.h };
             if (rw->kids) {
-                gr_draw_icon(ui, rw->open ? GR_ICON_CHEVRON_DOWN : GR_ICON_CHEVRON_RIGHT, (GrRectF){ x, row.y + (row.h - ip) * 0.5f, ip, ip }, 12.0f, GR_C_TEXT_DIM);
+                gr_draw_icon(ui, rw->open ? GR_ICON_CHEVRON_DOWN : GR_ICON_CHEVRON_RIGHT, (GrRectF){ x, row.y + (row.h - ip) * 0.5f, ip, ip }, 14.0f, GR_C_TEXT_DIM);
                 gr_hit_add(p, gr_id(KIND_FOLD, (uint32_t)i), fold, GR_CURSOR_HAND);
                 gr_hit_tip(p, rw->open ? L"Close the group\nHides what it holds in this list" : L"Open the group\nShows what it holds");
             }

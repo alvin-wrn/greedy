@@ -22,13 +22,16 @@
    Threads: any thread but the clock thread opens, sets, closes and reads meters (under a lock); a capture
    thread pushes into a live channel it opened itself and closes it itself; the clock thread processes. No
    lock and no allocation on the last two. A channel is freed only after the clock thread has let go of it.
-   Up to GR_MIX_MAX channels. */
+   A block is never held up by one of the threads that share its channels: one that isn't back by the
+   block's deadline is left behind, the block goes out without its share (counted in GrMixMeters.late),
+   and the channel it holds stays silent until it lets go.
+   Up to GR_MIX_MAX channels: a budget, not the design's end (see docs/limits.md). */
 
 #include "dsp/gr_strip.h"
 #include "dsp/gr_loudness.h"
 #include "base/gr_mclock.h"
 
-#define GR_MIX_MAX   256
+#define GR_MIX_MAX   1024
 #define GR_MIX_BLOCK 512            /* processed in pieces of at most this */
 
 typedef struct GrMixer GrMixer;
@@ -68,6 +71,7 @@ typedef struct GrMixMeters {
     int         latency;                /* frames, input to output (a live input's queue not counted) */
     uint64_t    frames;                 /* processed so far */
     double      load;                   /* the clock thread's time per block / the block's length, last second */
+    uint32_t    late;                   /* blocks sent without a late thread's share, since the start */
     int         hands;                  /* threads the channels are shared among, the clock thread's included */
 } GrMixMeters;
 
@@ -101,5 +105,7 @@ void     gr_mix_process(GrMixer* m, float* const* prog, float* const* mon, int n
 void     gr_mix_ch_meters(GrMixer* m, int slot, GrMixChMeters* out);
 void     gr_mix_meters(GrMixer* m, GrMixMeters* out);
 void     gr_mix_reset_loudness(GrMixer* m);
+uint32_t gr_mix_late(const GrMixer* m);
+void     gr_mix_test_stall(GrMixer* m, int ms);     /* tests: the next worker to take a channel stops this long */
 
 #endif

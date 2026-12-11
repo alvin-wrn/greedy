@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <windows.h>
 
 static int checks, failures;
 #define CHECK(cond, what) do { checks++; if (!(cond)) { failures++; printf("  FAILED: %s (line %d)\n", what, __LINE__); } } while (0)
@@ -339,6 +340,44 @@ static void bench(void) {
     }
 }
 
+/* A worker that stops in the middle of a channel: the mixer goes on, on time, without it; it comes back */
+static void stall_checks(void) {
+    GrMixer* m = gr_mix_create(RATE);
+    for (int i = 0; i < 32; ++i) {
+        const int s = gr_mix_open_clip(m, sine_clip(1, 1000, 0.02, RATE, RATE), RATE, 1, RATE, true);
+        GrMixChParams p = { 0.0f, 0.0f, false, false, 1.0f };
+        gr_mix_set(m, s, &p);
+        gr_mix_clip_play(m, s, true, true);
+    }
+    run(m, RATE / 2, 0);
+    GrMixMeters mm;
+    gr_mix_meters(m, &mm);
+    const uint32_t before = mm.late;
+    const double full = peak(L + RATE / 4, RATE / 4);
+    double worst = 0.0;
+    bool sound = true;
+    /* 60 blocks at real pace, a worker stuck 300 ms from the fifth, in a channel closed meanwhile */
+    for (int k = 0; k < 60; ++k) {
+        if (k == 5) gr_mix_test_stall(m, 300);
+        if (k == 12) for (int s = 0; s < 4; ++s) gr_mix_close(m, s);
+        const int64_t t0 = gr_clock_ticks();
+        run(m, BLK, 0);
+        const double ms = gr_clock_ticks_ms(gr_clock_ticks() - t0);
+        worst = fmax(worst, ms);
+        if (k > 6 && peak(L, BLK) < full * 0.5) sound = false;
+        if (ms < 10.0) Sleep((DWORD)(10.0 - ms));
+    }
+    gr_mix_meters(m, &mm);
+    const uint32_t lost = mm.late - before;
+    run(m, RATE / 2, 0);
+    const double after = peak(L + RATE / 4, RATE / 4) / full;
+    printf("  a worker stuck for 300 ms: worst block %.2f ms of 10, %u block(s) without its share, level after %.3f of what 28/32 channels give %.3f\n", worst, lost, after, 28.0 / 32.0);
+    CHECK(mm.hands == 1 || (lost >= 1 && lost <= 2), "a stuck worker costs one block, not all of them");
+    CHECK(worst < 10.0, "and never holds a block past its time");
+    CHECK(sound && fabs(after - 28.0 / 32.0) < 0.01, "the rest sounds on, and its channel comes back");
+    gr_mix_free(m);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     gr_clock_init();
@@ -346,6 +385,7 @@ int main(void) {
     mix_checks();
     align_checks();
     fault_checks();
+    stall_checks();
     bench();
     if (failures) printf("%d of %d checks FAILED\n", failures, checks); else printf("all %d checks ok\n", checks);
     return failures != 0;

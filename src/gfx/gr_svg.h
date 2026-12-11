@@ -3,7 +3,7 @@
 
 /* SVG paths ('d' attributes: every command, arcs included) rasterised to 8-bit coverage, exactly:
    fills by the nonzero rule with 16 sub-rows and exact horizontal coverage, strokes as distance fields
-   with square caps. Several paths are combined as layers. Stroked icons can be snapped to the pixel
+   with square ends on the pixel grid, round ends off it. Several paths are combined as layers. Stroked icons can be snapped to the pixel
    grid, so a 1-pixel line stays one pixel wide and sharp at any scale. */
 
 #include "base/gr_base.h"
