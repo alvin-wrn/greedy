@@ -8,6 +8,8 @@
 #include "scene/gr_arrange.h"
 #include "scene/gr_paint.h"
 #include "scene/gr_proc.h"
+#include "scene/gr_names.h"
+#include "scene/gr_animate.h"
 #include "scene/gr_layout.h"
 #include "scene/gr_taskedit.h"
 #include "media/gr_colorscope.h"
@@ -1188,6 +1190,152 @@ static void paint(void) {
     CHECK(p.kind == GR_PAINT_SOLID && p.color == p.stop[0].color, "back to solid: the first stop's colour");
 }
 
+/* Points on a timeline, ids and classes, animating by doing, signals */
+static void animation(void) {
+    printf("Points, ids and classes, signals:\n");
+    GrProduction P;
+    gr_prod_init(&P);
+    GrScene* sc = gr_scene_add(&P, L"Main", 1920, 1080, (GrRate){ 60, 1 });
+    const GrObjId scid = sc->id;
+    GrLayer* l = gr_layer_add_kind(&P, sc, GR_LK_RECT, 0, 10, 20, 100, 50);
+    const GrObjId a = l->id;
+    const GrObjId b = gr_layer_add_kind(&P, sc, GR_LK_RECT, 0, 300, 20, 100, 50)->id;
+    const GrObjId c = gr_layer_add_kind(&P, sc, GR_LK_TEXT, 0, 500, 20, 100, 50)->id;
+#define L(i) gr_layer_get(gr_scene_get(&P, scid), i, NULL)
+    gr_prop_set(&P, GR_OBJ_LAYER, L(c), gr_prop_find(GR_OBJ_LAYER, "name"), L"Text");
+    const GrProp* id = gr_prop_find(GR_OBJ_LAYER, "id"), *cls = gr_prop_find(GR_OBJ_LAYER, "class");
+    CHECK(gr_prop_set(&P, GR_OBJ_LAYER, L(a), id, L"#id Screen 1") && !wcscmp(L(a)->tag, L"id-Screen-1"), "an id, tidied");
+    CHECK(!gr_prop_set(&P, GR_OBJ_LAYER, L(b), id, L"ID-screen-1") && !L(b)->tag[0], "no two things with the same id");
+    gr_prop_set(&P, GR_OBJ_LAYER, L(a), cls, L".logo, .sponsor logo");
+    gr_prop_set(&P, GR_OBJ_LAYER, L(b), cls, L"sponsor");
+    CHECK(!wcscmp(L(a)->classes, L"logo sponsor"), "classes, tidied, each once");
+    GrTargets ts;
+    gr_targets(&P, L".sponsor", 0, &ts);
+    CHECK(ts.n == 2, "a class finds all that carry it");
+    gr_targets_free(&ts);
+    gr_targets(&P, L"#id-screen-1, .sponsor, Main/Text", 0, &ts);
+    CHECK(ts.n == 3, "a list of them, each thing once");
+    gr_targets_free(&ts);
+    gr_targets(&P, L".spons", 0, &ts);
+    CHECK(ts.n == 0, "a class is a whole word");
+    gr_targets_free(&ts);
+    GrTask* tk = gr_task_add(&P, L"Intro");
+    const GrObjId t = tk->id;
+    gr_task_step(tk, GR_ACT_HIDE, L".sponsor", NULL, NULL);
+    gr_task_run(&P, t, NULL, 0, 0);
+    CHECK(!L(a)->visible && !L(b)->visible && L(c)->visible, "one step acts on all of a class");
+    gr_task_remove_step(&P, t, 0);
+    int x = gr_track_of(&P, t, L".sponsor", "y", true);
+    gr_key_put(&P, t, x, 1000, 220);
+    gr_key_put(&P, t, x, 0, 20);
+    gr_key_put(&P, t, x, 1500, 320);
+    int col = gr_track_of(&P, t, L"Main/Text", "fill.color", true);
+    gr_key_put(&P, t, col, 0, (double)0xFF000000u);
+    gr_key_put(&P, t, col, 2000, (double)0xFFFF8040u);
+    gr_key_set(&P, t, col, 0, -1, (double)0xFF000000u, GR_EASE_LINEAR);
+    gr_key_set(&P, t, x, 0, -1, 20, GR_EASE_LINEAR);
+    tk = gr_task_get(&P, t);
+    CHECK(tk->tracks.items[x].keys.items[1].at_ms == 1000.0f && gr_task_length(tk) == 2000.0f, "points kept in order, the task as long as its last");
+    gr_task_run(&P, t, NULL, 0, 0);
+    CHECK(gr_task_running(&P, t, 0, NULL) && gr_prod_moving(&P), "running");
+    gr_prod_tick(&P, 500000000);
+    CHECK(fabsf(L(a)->y - 120) < 0.01f && fabsf(L(b)->y - 120) < 0.01f && L(c)->fill.color == 0xFF402010u, "half way between two points: numbers and colours");
+    gr_prod_tick(&P, 1000000000);
+    CHECK(L(a)->y == 220.0f, "exactly on a point at its moment");
+    gr_prod_tick(&P, 1600000000);
+    CHECK(L(a)->y == 320.0f, "the last one reached");
+    L(a)->y = 7.0f;
+    gr_prod_tick(&P, 1700000000);
+    CHECK(L(a)->y == 7.0f, "past its last point a track lets go");
+    gr_prod_tick(&P, 2100000000);
+    CHECK(L(c)->fill.color == 0xFFFF8040u && !gr_prod_moving(&P), "over, everything where it ends");
+    gr_prop_set_num(&P, GR_OBJ_TASK, gr_task_get(&P, t), gr_prop_find(GR_OBJ_TASK, "loop"), 1);
+    gr_task_run(&P, t, NULL, 0, 0);
+    gr_prod_tick(&P, 2100000000);
+    gr_prod_tick(&P, 2500000000);
+    CHECK(fabsf(L(a)->y - 120) < 0.01f && gr_prod_moving(&P), "going round: from the start again");
+    gr_prop_set_num(&P, GR_OBJ_TASK, gr_task_get(&P, t), gr_prop_find(GR_OBJ_TASK, "loop"), 0);
+    gr_task_stop(&P, t);
+    CHECK(fabsf(gr_ease(GR_EASE_OVER, 1) - 1) < 1e-6f && gr_ease(GR_EASE_OVER, 0.7f) > 1.0f && fabsf(gr_ease(GR_EASE_BOUNCE, 1) - 1) < 1e-4f && fabsf(gr_ease(GR_EASE_OVER, 0)) < 1e-5f, "over and bounce start and end where they should");
+    /* Renaming reaches the tasks */
+    CHECK(gr_names_rename(&P, true, L"sponsor", L"ad"), "renamed");
+    CHECK(!wcscmp(gr_task_get(&P, t)->tracks.items[x].target, L".ad") && gr_class_has(L(a)->classes, L"ad") && !gr_class_has(L(b)->classes, L"sponsor"), "a class renamed everywhere, tasks too");
+    CHECK(gr_names_rename(&P, false, L"id-Screen-1", L"hero") && !wcscmp(L(a)->tag, L"hero"), "an id renamed");
+    GrNameList nl = { 0 };
+    gr_names_list(&P, &nl);
+    CHECK(nl.count == 3 && !nl.items[0].cls && !wcscmp(nl.items[0].name, L"hero") && nl.items[1].uses == 2 && nl.items[1].steps == 1, "the list of them, with how many use each");
+    gr_vec_free(&nl);
+    /* Animating by doing */
+    GrTask* tk2 = gr_task_add(&P, L"Second");
+    const GrObjId t2 = tk2->id;
+    L(a)->x = 10; L(b)->x = 300; L(a)->opacity = 1;
+    GrAnimator an = { 0 };
+    CHECK(gr_animate_start(&an, &P, t2, scid, 0), "animating");
+    gr_animate_seek(&an, &P, 800);
+    gr_prop_set_num(&P, GR_OBJ_LAYER, L(a), gr_prop_find(GR_OBJ_LAYER, "x"), 410);
+    gr_prop_set_num(&P, GR_OBJ_LAYER, L(a), gr_prop_find(GR_OBJ_LAYER, "opacity"), 0.5);
+    CHECK(gr_animate_tick(&an, &P, 1), "a change becomes points");
+    tk2 = gr_task_get(&P, t2);
+    CHECK(tk2->tracks.count == 2 && tk2->tracks.items[0].keys.count == 2 && tk2->tracks.items[0].keys.items[0].v == 10 && tk2->tracks.items[0].keys.items[1].at_ms == 800.0f && tk2->tracks.items[0].keys.items[1].v == 410, "where it was at the start, where it is at the cursor");
+    CHECK(!wcscmp(tk2->tracks.items[0].target, L"#hero"), "called by its id");
+    gr_animate_seek(&an, &P, 400);
+    CHECK(fabsf(L(a)->x - 210) < 0.01f && gr_task_get(&P, t2)->tracks.items[0].keys.count == 2, "scrubbing poses the scene, and makes no points");
+    gr_animate_play(&an, &P, 1000);
+    gr_animate_tick(&an, &P, 1000 + 200000000);
+    CHECK(L(a)->x > 210.0f && an.playing, "playing from the cursor");
+    gr_animate_tick(&an, &P, 1000 + 900000000);
+    CHECK(L(a)->x == 410.0f && !an.playing && gr_task_get(&P, t2)->tracks.items[0].keys.count == 2, "to its end");
+    gr_proc_add(&P, L(a), GR_PROC_BLUR);
+    gr_animate_tick(&an, &P, 1);
+    CHECK(gr_task_get(&P, t2)->tracks.count == 2, "an effect put on is no animation of it");
+    gr_animate_stop(&an, &P);
+    CHECK(L(a)->x == 10.0f && L(a)->opacity == 1.0f && L(a)->proc[0].kind == GR_PROC_BLUR, "off: the layers as they were, what else was done kept");
+    /* In preparation: the draft is posed, the live scene untouched */
+    GrScene* d = gr_scene_draft(&P, scid, true);
+    const GrObjId did = d->id;
+    CHECK(!wcscmp(d->layers.items[0].tag, L"hero"), "a draft's layer keeps the id");
+    gr_animate_start(&an, &P, t2, did, 800);
+    CHECK(gr_scene_get(&P, did)->layers.items[0].x == 410.0f && L(a)->x == 10.0f, "preparing: only the draft moves");
+    gr_animate_stop(&an, &P);
+    /* Signals */
+    const GrSignal s1 = { GR_SIG_KEY, VK_F5, GR_MOD_CTRL, 0, L"Ctrl+F5" }, s2 = { GR_SIG_KEY, VK_F5, 0, 0, L"F5" };
+    gr_vec_push(&gr_task_get(&P, t2)->signals, s1);
+    CHECK(gr_prod_signal(&P, &s2, 0) == 0 && gr_prod_signal(&P, &s1, 0) == 1 && gr_task_running(&P, t2, 1, NULL), "a key runs its task, another doesn't");
+    gr_task_stop(&P, t2);
+    const GrObjId other = gr_scene_add(&P, L"Other", 1920, 1080, (GrRate){ 60, 1 })->id;
+    GrBank* bk = gr_bank_add(&P, L"Program");
+    bk->program = scid;
+    gr_prod_tick(&P, 1);
+    const GrSignal air = { GR_SIG_AIR, other, 0, 0, L"Other" };
+    gr_vec_push(&gr_task_get(&P, t2)->signals, air);
+    CHECK(!gr_prod_moving(&P), "nothing yet");
+    gr_bank_program(&P, gr_bank_get(&P, bk->id), other);
+    gr_prod_tick(&P, 2);
+    CHECK(gr_task_running(&P, t2, 3, NULL), "a scene coming on air is a signal");
+    gr_task_stop(&P, t2);
+    /* Saved and read back */
+    wchar_t path[MAX_PATH];
+    GetTempPathW(MAX_PATH, path);
+    wcscat(path, L"gr_animtest.greedy");
+    size_t n1, n2;
+    char* t1 = gr_prod_text(&P, &n1);
+    gr_prod_save(&P, path);
+    GrProduction Q;
+    gr_prod_init(&Q);
+    CHECK(gr_prod_load(&Q, path), "read back");
+    char* tt = gr_prod_text(&Q, &n2);
+    CHECK(t1 && tt && n1 == n2 && !memcmp(t1, tt, n1), "byte for byte: tracks, points, signals, ids and classes");
+    CHECK(gr_task_get(&Q, t) && gr_task_get(&Q, t)->tracks.count == 2 && gr_task_get(&Q, t2)->signals.count == 2 && gr_task_get(&Q, t)->tracks.items[x].keys.items[0].ease == GR_EASE_LINEAR, "with their points, curves and signals");
+    free(t1); free(tt);
+    DeleteFileW(path);
+    gr_prod_free(&Q);
+    /* A copy of a layer is another thing */
+    const GrLayer* dup = gr_layer_duplicate(&P, gr_scene_get(&P, scid), a);
+    CHECK(dup && !dup->tag[0] && gr_class_has(dup->classes, L"ad"), "a copy keeps the classes, not the id");
+#undef L
+    gr_prod_free(&P);
+}
+
 int main(void) {
     gr_clock_init();
     expressions();
@@ -1195,6 +1343,7 @@ int main(void) {
     preparation();
     arrange();
     paint();
+    animation();
     hdr_math();
     timelines();
     layouts();

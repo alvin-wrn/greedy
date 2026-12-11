@@ -15,7 +15,7 @@ static void run_call(void* arg) {
     Call* c = (Call*)arg;
     GrPanel* p = c->p;
     switch (c->kind) {
-        case C_DRAW:    p->draw(p, c->ui, c->body); break;
+        case C_DRAW:    p->typing = false; p->draw(p, c->ui, c->body); break;
         case C_PRESS:   p->press(p, c->id, c->x, c->y, c->clicks, c->shift, c->ctrl); break;
         case C_DRAG:    p->drag(p, c->id, c->x, c->y); break;
         case C_RELEASE: p->release(p, c->id, c->x, c->y, c->flag); break;

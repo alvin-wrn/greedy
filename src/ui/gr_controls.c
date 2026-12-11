@@ -355,10 +355,12 @@ bool gr_textbox_char(GrTextBox* t, wchar_t c) {
     return insert(t, &c, 1);
 }
 
+static float text_in(const GrTextBox* t, const GrUi* ui) { return gr_px(ui, t->plain ? 9.0f : 26.0f); }
+
 static int index_at(GrTextBox* t, GrUi* ui, GrRectF r, float x) {
     GrFont* f = label_font(ui);
     if (!f) return t->len;
-    const float x0 = r.x + gr_px(ui, 26.0f) - t->offset;
+    const float x0 = r.x + text_in(t, ui) - t->offset;
     float prev = 0.0f;
     for (int i = 1; i <= t->len; ++i) {
         const float w = gr_font_width(f, t->text, i);
@@ -377,6 +379,7 @@ void gr_textbox_click(GrTextBox* t, GrUi* ui, GrRectF r, float x, bool shift, in
 void gr_textbox_drag(GrTextBox* t, GrUi* ui, GrRectF r, float x) { t->caret = index_at(t, ui, r, x); }
 
 void gr_textbox(GrUi* ui, GrPanel* p, uint32_t id, GrRectF r, GrTextBox* t, const wchar_t* placeholder, GrIconId icon, bool focused) {
+    if (focused) p->typing = true;
     gr_hit_add(p, id, r, GR_CURSOR_IBEAM);
     if (!gr_canvas_visible(ui->canvas, r)) return;
     GrCanvas* c = ui->canvas;
@@ -385,7 +388,8 @@ void gr_textbox(GrUi* ui, GrPanel* p, uint32_t id, GrRectF r, GrTextBox* t, cons
     if (icon != GR_ICON_COUNT) gr_draw_icon(ui, icon, (GrRectF){ r.x + gr_px(ui, 6.0f), r.y, gr_px(ui, 14.0f), r.h }, 12.0f, GR_C_TEXT_FAINT);
     GrFont* f = label_font(ui);
     if (!f) return;
-    const float tx = r.x + gr_px(ui, 26.0f), room = r.w - gr_px(ui, 26.0f) - gr_px(ui, 8.0f);
+    t->plain = icon == GR_ICON_COUNT;
+    const float tx = r.x + text_in(t, ui), room = r.w - text_in(t, ui) - gr_px(ui, 8.0f);
     const float base = baseline(f, r);
     /* Keep the caret in view */
     const float cx = gr_font_width(f, t->text, t->caret);

@@ -859,6 +859,7 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     gr_canvas_rect(c, body, GR_C_PANEL, 0.0f);
     const float bar = gr_px(ui, BAR_DIP);
     draw_bar(v, ui, (GrRectF){ body.x, body.y, body.w, bar });
+    gr_studio_edit(edited_id(v), !v->prep);
     const float side = GR_CLAMP(roundf(body.w * 0.18f), gr_px(ui, 190.0f), gr_px(ui, 250.0f));
     const float top = body.y + bar, h = body.h - bar, line = fmaxf(1.0f, gr_px(ui, 1.0f));
     v->r_scenes = v->r_layers = (GrRectF){ 0, 0, 0, 0 };

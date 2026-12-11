@@ -95,6 +95,7 @@ typedef struct GrSource {
     float       mix_fader, mix_pan;             /* dB (<= -90: closed); -1 left .. +1 right */
     bool        mix_mute;
     bool        mix_afv;                        /* audio follows video: on air as much as it shows in the programme */
+    wchar_t     tag[32], classes[96];           /* what tasks find it by: scene/gr_names */
 } GrSource;
 
 /* ---- Design elements (docs/design.md) ---- */
@@ -184,6 +185,8 @@ typedef struct GrLayer {
     int32_t  repeat;                            /* the content drawn this many times ... */
     float    repeat_dx, repeat_dy;              /* ... each copy moved this much in the group's space */
     GrProc   proc[GR_PROCS];                    /* its processing, first to last */
+    /* What tasks find it by (scene/gr_names): properties "id" (one thing's own) and "class" (several, spaces between) */
+    wchar_t  tag[32], classes[96];
 } GrLayer;
 
 typedef struct GrGuide { bool vertical; float at; } GrGuide;   /* a guide line across a scene's canvas, in its pixels */
@@ -199,6 +202,7 @@ typedef struct GrScene {
     GR_VEC(GrGuide) guides;                     /* where layers snap to, set on the rulers */
     GrParamList     params;                     /* what a layer showing it can give values for */
     GrObjId  draft_of;                          /* a draft: the scene it prepares, never on air (docs/design.md) */
+    wchar_t  tag[32], classes[96];
 } GrScene;
 
 typedef struct GrBank {
@@ -214,6 +218,7 @@ typedef struct GrBank {
     GrTime      t0;
     float       pos;                            /* 0..1 */
     GrObjId     from, to;
+    GrObjId     seen;                           /* the scene coming on air when last looked at: a new one is a signal (0: not yet) */
 } GrBank;
 
 typedef enum GrActKind {
@@ -232,21 +237,42 @@ typedef enum GrActKind {
     GR_ACT_KINDS
 } GrActKind;
 
-typedef enum GrEase { GR_EASE_LINEAR, GR_EASE_INOUT, GR_EASE_IN, GR_EASE_OUT, GR_EASE_HOLD, GR_EASES } GrEase;
+typedef enum GrEase { GR_EASE_LINEAR, GR_EASE_INOUT, GR_EASE_IN, GR_EASE_OUT, GR_EASE_HOLD, GR_EASE_OVER, GR_EASE_BOUNCE, GR_EASES } GrEase;
 typedef struct GrStep {
     GrActKind act; wchar_t target[96]; char prop[24]; wchar_t value[160];
     float     at_ms;                            /* when, from the task's start */
     float     dur_ms;                           /* GR_ACT_SET of a number: how long it takes to get there (0: at once) */
     uint8_t   ease;                             /* GrEase */
 } GrStep;
-float     gr_ease(GrEase e, float t);           /* 0..1 to 0..1 */
+float     gr_ease(GrEase e, float t);           /* 0..1 to 0..1 (over: a little past 1 on the way) */
 extern const char* const gr_ease_names[GR_EASES];
+
+/* A property along time: a point (key) where it has a value, and between points it moves from one to the next
+   along the first one's curve. Before the first point it holds that one's value, after the last, that one's. */
+typedef struct GrKey { float at_ms; double v; uint8_t ease; } GrKey;
+typedef struct GrTrack { wchar_t target[96]; char prop[24]; bool off; GR_VEC(GrKey) keys; } GrTrack;
+
+/* What sets a task off by itself: a key or a combination, a button of any device (a pedal, a macro pad, a
+   gamepad), a MIDI note or control, or a scene coming on air */
+typedef enum GrSignalKind { GR_SIG_KEY, GR_SIG_HID, GR_SIG_MIDI, GR_SIG_AIR, GR_SIG_KINDS } GrSignalKind;
+typedef struct GrSignal {
+    uint32_t kind;                              /* GrSignalKind */
+    uint32_t a, b, c;                           /* key: virtual key, GrSigMod bits. HID: vendor << 16 | product, byte << 8 | bit mask, usage page << 16 | usage.
+                                                   MIDI: status with no channel, channel << 8 | number. On air: the scene */
+    wchar_t  label[48];                         /* for people: "Ctrl+Shift+F5" */
+} GrSignal;
+enum { GR_MOD_CTRL = 1, GR_MOD_SHIFT = 2, GR_MOD_ALT = 4 };
+extern const char* const gr_sig_names[GR_SIG_KINDS];
 
 typedef struct GrTask {
     GrObjId id;
     wchar_t name[64];
-    GrParamList     params;
-    GR_VEC(GrStep)  steps;
+    GrParamList      params;
+    GR_VEC(GrStep)   steps;
+    GR_VEC(GrTrack)  tracks;
+    GR_VEC(GrSignal) signals;
+    GrObjId scene;                              /* the scene it was made for (0: none in particular) */
+    bool    loop;                               /* from the start again at its end, until it is stopped */
 } GrTask;
 
 /* A task being run: where it is, until when it waits, and what it was called with */
@@ -255,6 +281,7 @@ typedef struct GrRun {
     size_t   step;
     GrTime   wake;
     GrTime   t0;                                /* its start: steps fire at t0 + at_ms */
+    float    seen_ms;                           /* how far its tracks have been played (-1: not yet) */
     int      depth;                             /* tasks run by tasks */
     GrObjId  callers[9];                        /* the tasks that ran it, outermost first (depth of them) */
     wchar_t  args[8][96];
@@ -392,7 +419,13 @@ bool      gr_task_step(GrTask* t, GrActKind act, const wchar_t* target, const ch
 bool      gr_task_param(GrTask* t, const wchar_t* name, const wchar_t* def);
 /* Steps in time order (stable); older waits made into moments. Called on load and before a run. */
 void      gr_task_sort(GrTask* t);
-float     gr_task_length(const GrTask* t);      /* ms: the end of its last step */
+float     gr_task_length(const GrTask* t);      /* ms: the end of its last step or point */
+/* A track's value at a moment (0 with no points); colours are mixed, what isn't a number or a colour jumps */
+double    gr_track_at(const GrTrack* t, int prop_type, float ms);
+void      gr_track_free(GrTrack* t);
+/* The tasks this signal sets off, run; how many */
+int       gr_prod_signal(GrProduction* P, const GrSignal* s, GrTime now);
+bool      gr_signal_same(const GrSignal* a, const GrSignal* b);
 void      gr_task_stop(GrProduction* P, GrObjId task);           /* its runs and moves end where they are */
 bool      gr_task_running(const GrProduction* P, GrObjId task, GrTime now, float* at_ms);   /* where it is */
 /* After changing an object's steps, params or fields directly: saved and told like any other change */

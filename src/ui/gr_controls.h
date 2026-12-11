@@ -55,6 +55,7 @@ typedef struct GrTextBox {
     wchar_t text[GR_TEXT_MAX];
     int     len, caret, anchor;     /* anchor != caret: a selection */
     float   offset;                 /* pixels the text is scrolled left */
+    bool    plain;                  /* as last drawn: no icon before the text */
 } GrTextBox;
 
 void gr_textbox_set(GrTextBox* t, const wchar_t* s);

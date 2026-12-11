@@ -9,7 +9,7 @@ where gcc >nul 2>nul || (echo gcc not found & exit /b 1)
 set "DEFS=-D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DUNICODE -D_UNICODE -DCOBJMACROS -DWIN32_LEAN_AND_MEAN"
 rem x86-64-v2 (SSE4.2, POPCNT): Windows 11 24H2 itself does not start without it
 set "CFLAGS=-std=c99 -O2 -march=x86-64-v2 -Wall -Wextra -Isrc %DEFS%"
-set "LIBS=-luser32 -lgdi32 -ldwmapi -ld3d11 -ldxgi -ldxguid -ldwrite -lmfplat -lmfuuid -lole32 -luuid -lshell32 -lshcore -luxtheme -lpdh -ldbghelp -lversion"
+set "LIBS=-luser32 -lgdi32 -ldwmapi -ld3d11 -ldxgi -ldxguid -ldwrite -lmfplat -lmfuuid -lole32 -luuid -lshell32 -lshcore -luxtheme -lpdh -ldbghelp -lversion -lwinmm -lhid"
 
 if not exist build mkdir build
 if not exist bin mkdir bin
@@ -43,13 +43,13 @@ rem The latency solver's bench (tools\gr_latbench.c): a production worked by han
 gcc %CFLAGS% -o build\gr_latbench.exe tools\gr_latbench.c src\engine\gr_latency.c src\base\gr_clock.c || exit /b 1
 echo build\gr_latbench.exe
 rem The production model's checks and timings (tools\gr_scenetest.c)
-gcc %CFLAGS% -o build\gr_scenetest.exe tools\gr_scenetest.c src\scene\gr_scene.c src\scene\gr_proc.c src\scene\gr_expr.c src\scene\gr_arrange.c src\scene\gr_paint.c src\scene\gr_grade.c src\scene\gr_gradeedit.c src\scene\gr_layout.c src\scene\gr_taskedit.c src\dsp\gr_dsp.c src\dsp\gr_fft.c src\dsp\gr_eq.c src\dsp\gr_dyn.c src\dsp\gr_limiter.c src\dsp\gr_loudness.c src\dsp\gr_denoise.c src\dsp\gr_strip.c src\media\gr_colorscope.c src\engine\gr_latency.c !BASESRC! -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
+gcc %CFLAGS% -o build\gr_scenetest.exe tools\gr_scenetest.c src\scene\gr_scene.c src\scene\gr_names.c src\scene\gr_animate.c src\scene\gr_proc.c src\scene\gr_expr.c src\scene\gr_arrange.c src\scene\gr_paint.c src\scene\gr_grade.c src\scene\gr_gradeedit.c src\scene\gr_layout.c src\scene\gr_taskedit.c src\dsp\gr_dsp.c src\dsp\gr_fft.c src\dsp\gr_eq.c src\dsp\gr_dyn.c src\dsp\gr_limiter.c src\dsp\gr_loudness.c src\dsp\gr_denoise.c src\dsp\gr_strip.c src\media\gr_colorscope.c src\engine\gr_latency.c !BASESRC! -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
 echo build\gr_scenetest.exe
 rem Vector fills, strokes and text outlines against references worked out another way, and timed (tools\gr_rastertest.c)
 gcc %CFLAGS% -o build\gr_rastertest.exe tools\gr_rastertest.c src\gfx\gr_raster.c src\gfx\gr_textpath.c !BASESRC! -ldwrite -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
 echo build\gr_rastertest.exe
 rem Design elements drawn on the card: coverage, strokes, paints, blending, clipping, styles and text checked pixel by pixel, and timed (tools\gr_designtest.c)
-gcc %CFLAGS% -o build\gr_designtest.exe tools\gr_designtest.c src\gfx\gr_design.c src\gfx\gr_raster.c src\gfx\gr_textpath.c src\gfx\gr_shader.c src\gfx\gr_device.c src\scene\gr_scene.c src\scene\gr_proc.c src\scene\gr_expr.c src\scene\gr_grade.c src\scene\gr_gradeedit.c src\scene\gr_layout.c src\scene\gr_taskedit.c src\dsp\gr_dsp.c src\dsp\gr_fft.c src\dsp\gr_eq.c src\dsp\gr_dyn.c src\dsp\gr_limiter.c src\dsp\gr_loudness.c src\dsp\gr_denoise.c src\dsp\gr_strip.c src\media\gr_colorscope.c src\engine\gr_latency.c !BASESRC! -ld3d11 -ldxgi -ldxguid -ldwrite -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
+gcc %CFLAGS% -o build\gr_designtest.exe tools\gr_designtest.c src\gfx\gr_design.c src\gfx\gr_raster.c src\gfx\gr_textpath.c src\gfx\gr_shader.c src\gfx\gr_device.c src\scene\gr_scene.c src\scene\gr_names.c src\scene\gr_animate.c src\scene\gr_proc.c src\scene\gr_expr.c src\scene\gr_grade.c src\scene\gr_gradeedit.c src\scene\gr_layout.c src\scene\gr_taskedit.c src\dsp\gr_dsp.c src\dsp\gr_fft.c src\dsp\gr_eq.c src\dsp\gr_dyn.c src\dsp\gr_limiter.c src\dsp\gr_loudness.c src\dsp\gr_denoise.c src\dsp\gr_strip.c src\media\gr_colorscope.c src\engine\gr_latency.c !BASESRC! -ld3d11 -ldxgi -ldxguid -ldwrite -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
 echo build\gr_designtest.exe
 rem The grade pass on the card against the same grade in memory, and its timings (tools\gr_gradetest.c)
 gcc %CFLAGS% -o build\gr_gradetest.exe tools\gr_gradetest.c src\gfx\gr_gradepass.c src\gfx\gr_shader.c src\gfx\gr_device.c src\scene\gr_grade.c !BASESRC! -ld3d11 -ldxgi -ldxguid -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1

@@ -2,6 +2,7 @@
 #include "engine/gr_latency.h"
 #include "base/gr_fexist.h"
 #include "scene/gr_expr.h"
+#include "scene/gr_names.h"
 #include "scene/gr_proc.h"
 #include <stdint.h>
 #include <wctype.h>
@@ -15,7 +16,8 @@ const char* const gr_act_names[GR_ACT_KINDS] = { "preview", "program", "cut", "a
 const char* const gr_src_kind_names[GR_SRC_KINDS] = { "device", "file", "scene", "color", "title", "replay" };
 const char* const gr_title_names[GR_TITLE_KINDS] = { "lower third", "full", "ticker", "score", "clock", "bug" };
 const char* const gr_trans_names[GR_TRANS_KINDS] = { "cut", "mix", "dip", "wipe", "push", "stinger" };
-const char* const gr_ease_names[GR_EASES] = { "linear", "ease", "in", "out", "hold" };
+const char* const gr_ease_names[GR_EASES] = { "linear", "ease", "in", "out", "hold", "over", "bounce" };
+const char* const gr_sig_names[GR_SIG_KINDS] = { "key", "device", "midi", "air" };
 
 float gr_ease(GrEase e, float t) {
     t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
@@ -24,6 +26,15 @@ float gr_ease(GrEase e, float t) {
         case GR_EASE_IN:    return t * t;
         case GR_EASE_OUT:   return 1.0f - (1.0f - t) * (1.0f - t);
         case GR_EASE_HOLD:  return t >= 1.0f ? 1.0f : 0.0f;
+        case GR_EASE_OVER:  { const float u = t - 1.0f; return 1.0f + u * u * (2.70158f * u + 1.70158f); }     /* past it by a tenth, and back */
+        case GR_EASE_BOUNCE: {
+            const float n = 7.5625f, d = 2.75f;
+            if (t < 1.0f / d) return n * t * t;
+            if (t < 2.0f / d) { t -= 1.5f / d; return n * t * t + 0.75f; }
+            if (t < 2.5f / d) { t -= 2.25f / d; return n * t * t + 0.9375f; }
+            t -= 2.625f / d;
+            return n * t * t + 0.984375f;
+        }
         default:            return t;
     }
 }
@@ -130,10 +141,12 @@ static const GrProp kSrcProps[] = {
     PN(GrSource, "fx.comp.auto_makeup", fx.comp_auto_makeup, GR_P_BOOL, 0, 0), PN(GrSource, "fx.comp.rms", fx.comp_rms, GR_P_BOOL, 0, 0),
     PN(GrSource, "fx.lim.on", fx.lim_on, GR_P_BOOL, 0, 0), PN(GrSource, "fx.lim.ceiling", fx.lim_ceiling_dbtp, GR_P_FLOAT, -20, 0),
     PN(GrSource, "fx.lim.release", fx.lim_release_ms, GR_P_FLOAT, 1, 2000),
+    PN(GrSource, "id", tag, GR_P_TEXT, 0, 0), PN(GrSource, "class", classes, GR_P_TEXT, 0, 0),
 };
 static const GrProp kSceneProps[] = {
     P_(GrScene, name, GR_P_TEXT, 0, 0), P_(GrScene, w, GR_P_INT, 16, 16384), P_(GrScene, h, GR_P_INT, 16, 16384),
     P_(GrScene, fps, GR_P_RATE, 0, 0), P_(GrScene, bg, GR_P_COLOR, 0, 0), P_(GrScene, sample_rate, GR_P_INT, 8000, 768000), P_(GrScene, draft_of, GR_P_ID, 0, 0),
+    PN(GrScene, "id", tag, GR_P_TEXT, 0, 0), PN(GrScene, "class", classes, GR_P_TEXT, 0, 0),
 };
 static const GrProp kLayerProps[] = {
     P_(GrLayer, name, GR_P_TEXT, 0, 0), P_(GrLayer, source, GR_P_ID, 0, 0),
@@ -166,13 +179,14 @@ static const GrProp kLayerProps[] = {
     PN(GrLayer, "clip", clip_content, GR_P_BOOL, 0, 0), P_(GrLayer, repeat, GR_P_INT, 0, 1000),
     PN(GrLayer, "repeat.dx", repeat_dx, GR_P_FLOAT, 0, 0), PN(GrLayer, "repeat.dy", repeat_dy, GR_P_FLOAT, 0, 0),
     PROC_PROPS(1, 0), PROC_PROPS(2, 1), PROC_PROPS(3, 2), PROC_PROPS(4, 3), PROC_PROPS(5, 4), PROC_PROPS(6, 5), PROC_PROPS(7, 6), PROC_PROPS(8, 7),
+    PN(GrLayer, "id", tag, GR_P_TEXT, 0, 0), PN(GrLayer, "class", classes, GR_P_TEXT, 0, 0),
 };
 static const GrProp kBankProps[] = {
     P_(GrBank, name, GR_P_TEXT, 0, 0), P_(GrBank, program, GR_P_ID, 0, 0), P_(GrBank, preview, GR_P_ID, 0, 0),
     PE(GrBank, trans, gr_trans_names, GR_TRANS_KINDS), P_(GrBank, trans_ms, GR_P_FLOAT, 0, 60000),
     P_(GrBank, dip, GR_P_COLOR, 0, 0), P_(GrBank, stinger, GR_P_ID, 0, 0),
 };
-static const GrProp kTaskProps[] = { P_(GrTask, name, GR_P_TEXT, 0, 0) };
+static const GrProp kTaskProps[] = { P_(GrTask, name, GR_P_TEXT, 0, 0), P_(GrTask, loop, GR_P_BOOL, 0, 0), P_(GrTask, scene, GR_P_ID, 0, 0) };
 
 static const struct { const GrProp* p; int n; } kTables[GR_OBJ_TYPES] = {
     { kSrcProps, (int)GR_COUNT(kSrcProps) }, { kSceneProps, (int)GR_COUNT(kSceneProps) }, { kLayerProps, (int)GR_COUNT(kLayerProps) },
@@ -268,6 +282,11 @@ bool gr_prop_set(GrProduction* P, GrObjType t, void* obj, const GrProp* p, const
     switch (p->type) {
         case GR_P_TEXT: {
             if (!strcmp(p->name, "name")) stale(P);      /* found by it */
+            wchar_t tidy[96];
+            if (t <= GR_OBJ_LAYER && (!strcmp(p->name, "id") || !strcmp(p->name, "class"))) {
+                if (!gr_name_tidy(P, t, obj, p->name[0] == 'c', text, tidy)) return false;      /* someone else's */
+                text = tidy;
+            }
             const size_t cap = p->size / sizeof(wchar_t);
             wcsncpy((wchar_t*)base, text, cap - 1);
             ((wchar_t*)base)[cap - 1] = 0;
@@ -354,7 +373,14 @@ void gr_src_grade(const GrSource* s, GrGrade* out) {
     if (s->curves) memcpy(out->curve, s->curves, sizeof out->curve);
     else memset(out->curve, 0, sizeof out->curve);
 }
-static void free_task(GrTask* t) { gr_vec_free(&t->params); gr_vec_free(&t->steps); }
+void gr_track_free(GrTrack* t) { gr_vec_free(&t->keys); }
+static void free_task(GrTask* t) {
+    gr_vec_free(&t->params);
+    gr_vec_free(&t->steps);
+    for (size_t i = 0; i < t->tracks.count; ++i) gr_track_free(&t->tracks.items[i]);
+    gr_vec_free(&t->tracks);
+    gr_vec_free(&t->signals);
+}
 
 /* ---- A layer's own memory: its text, points, parameters and bindings ---- */
 static void layer_free(GrLayer* l) {
@@ -696,6 +722,7 @@ static void copy_layers(GrProduction* P, GrScene* dst, const GrScene* src, bool 
         layer_clone(l, &src->layers.items[i]);
         l->id = new_id(P);
         l->origin = origin ? src->layers.items[i].id : 0;
+        if (!origin) l->tag[0] = 0;             /* an id is one thing's */
         dst->layers.count++;
     }
     remap_parents(dst->layers.items + base, src->layers.items, n);
@@ -1064,7 +1091,7 @@ GrLayer* gr_layer_duplicate(GrProduction* P, GrScene* sc, GrObjId id) {
     size_t k = 0;
     orig[k] = sc->layers.items[ri];
     for (size_t i = 0; i < count; ++i) if (mark[i] && i != ri) orig[++k] = sc->layers.items[i];
-    for (size_t i = 0; i < n; ++i) { layer_clone(&copies[i], &orig[i]); copies[i].id = new_id(P); copies[i].origin = 0; }
+    for (size_t i = 0; i < n; ++i) { layer_clone(&copies[i], &orig[i]); copies[i].id = new_id(P); copies[i].origin = 0; copies[i].tag[0] = 0; }
     const GrObjId keep = copies[0].parent;
     remap_parents(copies, orig, n);
     copies[0].parent = keep;
@@ -1447,7 +1474,49 @@ void gr_task_sort(GrTask* t) {
 float gr_task_length(const GrTask* t) {
     float end = 0.0f;
     for (size_t i = 0; i < t->steps.count; ++i) end = fmaxf(end, t->steps.items[i].at_ms + t->steps.items[i].dur_ms);
+    for (size_t i = 0; i < t->tracks.count; ++i) if (t->tracks.items[i].keys.count) end = fmaxf(end, t->tracks.items[i].keys.items[t->tracks.items[i].keys.count - 1].at_ms);
     return end;
+}
+
+static double mix_color(double a, double b, float t) {
+    const uint32_t x = (uint32_t)a, y = (uint32_t)b;
+    uint32_t o = 0;
+    for (int s = 0; s < 32; s += 8) {
+        const float p = (float)(x >> s & 255u), q = (float)(y >> s & 255u);
+        o |= (uint32_t)GR_CLAMP(p + (q - p) * t + 0.5f, 0.0f, 255.0f) << s;
+    }
+    return (double)o;
+}
+
+double gr_track_at(const GrTrack* t, int prop_type, float ms) {
+    const size_t n = t->keys.count;
+    if (!n) return 0.0;
+    const GrKey* k = t->keys.items;
+    if (ms <= k[0].at_ms) return k[0].v;
+    if (ms >= k[n - 1].at_ms) return k[n - 1].v;
+    size_t lo = 0, hi = n - 1;                  /* k[lo].at <= ms < k[hi].at */
+    while (hi - lo > 1) { const size_t mid = (lo + hi) / 2; if (k[mid].at_ms <= ms) lo = mid; else hi = mid; }
+    const float span = k[hi].at_ms - k[lo].at_ms;
+    const float e = span > 0.0f ? gr_ease((GrEase)k[lo].ease, (ms - k[lo].at_ms) / span) : 1.0f;
+    switch (prop_type) {
+        case GR_P_COLOR: return mix_color(k[lo].v, k[hi].v, e);
+        case GR_P_FLOAT: case GR_P_TIME: case GR_P_RATE: return k[lo].v + (k[hi].v - k[lo].v) * e;
+        case GR_P_INT: return round(k[lo].v + (k[hi].v - k[lo].v) * e);
+        default: return k[lo].v;
+    }
+}
+
+bool gr_signal_same(const GrSignal* a, const GrSignal* b) { return a->kind == b->kind && a->a == b->a && a->b == b->b && (a->kind != GR_SIG_HID || a->c == b->c); }
+
+int gr_prod_signal(GrProduction* P, const GrSignal* s, GrTime now) {
+    int n = 0;
+    for (size_t i = 0; i < P->tasks.count; ++i) {
+        const GrTask* t = &P->tasks.items[i];
+        bool hit = false;
+        for (size_t k = 0; k < t->signals.count && !hit; ++k) hit = gr_signal_same(&t->signals.items[k], s);
+        if (hit && gr_task_run(P, t->id, NULL, 0, now)) n++;
+    }
+    return n;
 }
 
 void gr_task_stop(GrProduction* P, GrObjId task) {
@@ -1511,7 +1580,7 @@ static GrObjId id_by_name(GrProduction* P, const wchar_t* s) {
 }
 
 /* Any object by name, with its type: a layer path first */
-static void* object_named(GrProduction* P, const wchar_t* name, GrObjType* type) {
+void* gr_object_named(GrProduction* P, const wchar_t* name, GrObjType* type) {
     void* o;
     if ((o = gr_layer_find(P, name, NULL))) { *type = GR_OBJ_LAYER; return o; }
     if ((o = gr_src_find(P, name)))         { *type = GR_OBJ_SOURCE; return o; }
@@ -1541,6 +1610,57 @@ static bool set_param(GrProduction* P, GrObjType type, void* o, const wchar_t* n
     return gr_param_set(P, type, id, l, name, value);
 }
 
+/* One thing's property set by a step: at once, or over its duration */
+static bool set_one(GrProduction* P, const GrTask* t, const GrStep* st, const GrTarget* tg, const wchar_t* value, GrTime now) {
+    const GrObjType type = tg->type;
+    void* o = tg->obj;
+    /* A parameter of a group, a layer showing a scene, or a scene: param.<name> */
+    if (!strncmp(st->prop, "param.", 6) && (type == GR_OBJ_LAYER || type == GR_OBJ_SCENE)) {
+        wchar_t pn[32];
+        swprintf(pn, 32, L"%hs", st->prop + 6);
+        return set_param(P, type, o, pn, value);
+    }
+    const GrProp* p = gr_prop_find(type, st->prop);
+    if (!p) return false;
+    const bool number = p->type == GR_P_FLOAT || p->type == GR_P_INT;
+    if (st->dur_ms <= 0.0f || !number) return gr_prop_set(P, type, o, p, value);
+    /* Over a duration: from where it is now to the value (relative values counted from here) */
+    const double from = gr_prop_num(o, p);
+    double to = wcstod(value + ((value[0] == L'+' || value[0] == L'-') && value[1] == L'=' ? 2 : 0), NULL);
+    if (value[1] == L'=' && value[0] == L'+') to = from + to;
+    else if (value[1] == L'=' && value[0] == L'-') to = from - to;
+    GrAnim a = { type, tg->id, tg->scene, p, from, to, now, (GrTime)llround(st->dur_ms * 1e6), st->ease, t->id };
+    size_t k = 0;
+    while (k < P->anims.count && !(P->anims.items[k].obj == a.obj && P->anims.items[k].prop == p)) k++;
+    if (k < P->anims.count) P->anims.items[k] = a;
+    else if (!gr_vec_push(&P->anims, a)) return gr_prop_set(P, type, o, p, value);
+    return true;
+}
+
+/* A run's tracks at its moment: every property where its points say. Past a track's last point it is left alone. */
+static void play_tracks(GrProduction* P, size_t ri, GrTime now) {
+    GrRun* r = &P->runs.items[ri];
+    const GrTask* t = gr_task_get(P, r->task);
+    if (!t || !t->tracks.count) return;
+    const float ms = (float)((double)(now - r->t0) / 1e6);
+    for (size_t i = 0; i < t->tracks.count; ++i) {
+        const GrTrack* k = &t->tracks.items[i];
+        if (k->off || !k->keys.count || r->seen_ms >= k->keys.items[k->keys.count - 1].at_ms) continue;
+        wchar_t target[96];
+        subst(t, r, k->target, target, GR_COUNT(target));
+        GrTargets ts;
+        gr_targets(P, target, 0, &ts);
+        for (size_t q = 0; q < ts.n; ++q) {
+            const GrProp* p = gr_prop_find(ts.at[q].type, k->prop);
+            if (!p) continue;
+            const double v = gr_track_at(k, p->type, ms);
+            if (gr_prop_num(ts.at[q].obj, p) != v) gr_prop_set_num(P, ts.at[q].type, ts.at[q].obj, p, v);
+        }
+        gr_targets_free(&ts);
+    }
+    r->seen_ms = ms;
+}
+
 /* One step; returns how long to wait before the next (0: go on), or -1 on an error (the run stops) */
 static GrTime do_step(GrProduction* P, const GrTask* t, const GrRun* r, const GrStep* st, GrTime now) {
     wchar_t target[96], value[160];
@@ -1564,37 +1684,27 @@ static GrTime do_step(GrProduction* P, const GrTask* t, const GrRun* r, const Gr
             return 0;
         }
         case GR_ACT_SHOW: case GR_ACT_HIDE: case GR_ACT_TOGGLE: {
-            GrLayer* l = gr_layer_find(P, target, NULL);
-            if (!l) { swprintf(P->error, 160, L"%ls: no layer \"%ls\"", t->name, target); return -1; }
-            l->visible = st->act == GR_ACT_SHOW ? true : st->act == GR_ACT_HIDE ? false : !l->visible;
-            touch(P, GR_OBJ_LAYER, l->id);
+            GrTargets ts;
+            gr_targets(P, target, 0, &ts);
+            size_t done = 0;
+            for (size_t i = 0; i < ts.n; ++i) {
+                if (ts.at[i].type != GR_OBJ_LAYER) continue;
+                GrLayer* l = (GrLayer*)ts.at[i].obj;
+                l->visible = st->act == GR_ACT_SHOW ? true : st->act == GR_ACT_HIDE ? false : !l->visible;
+                touch(P, GR_OBJ_LAYER, l->id);
+                done++;
+            }
+            gr_targets_free(&ts);
+            if (!done) { swprintf(P->error, 160, L"%ls: no layer \"%ls\"", t->name, target); return -1; }
             return 0;
         }
         case GR_ACT_SET: {
-            GrObjType type;
-            void* o = object_named(P, target, &type);
-            /* A parameter of a group, a layer showing a scene, or a scene: param.<name> */
-            if (o && !strncmp(st->prop, "param.", 6) && (type == GR_OBJ_LAYER || type == GR_OBJ_SCENE)) {
-                wchar_t pn[32];
-                swprintf(pn, 32, L"%hs", st->prop + 6);
-                return set_param(P, type, o, pn, value) ? 0 : -1;
-            }
-            const GrProp* p = o ? gr_prop_find(type, st->prop) : NULL;
-            if (!p) { swprintf(P->error, 160, L"%ls: nothing called \"%ls\" with \"%hs\"", t->name, target, st->prop); return -1; }
-            const bool number = p->type == GR_P_FLOAT || p->type == GR_P_INT;
-            if (st->dur_ms <= 0.0f || !number) return gr_prop_set(P, type, o, p, value) ? 0 : -1;
-            /* Over a duration: from where it is now to the value (relative values counted from here) */
-            const double from = gr_prop_num(o, p);
-            double to = wcstod(value + ((value[0] == L'+' || value[0] == L'-') && value[1] == L'=' ? 2 : 0), NULL);
-            if (value[1] == L'=' && value[0] == L'+') to = from + to;
-            else if (value[1] == L'=' && value[0] == L'-') to = from - to;
-            GrObjId scene = 0;
-            if (type == GR_OBJ_LAYER) { GrScene* sc = NULL; gr_layer_find(P, target, &sc); scene = sc ? sc->id : 0; }
-            GrAnim a = { type, *(const GrObjId*)o, scene, p, from, to, now, (GrTime)llround(st->dur_ms * 1e6), st->ease, t->id };
-            size_t k = 0;
-            while (k < P->anims.count && !(P->anims.items[k].obj == a.obj && P->anims.items[k].prop == p)) k++;
-            if (k < P->anims.count) P->anims.items[k] = a;
-            else if (!gr_vec_push(&P->anims, a)) return gr_prop_set(P, type, o, p, value) ? 0 : -1;
+            GrTargets ts;
+            gr_targets(P, target, 0, &ts);
+            size_t done = 0;
+            for (size_t i = 0; i < ts.n; ++i) done += set_one(P, t, st, &ts.at[i], value, now) ? 1u : 0u;
+            gr_targets_free(&ts);
+            if (!done) { swprintf(P->error, 160, L"%ls: nothing called \"%ls\" with \"%hs\"", t->name, target, st->prop); return -1; }
             return 0;
         }
         case GR_ACT_FIELD: {
@@ -1602,7 +1712,7 @@ static GrTime do_step(GrProduction* P, const GrTask* t, const GrRun* r, const Gr
             if (!s) {
                 /* Not a title: a parameter of a group or a scene by that name */
                 GrObjType type;
-                void* o = object_named(P, target, &type);
+                void* o = gr_object_named(P, target, &type);
                 if (o && (type == GR_OBJ_LAYER || type == GR_OBJ_SCENE)) { wchar_t pn[32]; swprintf(pn, 32, L"%hs", st->prop); return set_param(P, type, o, pn, value) ? 0 : -1; }
                 swprintf(P->error, 160, L"%ls: no title \"%ls\"", t->name, target);
                 return -1;
@@ -1671,10 +1781,25 @@ static bool advance(GrProduction* P, size_t ri, GrTime now) {
     for (int guard = 0; guard < 100000; ++guard) {
         GrRun* r = &P->runs.items[ri];
         const GrTask* t = gr_task_get(P, r->task);
-        if (!t || r->step >= t->steps.count) return false;
+        if (!t) return false;
+        if (r->step >= t->steps.count) {
+            /* No more steps: until the last point of its tracks, and from the start again if it goes round */
+            const float len = gr_task_length(t), ms = (float)((double)(now - r->t0) / 1e6);
+            if (t->loop && len >= 10.0f) {
+                if (ms < len) { r->wake = t->tracks.count ? now : r->t0 + (GrTime)llround(len * 1e6); return true; }
+                r->t0 += (GrTime)llround(floor(ms / len) * len * 1e6);
+                r->step = 0;
+                r->seen_ms = -1.0f;
+                if (t->steps.count) continue;
+                r->wake = now;
+                return true;
+            }
+            if (ms < len && t->tracks.count) { r->wake = now; return true; }
+            return false;
+        }
         const GrStep st = t->steps.items[r->step];
         const GrTime due = r->t0 + (GrTime)llround(st.at_ms * 1e6);
-        if (now < due) { r->wake = due; return true; }
+        if (now < due) { r->wake = t->tracks.count ? now : due; return true; }
         const GrRun copy = *r;
         r->step++;
         /* A move that started late (the tick came after its moment) starts where it should be by now */
@@ -1705,6 +1830,7 @@ static bool start_run(GrProduction* P, GrObjId task, const wchar_t* const* args,
     r.task = task;
     r.wake = now;
     r.t0 = now;
+    r.seen_ms = -1.0f;
     if (tk) gr_task_sort(tk);
     r.depth = depth;
     if (caller) {
@@ -1715,6 +1841,7 @@ static bool start_run(GrProduction* P, GrObjId task, const wchar_t* const* args,
     for (int i = 0; i < r.nargs; ++i) copy_name(r.args[i], GR_COUNT(r.args[i]), args[i]);
     if (!gr_vec_push(&P->runs, r)) return false;
     const size_t ri = P->runs.count - 1;
+    play_tracks(P, ri, now);
     if (!advance(P, ri, now)) {
         memmove(&P->runs.items[ri], &P->runs.items[ri + 1], (P->runs.count - ri - 1) * sizeof(GrRun));
         P->runs.count--;
@@ -1732,6 +1859,14 @@ bool gr_prod_tick(GrProduction* P, GrTime now) {
     const uint32_t v0 = P->version;
     for (size_t i = 0; i < P->banks.count; ++i) {
         GrBank* b = &P->banks.items[i];
+        /* A scene coming on air is a signal; what was there when the production was opened is not */
+        const GrObjId air = b->running ? b->to : b->program;
+        if (air != b->seen) {
+            const GrSignal sig = { GR_SIG_AIR, air, 0, 0, L"" };
+            const bool known = b->seen != 0;
+            b->seen = air;
+            if (known && air) gr_prod_signal(P, &sig, now);
+        }
         if (!b->running || b->manual) continue;
         const float pos = b->trans_ms > 0.0f ? (float)((double)(now - b->t0) / (b->trans_ms * 1e6)) : 1.0f;
         if (pos >= 1.0f) finish(P, b);
@@ -1760,7 +1895,7 @@ bool gr_prod_tick(GrProduction* P, GrTime now) {
     /* Runs started meanwhile (by RUN steps) are appended and advanced already: only those there now are due */
     const size_t n = P->runs.count;
     bool* over = n ? (bool*)calloc(n, sizeof(bool)) : NULL;
-    for (size_t i = 0; over && i < n; ++i) if (P->runs.items[i].wake <= now) over[i] = !advance(P, i, now);
+    for (size_t i = 0; over && i < n; ++i) if (P->runs.items[i].wake <= now) { play_tracks(P, i, now); over[i] = !advance(P, i, now); }
     if (over) {
         /* Finished runs leave in one pass: never a move of the whole list per run */
         size_t o = 0;
@@ -2438,6 +2573,8 @@ static void out_props(Out* o, const char* indent, GrObjType t, const void* obj) 
             if ((p[i].off == offsetof(GrSource, mix_fader) && s->mix_fader == 0.0f) || (p[i].off == offsetof(GrSource, mix_pan) && s->mix_pan == 0.0f) ||
                 (p[i].off == offsetof(GrSource, mix_mute) && !s->mix_mute) || (p[i].off == offsetof(GrSource, mix_afv) && s->mix_afv)) continue;
         }
+        /* an id or a class, only where there is one */
+        if (p[i].type == GR_P_TEXT && !*(const wchar_t*)base && (!strcmp(p[i].name, "id") || !strcmp(p[i].name, "class"))) continue;
         out_str(o, indent);
         out_str(o, p[i].name);
         out_mem(o, " = ", 3);
@@ -2539,6 +2676,20 @@ char* gr_prod_text(GrProduction* P, size_t* len) {
             char tm[64];
             snprintf(tm, sizeof tm, "\t%g\t%g\t%s\n", s->at_ms, s->dur_ms, gr_ease_names[s->ease < GR_EASES ? s->ease : 0]);
             out_str(&o, tm);
+        }
+        for (size_t k = 0; k < t->tracks.count; ++k) {
+            const GrTrack* tr = &t->tracks.items[k];
+            out_str(&o, "  track = "); out_text(&o, tr->target); out_chr(&o, '\t'); out_str(&o, tr->prop); if (tr->off) out_str(&o, "\toff"); out_chr(&o, '\n');
+            for (size_t q = 0; q < tr->keys.count; ++q) {
+                const GrKey* ky = &tr->keys.items[q];
+                out_str(&o, "  point = "); out_num(&o, ky->at_ms, true); out_chr(&o, ' '); out_num(&o, ky->v, false); out_chr(&o, ' ');
+                out_str(&o, gr_ease_names[ky->ease < GR_EASES ? ky->ease : 0]); out_chr(&o, '\n');
+            }
+        }
+        for (size_t k = 0; k < t->signals.count; ++k) {
+            const GrSignal* sg = &t->signals.items[k];
+            out_str(&o, "  signal = "); out_str(&o, gr_sig_names[sg->kind < GR_SIG_KINDS ? sg->kind : 0]);
+            out_chr(&o, ' '); out_u64(&o, sg->a); out_chr(&o, ' '); out_u64(&o, sg->b); out_chr(&o, ' '); out_u64(&o, sg->c); out_chr(&o, '\t'); out_text(&o, sg->label); out_chr(&o, '\n');
         }
         out_str(&o, "end\n");
     }
@@ -2785,6 +2936,43 @@ bool gr_prod_load(GrProduction* P, const wchar_t* path) {
                 get_text(parts[0], a, 32);
                 if (np > 1) get_text(parts[1], b, 96); else b[0] = 0;
                 gr_task_param((GrTask*)obj, a, b);
+            } else if (t == GR_OBJ_TASK && !strcmp(s, "track")) {
+                char* parts[3] = { val, NULL, NULL };
+                const int np = split_tabs(val, parts, 3);
+                if (np < 2) continue;
+                GrTrack tr;
+                memset(&tr, 0, sizeof tr);
+                get_text(parts[0], tr.target, (int)GR_COUNT(tr.target));
+                strncpy(tr.prop, parts[1], sizeof tr.prop - 1);
+                tr.off = np > 2 && !strncmp(parts[2], "off", 3);
+                gr_vec_push(&((GrTask*)obj)->tracks, tr);
+            } else if (t == GR_OBJ_TASK && !strcmp(s, "point")) {
+                GrTask* tk = (GrTask*)obj;
+                if (!tk->tracks.count) continue;
+                char* e = val;
+                GrKey ky;
+                memset(&ky, 0, sizeof ky);
+                ky.at_ms = fmaxf(0.0f, strtof(e, &e));
+                ky.v = strtod(e, &e);
+                while (*e == ' ') e++;
+                for (int k = 0; k < GR_EASES; ++k) if (!strcmp(e, gr_ease_names[k])) ky.ease = (uint8_t)k;
+                GrTrack* tr = &tk->tracks.items[tk->tracks.count - 1];
+                if (!tr->keys.count || tr->keys.items[tr->keys.count - 1].at_ms < ky.at_ms) gr_vec_push(&tr->keys, ky);      /* in order, as written */
+            } else if (t == GR_OBJ_TASK && !strcmp(s, "signal")) {
+                char* parts[2] = { val, NULL };
+                const int np = split_tabs(val, parts, 2);
+                GrSignal sg;
+                memset(&sg, 0, sizeof sg);
+                char* e = strchr(parts[0], ' ');
+                if (!e) continue;
+                *e++ = 0;
+                int kind = -1;
+                for (int k = 0; k < GR_SIG_KINDS; ++k) if (!strcmp(parts[0], gr_sig_names[k])) kind = k;
+                if (kind < 0) continue;
+                sg.kind = (uint32_t)kind;
+                sg.a = (uint32_t)strtoul(e, &e, 10); sg.b = (uint32_t)strtoul(e, &e, 10); sg.c = (uint32_t)strtoul(e, &e, 10);
+                if (np > 1) get_text(parts[1], sg.label, (int)GR_COUNT(sg.label));
+                gr_vec_push(&((GrTask*)obj)->signals, sg);
             } else if (t == GR_OBJ_TASK && !strcmp(s, "step")) {
                 char* parts[7] = { val, NULL, NULL, NULL, NULL, NULL, NULL };
                 const int np = split_tabs(val, parts, 7);

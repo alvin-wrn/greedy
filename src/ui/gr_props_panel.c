@@ -654,6 +654,8 @@ static const wchar_t* prop_tip(const char* name) {
         { "x", L"X\nThe left edge, in the scene's pixels from its left" }, { "y", L"Y\nThe top edge, in the scene's pixels from its top" },
         { "w", L"Width\nIn the scene's pixels" }, { "h", L"Height\nIn the scene's pixels" },
         { "rot", L"Rotation\nIn degrees, clockwise, around the layer's centre" },
+        { "id", L"Id\nA handle of its own for tasks: #score acts on it wherever it is and whatever it is called" },
+        { "class", L"Classes\nHandles shared by several, with spaces between: a task on .sponsor acts on all that carry it" },
         { "crop_l", L"Crop left\nThe share of the picture cut from its left (0 to 1)" }, { "crop_t", L"Crop top\nThe share cut from its top" },
         { "crop_r", L"Crop right\nThe share cut from its right" }, { "crop_b", L"Crop bottom\nThe share cut from its bottom" },
         { "opacity", L"Opacity\n0 transparent, 1 solid. Tasks can move it over time to fade" },
@@ -1110,6 +1112,8 @@ static float layer_sections(Props* v, GrUi* ui, GrRectF E, float x, float w, flo
     wchar_t text[300];
     if (section(v, ui, E.x, E.w, &y, PS_LAYER)) {
         lrow(v, ui, x, &y, w, l, "name", L"Name", NULL);
+        lrow(v, ui, x, &y, w, l, "id", L"Id", NULL);
+        lrow(v, ui, x, &y, w, l, "class", L"Classes", NULL);
         if (!element) lrow(v, ui, x, &y, w, l, "source", L"Source", NULL);
         lpair(v, ui, x, &y, w, l, L"Position", "x", L"X", "y", L"Y");
         lpair(v, ui, x, &y, w, l, L"Size", "w", L"W", "h", L"H");

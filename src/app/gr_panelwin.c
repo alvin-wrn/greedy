@@ -1,4 +1,5 @@
 #include "ui/gr_tooltip.h"
+#include "engine/gr_signals.h"
 #include "app/gr_panelwin.h"
 #include "app/gr_frame.h"
 #include "base/gr_log.h"
@@ -430,9 +431,13 @@ static LRESULT proc_body(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == HTCAPTION) return 0;                         /* no window menu for a panel */
             break;
 
+        case WM_SYSKEYDOWN:
+            if (wp != VK_MENU && !(lp & (1 << 30)) && gr_signals_key((UINT)wp, false)) return 0;
+            break;
         case WM_KEYDOWN: {
             if (p->dragging && wp == VK_ESCAPE) { drag_end(p, true); return 0; }
             GrPanel* panel = gr_group_panel(p->group);
+            if (!(lp & (1 << 30)) && gr_signals_key((UINT)wp, panel && panel->typing)) return 0;
             if (panel && panel->focused && gr_panel_key(panel, (UINT)wp, GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_SHIFT) < 0)) return 0;
             emit(p, GR_PANEL_KEY, (LONG)wp, 0);
             return 0;

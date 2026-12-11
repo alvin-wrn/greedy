@@ -45,6 +45,7 @@ struct GrPanel {
     /* Something dragged from another panel (ui/gr_dnd) is over it, has left, or is let go (GrDropPhase): true if it
        takes it there */
     bool  (*drop)(GrPanel* p, const struct GrDragItem* item, int phase, float x, float y);
+    bool           typing;         /* a text field of it has the keyboard, as last drawn */
     /* The right button let go over the body (id: the control under it): a menu of its own */
     void  (*context)(GrPanel* p, uint32_t id, float x, float y);
     /* Set by the workspace */

@@ -21,6 +21,9 @@ static void files_changed(void* ctx, const GrEvent* e) { (void)ctx; (void)e; gr_
 static GrObjId g_rec;               /* the task being recorded */
 static GrTime  g_rec_t0;            /* when recording began: steps land at their moment from it */
 static uint32_t g_seen;             /* the version last told */
+static GrObjId g_edited;            /* the scene being edited */
+static bool g_live = true;
+static GrAnimator g_anim;
 
 static void changed(void* ctx, GrObjType what, GrObjId id) {
     (void)ctx;
@@ -80,6 +83,7 @@ void gr_studio_start(void) {
 }
 
 void gr_studio_stop(void) {
+    gr_animate_stop(&g_anim, &g_prod);      /* every layer as it is, not as it was posed */
     /* Through the writer too, so an older autosave still queued can't land after this one */
     if (g_prod.dirty && g_path[0]) {
         size_t n = 0;
@@ -99,16 +103,33 @@ GrProduction* gr_studio(void) { return &g_prod; }
 uint32_t gr_studio_topic(void) { return g_topic; }
 const wchar_t* gr_studio_path(void) { return g_path; }
 
-bool gr_studio_busy(void) { return gr_prod_moving(&g_prod); }
+bool gr_studio_busy(void) { return gr_prod_moving(&g_prod) || g_anim.on; }
+
+void gr_studio_edit(GrObjId scene, bool live) { g_edited = scene; g_live = live; }
+bool gr_studio_live(void) { return g_live; }
+GrObjId gr_studio_edited(void) {
+    if (gr_scene_get(&g_prod, g_edited)) return g_edited;
+    const GrBank* b = g_prod.banks.count ? &g_prod.banks.items[0] : NULL;
+    return b && b->preview ? b->preview : b && b->program ? b->program : g_prod.scenes.count ? g_prod.scenes.items[0].id : 0;
+}
+GrAnimator* gr_studio_animator(void) { return &g_anim; }
+int gr_studio_signal(const GrSignal* s) { return g_live && !g_anim.on ? gr_prod_signal(&g_prod, s, gr_now()) : 0; }
 
 bool gr_studio_tick(void) {
     const GrTime now = gr_now();
     gr_prod_tick(&g_prod, now);
+    if (g_anim.on) {
+        /* into Preparation and back: what is posed is what is being looked at */
+        const GrObjId ed = gr_studio_edited(), task = g_anim.task;
+        const float at = g_anim.at_ms;
+        if (ed != g_anim.scene) { gr_animate_stop(&g_anim, &g_prod); gr_animate_start(&g_anim, &g_prod, task, ed, at); }
+        gr_animate_tick(&g_anim, &g_prod, now);
+    }
     /* A transition moving changes no saved state, but the views must follow it */
     if (g_prod.version != g_seen) {
         g_seen = g_prod.version;
         if (!g_posted) g_posted = gr_event_post(g_topic, GR_OBJ_BANK, 0, NULL);
-    } else if (g_prod.runs.count && !g_posted) {
+    } else if ((g_prod.runs.count || g_anim.playing) && !g_posted) {
         /* A task waiting for its next moment changes nothing, but its timeline's playhead moves */
         g_posted = gr_event_post(g_topic, GR_OBJ_TASK, 0, NULL);
     }

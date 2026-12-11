@@ -2,7 +2,11 @@
 #include "base/gr_events.h"
 #include "base/gr_select.h"
 #include "scene/gr_studio.h"
+#include "scene/gr_names.h"
+#include "scene/gr_proc.h"
 #include "scene/gr_taskedit.h"
+#include "engine/gr_signals.h"
+#include "scene/gr_paint.h"
 #include "ui/gr_controls.h"
 #include "ui/gr_popup.h"
 #include "ui/gr_widgets.h"
@@ -13,15 +17,17 @@
 #include <wchar.h>
 
 enum { HIT_LANES = 1, HIT_RULER, HIT_RUN, HIT_REC, HIT_NEW, HIT_DEL_TASK, HIT_ADD, HIT_PICK, HIT_ZOOM_IN, HIT_ZOOM_OUT, HIT_FIT, HIT_MORE,
-       HIT_VALUE, HIT_REMOVE, HIT_SCROLL_T, HIT_SCROLL_L, HIT_HSCROLL, HIT_AT = 100, HIT_DUR = 110 };
-enum { KIND_TASK = 1, KIND_PLAY, KIND_CUE, KIND_CUE_END, KIND_EASE, KIND_POP };
-enum { DRAG_NONE, DRAG_CUE, DRAG_END, DRAG_RULER, DRAG_AT, DRAG_DUR };
-enum { POP_ACTION = 1, POP_TARGET, POP_PROP, POP_PICK, POP_MORE };
+       HIT_VALUE, HIT_REMOVE, HIT_ANIMATE, HIT_SIGNAL, HIT_LOOP, HIT_CANCEL, HIT_SCROLL_T, HIT_SCROLL_L, HIT_HSCROLL, HIT_AT = 100, HIT_DUR = 110, HIT_KAT = 120 };
+enum { KIND_TASK = 1, KIND_PLAY, KIND_CUE, KIND_CUE_END, KIND_EASE, KIND_POP, KIND_KEY, KIND_TRACK, KIND_TRACK_ON, KIND_TRACK_BIN, KIND_WHO, KIND_SIG };
+enum { DRAG_NONE, DRAG_CUE, DRAG_END, DRAG_RULER, DRAG_AT, DRAG_DUR, DRAG_KEY, DRAG_KAT };
+enum { POP_ACTION = 1, POP_TARGET, POP_PROP, POP_PICK, POP_MORE, POP_POINT, POP_SIG };
 /* Actions offered in Add step */
 enum { A_CUT = 1, A_AUTO, A_PREVIEW, A_PROGRAM, A_SHOW, A_HIDE, A_FADE_IN, A_FADE_OUT, A_SND_IN, A_SND_OUT, A_MUTE, A_UNMUTE, A_FIELD, A_RUN, A_SET };
-enum { CMD_TARGET = 0x1000, CMD_PROP = 0x2000, CMD_TASK = 0x3000, CMD_RUN = 0x4000, CMD_STOP, CMD_REC, CMD_FIT, CMD_ZIN, CMD_ZOUT, CMD_NEW };
+enum { CMD_TARGET = 0x1000, CMD_PROP = 0x2000, CMD_TASK = 0x3000, CMD_RUN = 0x4000, CMD_STOP, CMD_REC, CMD_FIT, CMD_ZIN, CMD_ZOUT, CMD_NEW, CMD_ANIMATE, CMD_SIGNAL, CMD_SIG_REMOVE,
+       CMD_LISTEN, CMD_ADD, CMD_LOOP, CMD_PICK, CMD_POINT = 0x5000, CMD_AIR = 0x6000, CMD_POINT_MORE = 0x5800 };
 
 #define BAR_DIP   38.0f
+#define STRIP_DIP 28.0f
 #define RULER_DIP 24.0f
 #define LANE_DIP  28.0f
 #define LIST_DIP  210.0f
@@ -45,7 +51,14 @@ typedef struct Tasks {
     GrPopup    pop;
     int        action;                  /* chosen in the first menu, waiting for its target */
     GR_VEC(Target) targets;
-    GrBarGroup bar[8];
+    GrBarGroup bar[9];
+    /* Points */
+    int        sel_track, sel_key;      /* the selected point (-1: none) */
+    struct { uint8_t kind; int at; } rows[192];   /* the lanes as drawn: whose (0), a track (1), steps (2) */
+    int        nrows, step_row;         /* step_row: the first lane of steps */
+    GR_VEC(GrPosed) could;              /* the properties offered for points: prop, and nothing else of it */
+    bool       listening;               /* waiting for a key or a button */
+    int        sig;                     /* the signal whose menu is open */
     int        sub_studio, sub_sel;
     int*       lane_of;                 /* each step's lane, grown with the task */
     size_t     lane_cap;
@@ -75,8 +88,10 @@ static void fmt_time(float ms, wchar_t* out, int cap) {
     else swprintf(out, (size_t)cap, L"%d:%05.2f", (int)(s / 60.0f), fmodf(s, 60.0f));
 }
 
-static float x_of(Tasks* v, float ms) { return v->r_lanes.x + (ms - v->t_off) * v->k; }
-static float ms_of(Tasks* v, float x) { return v->t_off + (x - v->r_lanes.x) / v->k; }
+/* Where the moment t_off is: a little in from the edge, so that what is at the start shows whole */
+static float x_start(const Tasks* v) { return v->r_lanes.x + 12.0f * v->panel.ui.scale; }
+static float x_of(Tasks* v, float ms) { return x_start(v) + (ms - v->t_off) * v->k; }
+static float ms_of(Tasks* v, float x) { return v->t_off + (x - x_start(v)) / v->k; }
 
 /* The tick step in ms so labels are at least min_px apart */
 static float tick_step(float k, float min_px) {
@@ -97,8 +112,48 @@ static bool lanes_room(Tasks* v, const GrTask* t) {
     return true;
 }
 
+static GrAnimator* animating(Tasks* v) { GrAnimator* a = gr_studio_animator(); return a->on && a->task == v->task ? a : NULL; }
+
+static const GrKey* key_sel(Tasks* v, const GrTrack** track) {
+    const GrTask* t = task_of(v);
+    if (!t || v->sel_track < 0 || (size_t)v->sel_track >= t->tracks.count) return NULL;
+    const GrTrack* k = &t->tracks.items[v->sel_track];
+    if (v->sel_key < 0 || (size_t)v->sel_key >= k->keys.count) return NULL;
+    if (track) *track = k;
+    return &k->keys.items[v->sel_key];
+}
+
+/* The property a track moves: by what its target is */
+static const GrProp* track_prop(const GrTrack* k) {
+    GrTargets ts;
+    const GrProp* p = NULL;
+    gr_targets(P_(), k->target, 0, &ts);
+    for (size_t i = 0; i < ts.n && !p; ++i) p = gr_prop_find(ts.at[i].type, k->prop);
+    gr_targets_free(&ts);
+    return p ? p : gr_prop_find(GR_OBJ_LAYER, k->prop);
+}
+
+static void value_text(const GrProp* p, double x, wchar_t* out, int cap) {
+    if (p && p->type == GR_P_COLOR) gr_color_text((GrColor)x, out, cap);
+    else if (p && p->type == GR_P_BOOL) swprintf(out, (size_t)cap, x != 0.0 ? L"on" : L"off");
+    else if (p && p->type == GR_P_ENUM) swprintf(out, (size_t)cap, L"%hs", gr_enum_name(p, (int)x));
+    else swprintf(out, (size_t)cap, L"%g", fabs(x) >= 100.0 ? round(x * 10.0) / 10.0 : round(x * 1000.0) / 1000.0);
+}
+
+static void select_key(Tasks* v, int track, int key) {
+    v->sel = -1;
+    v->typing = false;
+    v->sel_track = track;
+    v->sel_key = key;
+    const GrTrack* k = NULL;
+    const GrKey* q = key_sel(v, &k);
+    if (q) { wchar_t t[64]; value_text(track_prop(k), q->v, t, 64); gr_textbox_set(&v->value, t); }
+    gr_panel_damage_all(&v->panel);
+}
+
 static void select_step(Tasks* v, int i) {
     v->sel = i;
+    v->sel_track = v->sel_key = -1;
     v->typing = false;
     const GrTask* t = task_of(v);
     if (t && i >= 0 && (size_t)i < t->steps.count) gr_textbox_set(&v->value, t->steps.items[i].value);
@@ -128,19 +183,35 @@ static void draw_bar(Tasks* v, GrUi* ui, GrRectF r, bool list) {
     memset(v->bar, 0, sizeof v->bar);
     const wchar_t* name = t ? t->name : L"No task";
     g[0] = (GrBarGroup){ .w = list ? 0.0f : fminf(gr_button_width(ui, name, GR_ICON_CHEVRON_DOWN), gr_px(ui, 180.0f)), .prio = 9 };
-    g[1] = (GrBarGroup){ .w = gr_button_width(ui, running ? L"Stop" : L"Run", running ? GR_ICON_PAUSE : GR_ICON_PLAY), .prio = 10 };
-    g[2] = (GrBarGroup){ .w = gr_button_width(ui, L"Add step", GR_ICON_PLUS), .prio = 9 };
+    g[1] = (GrBarGroup){ .w = fmaxf(gr_button_width(ui, L"Pause", GR_ICON_PAUSE), gr_button_width(ui, L"Stop", GR_ICON_STOP)), .prio = 10 };
+    GrAnimator* an = animating(v);
+    g[2] = (GrBarGroup){ .w = gr_button_width(ui, L"Add", GR_ICON_PLUS), .prio = 9 };
+    g[6] = (GrBarGroup){ .w = gr_button_width(ui, L"Animate", GR_ICON_KEYFRAME), .prio = 10 };
+    g[7] = (GrBarGroup){ .w = gr_button_width(ui, L"Signal", GR_ICON_KEY), .prio = 8 };
+    g[8] = (GrBarGroup){ .w = h, .prio = 4 };
     g[3] = (GrBarGroup){ .w = gr_button_width(ui, rec ? L"Stop recording" : L"Record", GR_ICON_COUNT), .prio = 5 };
     g[4] = (GrBarGroup){ .w = h * 3.0f + gap * 2.0f, .prio = 3, .right = true };
     g[5] = (GrBarGroup){ .w = gr_px(ui, 70.0f), .prio = 2, .flex = true };
     GrRectF more;
-    const bool has_more = gr_bar_fit(g, 6, r.x + pad, r.x + r.w - pad, y, h, gap, h, &more);
+    /* as they go: the task, run, animate, add, signal, record, round, zoom, time */
+    GrBarGroup o[9] = { g[0], g[1], g[6], g[2], g[7], g[3], g[8], g[4], g[5] };
+    const bool has_more = gr_bar_fit(o, 9, r.x + pad, r.x + r.w - pad, y, h, gap, h, &more);
+    static const int kAt[9] = { 0, 1, 6, 2, 7, 3, 8, 4, 5 };
+    for (int i = 0; i < 9; ++i) g[kAt[i]] = o[i];
     if (g[0].r.w > 0) { gr_button(ui, p, HIT_PICK, g[0].r, name, GR_ICON_CHEVRON_DOWN, false, P->tasks.count > 0); gr_hit_tip(p, L"Task\nChoose the task to edit, or make a new one"); }
     if (g[1].r.w > 0) {
-        gr_button(ui, p, HIT_RUN, g[1].r, running ? L"Stop" : L"Run", running ? GR_ICON_PAUSE : GR_ICON_PLAY, !running, t != NULL);
-        gr_hit_tip(p, running ? L"Stop (Space)\nEnds this task's run; moves stay where they are" : L"Run (Space)\nRuns the task live from the start, as it would be called on air");
+        if (an) gr_button(ui, p, HIT_RUN, g[1].r, an->playing ? L"Pause" : L"Play", an->playing ? GR_ICON_PAUSE : GR_ICON_PLAY, true, true);
+        else gr_button(ui, p, HIT_RUN, g[1].r, running ? L"Stop" : L"Run", running ? GR_ICON_STOP : GR_ICON_PLAY, true, t != NULL);
+        gr_hit_tip(p, an ? L"Play (Space)\nThe points from the cursor on, without running the task's steps" : running ? L"Stop (Space)\nEnds this task's run; moves stay where they are" : L"Run (Space)\nRuns the task live from the start, as it would be called on air");
     }
-    if (g[2].r.w > 0) { gr_button(ui, p, HIT_ADD, g[2].r, L"Add step", GR_ICON_PLUS, false, t != NULL); gr_hit_tip(p, L"Add step\nA cut, a scene to preview or air, a layer shown, hidden or faded, a sound faded or muted, a title's text, another task, any property: at the cursor"); }
+    if (g[6].r.w > 0) {
+        gr_button(ui, p, HIT_ANIMATE, g[6].r, L"Animate", GR_ICON_KEYFRAME, an != NULL, t != NULL);
+        if (an) gr_canvas_frame(ui->canvas, g[6].r, 0, gr_px(ui, 4.0f), fmaxf(1.0f, gr_px(ui, 1.5f)), GR_C_CLOSE);
+        gr_hit_tip(p, an ? L"Stop animating (Esc)\nEvery layer goes back to what it was; the points stay" : L"Animate\nPut the cursor at a moment, then move, size, fade or colour a layer in the composer: each change becomes a point there");
+    }
+    if (g[7].r.w > 0) { gr_button(ui, p, HIT_SIGNAL, g[7].r, L"Signal", GR_ICON_KEY, v->listening, t != NULL); gr_hit_tip(p, L"Signal\nA key, a combination or a button of any device (pedal, pad, gamepad, MIDI) that runs this task, while the composer is in Live"); }
+    if (g[8].r.w > 0) { gr_icon_button(ui, p, HIT_LOOP, g[8].r, GR_ICON_REFRESH, t && t->loop); gr_hit_tip(p, L"Round and round\nAt its end the task starts again, until it is stopped"); }
+    if (g[2].r.w > 0) { gr_button(ui, p, HIT_ADD, g[2].r, L"Add", GR_ICON_PLUS, false, t != NULL); gr_hit_tip(p, L"Add\nA point for the selected layer (its place, size, opacity, an effect\x2026), a cut, a scene to preview or air, a layer shown, hidden or faded, a sound faded or muted, a title's text, another task, any property: at the cursor"); }
     if (g[3].r.w > 0) {
         gr_button(ui, p, HIT_REC, g[3].r, rec ? L"Stop recording" : L"Record", GR_ICON_COUNT, rec, true);
         gr_hit_tip(p, rec ? L"Stop recording" : L"Record\nA new task from what you do: switching, showing, hiding and setting properties land on its timeline at the moments you did them");
@@ -162,6 +233,59 @@ static void draw_bar(Tasks* v, GrUi* ui, GrRectF r, bool list) {
     }
     if (has_more) { gr_button(ui, p, HIT_MORE, more, L"\x2026", GR_ICON_COUNT, false, true); gr_hit_tip(p, L"More\nThe controls that don't fit at this width"); }
     gr_canvas_rect(ui->canvas, (GrRectF){ r.x, r.y + r.h - 1.0f, r.w, fmaxf(1.0f, gr_px(ui, 1.0f)) }, GR_C_LINE, 0.0f);
+}
+
+/* Under the bar: what is being worked on, and the signals that run it */
+static void draw_strip(Tasks* v, GrUi* ui, GrRectF r) {
+    GrProduction* P = P_();
+    GrPanel* p = &v->panel;
+    GrCanvas* c = ui->canvas;
+    const GrTask* t = task_of(v);
+    const float pad = gr_px(ui, 10.0f), line = fmaxf(1.0f, gr_px(ui, 1.0f));
+    GrAnimator* an = animating(v);
+    gr_canvas_rect(c, r, an ? GR_RGBA(0xC42B1C, 0x22) : GR_C_PANEL, 0.0f);
+    gr_canvas_rect(c, (GrRectF){ r.x, r.y + r.h - line, r.w, line }, GR_C_LINE, 0.0f);
+    if (!t) return;
+    /* The signals, at the right */
+    float right = r.x + r.w - pad;
+    const float ch = gr_px(ui, 20.0f), cy = roundf(r.y + (r.h - ch) * 0.5f);
+    for (size_t i = t->signals.count; i-- > 0;) {
+        const float w = gr_chip_width(ui, t->signals.items[i].label, NULL);
+        if (right - w < r.x + r.w * 0.45f) break;
+        gr_chip(ui, p, gr_id(KIND_SIG, (uint32_t)i), (GrRectF){ right - w, cy, w, ch }, t->signals.items[i].label, NULL, gr_studio_live() && !an);
+        gr_hit_tip(p, gr_studio_live() ? L"This runs the task\nClick for more" : L"This runs the task, but not now: the composer is in Preparation\nClick for more");
+        right -= w + gr_px(ui, 5.0f);
+    }
+    const GrScene* sc = gr_scene_get(P, gr_studio_edited());
+    const GrSelection s = gr_selection();
+    const GrScene* ss = s.kind == GR_SEL_OBJECT && s.obj_type == GR_OBJ_LAYER ? gr_scene_get(P, s.scene) : NULL;
+    const GrLayer* l = ss ? gr_layer_get((GrScene*)ss, s.obj, NULL) : NULL;
+    bool air = false;
+    for (size_t i = 0; sc && i < P->banks.count; ++i) air |= P->banks.items[i].program == sc->id;
+    GrFont* f = font(ui, 400, GR_LABEL_PX), *fb = font(ui, 600, GR_LABEL_PX);
+    float x = r.x + pad;
+    const float base = roundf(r.y + (r.h + gr_font_cap(f)) * 0.5f);
+    wchar_t a[160], tm[24];
+#define SAY(fnt, txt, col) do { const float w_ = gr_font_width(fnt, txt, -1); if (x < right - gr_px(ui, 12.0f)) gr_text(c, fnt, x, base, txt, col, right - x); x += w_; } while (0)
+    if (an) {
+        gr_canvas_rect(c, (GrRectF){ x, r.y + (r.h - gr_px(ui, 8.0f)) * 0.5f, gr_px(ui, 8.0f), gr_px(ui, 8.0f) }, GR_C_CLOSE, gr_px(ui, 4.0f));
+        x += gr_px(ui, 14.0f);
+        fmt_time(an->at_ms, tm, 24);
+        swprintf(a, 160, L"Animating %ls", sc ? sc->name : L"");
+        SAY(fb, a, GR_C_TEXT);
+        if (air) SAY(fb, L"  ON AIR, the audience sees it", GR_RGB(0xFF8A7A));
+        swprintf(a, 160, L"   change a layer: it becomes a point at %ls", tm);
+        SAY(f, a, GR_C_TEXT_DIM);
+    } else {
+        SAY(f, L"Scene ", GR_C_TEXT_FAINT);
+        SAY(fb, sc ? sc->name : L"none", GR_C_TEXT_DIM);
+        if (sc && sc->draft_of) SAY(f, L" (preparing)", GR_C_WARN);
+        else if (air) SAY(f, L" (on air)", GR_RGB(0xFF8A7A));
+        SAY(f, L"     Selected ", GR_C_TEXT_FAINT);
+        SAY(fb, l ? (l->name[0] ? l->name : L"a layer with no name") : L"no layer", l ? GR_C_ACCENT_HI : GR_C_TEXT_DIM);
+        if (l && l->tag[0]) { swprintf(a, 160, L"  #%ls", l->tag); SAY(f, a, GR_C_TEXT_FAINT); }
+    }
+#undef SAY
 }
 
 static void draw_list(Tasks* v, GrUi* ui, GrRectF r) {
@@ -199,7 +323,11 @@ static void draw_list(Tasks* v, GrUi* ui, GrRectF r) {
         const float tx = play.x + ip + gr_px(ui, 6.0f);
         wchar_t len[24], d[48];
         fmt_time(gr_task_length(t), len, 24);
-        swprintf(d, 48, L"%ls \x00B7 %zu step%ls", len, t->steps.count, t->steps.count == 1 ? L"" : L"s");
+        size_t pts = 0;
+        for (size_t k = 0; k < t->tracks.count; ++k) pts += t->tracks.items[k].keys.count;
+        int dn = swprintf(d, 48, L"%ls", len);
+        if (pts) dn += swprintf(d + dn, (size_t)(48 - dn), L" \x00B7 %zu point%ls", pts, pts == 1 ? L"" : L"s");
+        if (t->steps.count || !pts) swprintf(d + dn, (size_t)(48 - dn), L" \x00B7 %zu step%ls", t->steps.count, t->steps.count == 1 ? L"" : L"s");
         gr_text(c, f, tx, roundf(row.y + row.h * 0.5f - gr_px(ui, 2.0f)), t->name, t->id == gr_studio_recording() ? GR_C_CLOSE : GR_C_TEXT, row.x + row.w - pad - tx);
         gr_text(c, fs, tx, roundf(row.y + row.h * 0.5f + gr_font_cap(fs) + gr_px(ui, 2.0f)), d, GR_C_TEXT_FAINT, row.x + row.w - pad - tx);
     }
@@ -212,8 +340,11 @@ static void draw_list(Tasks* v, GrUi* ui, GrRectF r) {
 static float draw_inspector(Tasks* v, GrUi* ui, GrRectF r, bool measure) {
     GrPanel* p = &v->panel;
     const GrTask* t = task_of(v);
-    if (!t || v->sel < 0 || (size_t)v->sel >= t->steps.count) return 0.0f;
-    const GrStep* s = &t->steps.items[v->sel];
+    const GrTrack* kt = NULL;
+    const GrKey* key = key_sel(v, &kt);
+    if (!t || (!key && (v->sel < 0 || (size_t)v->sel >= t->steps.count))) return 0.0f;
+    static const GrStep kNone;
+    const GrStep* s = key ? &kNone : &t->steps.items[v->sel];
     const float pad = gr_px(ui, GR_PAD), h = gr_px(ui, GR_CONTROL_H), gap = gr_px(ui, 10.0f), lh = h + gr_px(ui, 8.0f);
     GrFont* f = font(ui, 400, GR_LABEL_PX);
     const bool number = s->act == GR_ACT_SET;
@@ -222,7 +353,11 @@ static float draw_inspector(Tasks* v, GrUi* ui, GrRectF r, bool measure) {
     typedef struct { const wchar_t* label; float w; int what; } Field;
     Field fl[6];
     int n = 0;
-    fl[n++] = (Field){ L"At", gr_px(ui, 110.0f), 0 };
+    if (key) {
+        fl[n++] = (Field){ L"At", gr_px(ui, 110.0f), 5 };
+        fl[n++] = (Field){ L"Value", gr_px(ui, 110.0f), 3 };
+        if ((size_t)v->sel_key + 1 < kt->keys.count) fl[n++] = (Field){ L"To the next", gr_px(ui, 400.0f), 6 };
+    } else fl[n++] = (Field){ L"At", gr_px(ui, 110.0f), 0 };
     if (number) fl[n++] = (Field){ L"Over", gr_px(ui, 110.0f), 1 };
     if (number && s->dur_ms > 0.0f) fl[n++] = (Field){ L"Curve", gr_px(ui, 230.0f), 2 };
     if (has_value) fl[n++] = (Field){ L"Value", gr_px(ui, 150.0f), 3 };
@@ -232,7 +367,7 @@ static float draw_inspector(Tasks* v, GrUi* ui, GrRectF r, bool measure) {
     for (int i = 0; i < n; ++i) {
         const float lw = fl[i].label ? gr_font_width(f, fl[i].label, -1) + gr_px(ui, 6.0f) : 0.0f;
         float cw = fl[i].w;
-        if (fl[i].what == 3) cw = fmaxf(cw, fminf(gr_px(ui, 320.0f), right - x - lw));
+        if (fl[i].what == 3 && !key) cw = fmaxf(cw, fminf(gr_px(ui, 320.0f), right - x - lw));
         if (x + lw + cw > right && x > r.x + pad) { x = r.x + pad; y += lh; }
         cw = fminf(cw, right - x - lw);
         if (!measure && cw > gr_px(ui, 20.0f)) {
@@ -246,6 +381,20 @@ static float draw_inspector(Tasks* v, GrUi* ui, GrRectF r, bool measure) {
                     gr_stepper(ui, p, HIT_AT, cr, txt, true);
                     gr_hit_tip_id(p, HIT_AT, L"When it happens, from the start\nDrag sideways (10 ms a pixel), \x2212 and + move it 100 ms; or drag the step on the timeline");
                     break;
+                case 5:
+                    fmt_time(key->at_ms, txt, 32);
+                    gr_stepper(ui, p, HIT_KAT, cr, txt, true);
+                    gr_hit_tip_id(p, HIT_KAT, L"When, from the start\nDrag sideways (10 ms a pixel), or drag the point on the timeline");
+                    break;
+                case 6: {
+                    static const wchar_t* const kEase[] = { L"Linear", L"Ease", L"In", L"Out", L"Hold", L"Over", L"Bounce" };
+                    static const wchar_t* const kTip[] = { L"Linear\nThe same speed all the way to the next point", L"Ease\nStarts and ends gently",
+                                                           L"Ease in\nStarts slowly, ends at full speed", L"Ease out\nStarts at full speed and settles", L"Hold\nStays, then jumps at the next point",
+                                                           L"Over\nGoes a little past the next point and comes back to it", L"Bounce\nFalls on the next point and bounces on it" };
+                    gr_segmented(ui, p, KIND_EASE, cr, kEase, 7, key->ease, true);
+                    for (int k = 0; k < 7; ++k) gr_hit_tip_id(p, gr_id(KIND_EASE, (uint32_t)k), kTip[k]);
+                    break;
+                }
                 case 1:
                     if (s->dur_ms > 0.0f) fmt_time(s->dur_ms, txt, 32); else wcscpy(txt, L"at once");
                     gr_stepper(ui, p, HIT_DUR, cr, txt, true);
@@ -262,11 +411,12 @@ static float draw_inspector(Tasks* v, GrUi* ui, GrRectF r, bool measure) {
                 case 3:
                     v->r_value = cr;
                     gr_textbox(ui, p, HIT_VALUE, cr, &v->value, L"value", GR_ICON_COUNT, v->typing && p->focused);
-                    gr_hit_tip(p, L"Value\nA number, a text, or $name for a parameter given when the task is run; +=n and -=n count from where it is. Enter applies it.");
+                    if (key) gr_hit_tip(p, L"Value\nWhat the property is at this point: a number, or a colour as #RRGGBB. Enter applies it");
+                    else gr_hit_tip(p, L"Value\nA number, a text, or $name for a parameter given when the task is run; +=n and -=n count from where it is. Enter applies it.");
                     break;
                 default:
                     gr_button(ui, p, HIT_REMOVE, cr, L"Remove", GR_ICON_COUNT, false, true);
-                    gr_hit_tip(p, L"Remove the step (Delete)");
+                    gr_hit_tip(p, key ? L"Remove the point (Delete)" : L"Remove the step (Delete)");
                     break;
             }
         }
@@ -275,11 +425,127 @@ static float draw_inspector(Tasks* v, GrUi* ui, GrRectF r, bool measure) {
     const float total = y + lh - r.y;
     if (!measure) {
         wchar_t what[200], sum[120];
-        gr_step_summary(s, sum, 120);
-        swprintf(what, 200, L"%ls \x00B7 %ls", v->lanes[v->lane_of[v->sel]], sum);
+        if (key) {
+            wchar_t who[96], prop[64];
+            gr_track_label(P_(), kt, who, 96, prop, 64);
+            swprintf(what, 200, L"%ls \x00B7 %ls \x00B7 point %d of %zu", who, prop, v->sel_key + 1, kt->keys.count);
+        } else {
+            gr_step_summary(s, sum, 120);
+            swprintf(what, 200, L"%ls \x00B7 %ls", v->lanes[v->lane_of[v->sel]], sum);
+        }
         gr_text(ui->canvas, font(ui, 600, GR_LABEL_PX), r.x + pad, r.y + gr_px(ui, 18.0f), what, GR_C_TEXT, r.w - pad * 2.0f);
     }
     return total;
+}
+
+static const GrColor kPoint = 0xFFFFC857u;
+
+/* A lane of points' name: whose it is (heading), or the property, with its value at the cursor */
+static void draw_track_head(Tasks* v, GrUi* ui, const GrTask* t, bool head, int i, GrRectF row) {
+    GrPanel* p = &v->panel;
+    GrCanvas* c = ui->canvas;
+    const GrTrack* k = &t->tracks.items[i];
+    const float line = fmaxf(1.0f, gr_px(ui, 1.0f));
+    GrFont* f = font(ui, 400, GR_LABEL_PX), *fb = font(ui, 600, GR_LABEL_PX), *fs = font(ui, 400, 10.0f);
+    wchar_t who[96], what[64];
+    gr_track_label(P_(), k, who, 96, what, 64);
+    if (head) gr_canvas_rect(c, row, GR_RGBA(0xFFFFFF, 0x0A), 0.0f);
+    gr_canvas_rect(c, (GrRectF){ row.x, row.y + row.h - line, row.w, line }, GR_C_LINE, 0.0f);
+    const float right = row.x + v->label_w, ip = gr_px(ui, 13.0f);
+    if (head) {
+        GrTargets ts;
+        gr_targets(P_(), k->target, gr_studio_edited(), &ts);
+        const bool lost = ts.n == 0;
+        gr_targets_free(&ts);
+        gr_text(c, fb, row.x + gr_px(ui, 10.0f), roundf(row.y + (row.h + gr_font_cap(fb)) * 0.5f), who, lost ? GR_C_WARN : GR_C_TEXT, v->label_w - gr_px(ui, 14.0f));
+        gr_hit_add(p, gr_id(KIND_WHO, (uint32_t)i), (GrRectF){ row.x, row.y, v->label_w, row.h }, GR_CURSOR_HAND);
+        gr_hit_tip(p, lost ? L"Nothing is called this now\nThe points are kept: they move it again when there is" : L"Click to select it");
+        return;
+    }
+    const uint32_t on = gr_id(KIND_TRACK_ON, (uint32_t)i), bin = gr_id(KIND_TRACK_BIN, (uint32_t)i), name = gr_id(KIND_TRACK, (uint32_t)i);
+    const bool hot = p->hot == on || p->hot == bin || p->hot == name;
+    gr_hit_add(p, name, (GrRectF){ row.x, row.y, v->label_w, row.h }, GR_CURSOR_ARROW);
+    gr_hit_tip(p, L"A property with points\nDouble-click its lane to put one; drag them in time");
+    float x = row.x + gr_px(ui, 10.0f);
+    gr_draw_icon(ui, k->off ? GR_ICON_EYE_OFF : GR_ICON_KEYFRAME, (GrRectF){ x, row.y + (row.h - ip) * 0.5f, ip, ip }, 13.0f, k->off ? GR_C_TEXT_FAINT : kPoint);
+    gr_hit_add(p, on, (GrRectF){ x - gr_px(ui, 4.0f), row.y, ip + gr_px(ui, 8.0f), row.h }, GR_CURSOR_HAND);
+    gr_hit_tip(p, k->off ? L"Off: these points move nothing\nClick to turn them on" : L"On\nClick to keep the points but not use them");
+    x += ip + gr_px(ui, 8.0f);
+    float end = right - gr_px(ui, 8.0f);
+    if (hot) {
+        gr_draw_icon(ui, GR_ICON_TRASH, (GrRectF){ end - ip, row.y + (row.h - ip) * 0.5f, ip, ip }, 13.0f, p->hot == bin ? GR_C_TEXT : GR_C_TEXT_FAINT);
+        gr_hit_add(p, bin, (GrRectF){ end - ip - gr_px(ui, 4.0f), row.y, ip + gr_px(ui, 8.0f), row.h }, GR_CURSOR_HAND);
+        gr_hit_tip(p, L"Remove this property's points");
+        end -= ip + gr_px(ui, 6.0f);
+    } else {
+        wchar_t val[64];
+        const GrProp* pr = track_prop(k);
+        value_text(pr, gr_track_at(k, pr ? pr->type : GR_P_FLOAT, v->cursor), val, 64);
+        const float w = gr_font_width(fs, val, -1);
+        gr_text(c, fs, end - w, roundf(row.y + (row.h + gr_font_cap(fs)) * 0.5f), val, GR_C_TEXT_FAINT, 0.0f);
+        end -= w + gr_px(ui, 6.0f);
+    }
+    gr_text(c, f, x, roundf(row.y + (row.h + gr_font_cap(f)) * 0.5f), what, k->off ? GR_C_TEXT_FAINT : GR_C_TEXT_DIM, end - x);
+}
+
+static void diamond(GrCanvas* c, float x, float y, float r, GrColor fill) {
+    /* two thick strokes crossing would leave a notch: rows of it instead, one pixel each */
+    const int n = (int)ceilf(r);
+    for (int k = -n; k <= n; ++k) {
+        const float w = r - fabsf((float)k);
+        if (w > 0.0f) gr_canvas_rect(c, (GrRectF){ x - w, y + (float)k - 0.5f, w * 2.0f, 1.0f }, fill, 0.0f);
+    }
+}
+
+/* A lane's points: a property's with the way between them, or all of one thing's together, faint */
+static void draw_points(Tasks* v, GrUi* ui, const GrTask* t, bool head, int i, float y, float lane) {
+    GrPanel* p = &v->panel;
+    GrCanvas* c = ui->canvas;
+    const float cy = roundf(y + lane * 0.5f) + 0.5f, line = fmaxf(1.0f, gr_px(ui, 1.0f)), left = v->r_lanes.x - gr_px(ui, 10.0f), right = v->r_lanes.x + v->r_lanes.w + gr_px(ui, 10.0f);
+    if (head) {
+        for (size_t q = (size_t)i; q < t->tracks.count && !wcscmp(t->tracks.items[q].target, t->tracks.items[i].target); ++q)
+            for (size_t k = 0; k < t->tracks.items[q].keys.count; ++k) {
+                const float x = roundf(x_of(v, t->tracks.items[q].keys.items[k].at_ms));
+                if (x > left && x < right) diamond(c, x, cy, roundf(gr_px(ui, 3.0f)), GR_C_TEXT_FAINT);
+            }
+        return;
+    }
+    const GrTrack* k = &t->tracks.items[i];
+    gr_hit_add(p, gr_id(KIND_TRACK, (uint32_t)i), (GrRectF){ v->r_lanes.x, y, v->r_lanes.w, lane }, GR_CURSOR_ARROW);
+    gr_hit_tip(p, L"Double-click: a point here");
+    const GrColor way = k->off ? GR_C_FIELD_LINE : GR_RGBA(0xFFC857, 0x80);
+    double lo = 0.0, hi = 0.0;
+    const GrProp* pr = track_prop(k);
+    const bool curve = pr && (pr->type == GR_P_FLOAT || pr->type == GR_P_INT);
+    for (size_t q = 0; q < k->keys.count; ++q) { const double x = k->keys.items[q].v; if (!q || x < lo) lo = x; if (!q || x > hi) hi = x; }
+    for (size_t q = 0; q + 1 < k->keys.count; ++q) {
+        const GrKey* a = &k->keys.items[q], *b = a + 1;
+        const float x0 = x_of(v, a->at_ms), x1 = x_of(v, b->at_ms);
+        if (x1 < left || x0 > right) continue;
+        if (!curve || hi <= lo) { gr_canvas_rect(c, (GrRectF){ x0, cy - line * 0.5f, x1 - x0, line }, way, 0.0f); continue; }
+        /* as the value goes: a fade reads as one at a glance */
+        const int segs = GR_CLAMP((int)((x1 - x0) / gr_px(ui, 6.0f)), 1, 48);
+        const float top = y + gr_px(ui, 6.0f), h = lane - gr_px(ui, 12.0f);
+        float py = 0.0f;
+        for (int s = 0; s <= segs; ++s) {
+            const float u = (float)s / (float)segs;
+            const double val = a->v + (b->v - a->v) * gr_ease((GrEase)a->ease, u);
+            const float yy = top + h * (1.0f - (float)GR_CLAMP((val - lo) / (hi - lo), -0.2, 1.2));
+            if (s) gr_canvas_line(c, x0 + (x1 - x0) * (float)(s - 1) / (float)segs, py, x0 + (x1 - x0) * u, yy, line, way);
+            py = yy;
+        }
+    }
+    for (size_t q = 0; q < k->keys.count && q < 0xFFF; ++q) {
+        const float x = roundf(x_of(v, k->keys.items[q].at_ms));
+        if (x < left || x > right) continue;
+        const uint32_t id = gr_id(KIND_KEY, (uint32_t)i << 12 | (uint32_t)q);
+        const bool sel = v->sel_track == i && v->sel_key == (int)q, hot = p->hot == id || p->active == id;
+        const GrColor col = pr && pr->type == GR_P_COLOR ? (GrColor)k->keys.items[q].v | 0xFF000000u : k->off ? GR_C_TEXT_FAINT : kPoint;
+        diamond(c, x, cy, roundf(gr_px(ui, hot || sel ? 7.0f : 6.0f)), sel ? GR_RGB(0xFFFFFF) : GR_C_BG);
+        diamond(c, x, cy, roundf(gr_px(ui, hot || sel ? 5.0f : 4.5f)), col);
+        gr_hit_add(p, id, (GrRectF){ x - gr_px(ui, 7.0f), y, gr_px(ui, 14.0f), lane }, GR_CURSOR_HAND);
+        gr_hit_tip(p, L"A point\nDrag it in time; click to edit its value and how it goes to the next; Delete removes it");
+    }
 }
 
 static void draw_timeline(Tasks* v, GrUi* ui, GrRectF r) {
@@ -295,19 +561,30 @@ static void draw_timeline(Tasks* v, GrUi* ui, GrRectF r) {
     }
     if (!lanes_room(v, t)) return;
     v->nlanes = gr_task_lanes(t, v->lane_of, v->lanes, 128);
+    /* The lanes: whose, its tracks; then the next one's; then the steps' */
+    v->nrows = 0;
+    for (size_t i = 0; i < t->tracks.count && v->nrows + 2 < 192 - v->nlanes; ++i) {
+        if (!i || wcscmp(t->tracks.items[i].target, t->tracks.items[i - 1].target)) { v->rows[v->nrows].kind = 0; v->rows[v->nrows++].at = (int)i; }
+        v->rows[v->nrows].kind = 1;
+        v->rows[v->nrows++].at = (int)i;
+    }
+    v->step_row = v->nrows;
+    for (int i = 0; i < v->nlanes; ++i) { v->rows[v->nrows].kind = 2; v->rows[v->nrows++].at = i; }
+    GrAnimator* an = animating(v);
+    if (an) v->cursor = an->at_ms;
     /* The inspector, when a step is selected, takes what it needs at the bottom */
     const float insp = draw_inspector(v, ui, (GrRectF){ r.x, 0, r.w, 0 }, true);
     const float ih = insp > 0.0f ? insp + gr_px(ui, 6.0f) : gr_px(ui, 26.0f);
     const GrRectF area = { r.x, r.y, r.w, fmaxf(gr_px(ui, 60.0f), r.h - ih) };
     v->r_area = area;
-    v->label_w = GR_CLAMP(roundf(r.w * 0.22f), gr_px(ui, 96.0f), gr_px(ui, 200.0f));
+    v->label_w = GR_CLAMP(roundf(r.w * 0.26f), gr_px(ui, 104.0f), gr_px(ui, 220.0f));
     const float rh = gr_px(ui, RULER_DIP), lane = gr_px(ui, LANE_DIP);
     v->r_ruler = (GrRectF){ area.x + v->label_w, area.y, area.w - v->label_w, rh };
     v->r_lanes = (GrRectF){ area.x + v->label_w, area.y + rh, area.w - v->label_w, area.h - rh };
     if (v->pps <= 0.0f) fit(v);
     v->k = v->pps * ui->scale / 1000.0f;
     v->s_lanes.view = v->r_lanes.h;
-    v->s_lanes.content = lane * (float)GR_MAX(v->nlanes, 1);
+    v->s_lanes.content = lane * (float)GR_MAX(v->nrows, 1);
     gr_scroll_clamp(&v->s_lanes);
     /* Ruler */
     gr_canvas_rect(c, (GrRectF){ area.x, area.y, area.w, rh }, GR_C_CHROME, 0.0f);
@@ -328,10 +605,12 @@ static void draw_timeline(Tasks* v, GrUi* ui, GrRectF r) {
     GrFont* f = font(ui, 400, GR_LABEL_PX), *fs = font(ui, 400, 10.5f);
     const GrRectI ol = gr_canvas_clip_push(c, gr_recti_of((GrRectF){ area.x, v->r_lanes.y, area.w, v->r_lanes.h }));
     gr_hit_add(p, HIT_LANES, v->r_lanes, GR_CURSOR_ARROW);
-    for (int i = 0; i < v->nlanes; ++i) {
-        const float y = v->r_lanes.y + lane * (float)i - v->s_lanes.pos;
+    for (int q = 0; q < v->nrows; ++q) {
+        const float y = v->r_lanes.y + lane * (float)q - v->s_lanes.pos;
         if (y + lane < v->r_lanes.y || y > v->r_lanes.y + v->r_lanes.h) continue;
-        if (i % 2) gr_canvas_rect(c, (GrRectF){ area.x, y, area.w, lane }, GR_RGBA(0xFFFFFF, 0x05), 0.0f);
+        const int i = v->rows[q].at;
+        if (v->rows[q].kind < 2) { draw_track_head(v, ui, t, v->rows[q].kind == 0, i, (GrRectF){ area.x, y, area.w, lane }); continue; }
+        if (q % 2) gr_canvas_rect(c, (GrRectF){ area.x, y, area.w, lane }, GR_RGBA(0xFFFFFF, 0x05), 0.0f);
         gr_canvas_rect(c, (GrRectF){ area.x, y + lane - line, area.w, line }, GR_C_LINE, 0.0f);
         /* The lane's category colour as a strip, then its name */
         int first = 0;
@@ -343,10 +622,15 @@ static void draw_timeline(Tasks* v, GrUi* ui, GrRectF r) {
     gr_canvas_rect(c, (GrRectF){ v->r_lanes.x - line, v->r_lanes.y, line, v->r_lanes.h }, GR_C_LINE, 0.0f);
     gr_canvas_clip(c, ol);
     const GrRectI os = gr_canvas_clip_push(c, gr_recti_of(v->r_lanes));
+    for (int q = 0; q < v->step_row; ++q) {
+        const float y = v->r_lanes.y + lane * (float)q - v->s_lanes.pos;
+        if (y + lane < v->r_lanes.y || y > v->r_lanes.y + v->r_lanes.h) continue;
+        draw_points(v, ui, t, v->rows[q].kind == 0, v->rows[q].at, y, lane);
+    }
     for (size_t i = 0; i < t->steps.count; ++i) {
         const GrStep* s = &t->steps.items[i];
         const int ln = v->lane_of[i];
-        const float y = v->r_lanes.y + lane * (float)ln - v->s_lanes.pos;
+        const float y = v->r_lanes.y + lane * (float)(ln + v->step_row) - v->s_lanes.pos;
         if (y + lane < v->r_lanes.y || y > v->r_lanes.y + v->r_lanes.h) continue;
         const GrColor cc = cat_color(gr_step_cat(s));
         const bool sel = (int)i == v->sel, hot = p->hot == gr_id(KIND_CUE, (uint32_t)i);
@@ -387,19 +671,23 @@ static void draw_timeline(Tasks* v, GrUi* ui, GrRectF r) {
     }
     /* The cursor, and where the task is while it runs */
     const float cx = roundf(x_of(v, v->cursor));
-    gr_canvas_rect(c, (GrRectF){ cx, v->r_lanes.y, line, v->r_lanes.h }, GR_RGBA(0x8A69F8, 0xA0), 0.0f);
+    gr_canvas_rect(c, (GrRectF){ cx, v->r_lanes.y, line, v->r_lanes.h }, an ? GR_C_CLOSE : GR_RGBA(0x8A69F8, 0xA0), 0.0f);
     float at = 0.0f;
     const bool running = gr_task_running(P, t->id, gr_now(), &at);
     if (running) {
         const float hx = roundf(x_of(v, at));
         gr_canvas_rect(c, (GrRectF){ hx, v->r_lanes.y, fmaxf(2.0f, gr_px(ui, 2.0f)), v->r_lanes.h }, GR_C_CLOSE, 0.0f);
     }
-    if (!t->steps.count)
-        gr_text(c, font(ui, 400, 11.5f), v->r_lanes.x + gr_px(ui, 14.0f), v->r_lanes.y + gr_px(ui, 22.0f), L"Empty: Add step puts the first step at the cursor (the violet line)", GR_C_TEXT_FAINT, v->r_lanes.w - gr_px(ui, 28.0f));
+    if (!t->steps.count && !t->tracks.count) {
+        static const wchar_t* const kHow[] = { L"1   Press Animate", L"2   Click the time ruler to place the cursor", L"3   In the composer, move or change a layer: it becomes a point here",
+                                               L"Or Add: points for the selected layer, cuts, texts, other tasks" };
+        const float gx = roundf(x_of(v, 0.0f)) + gr_px(ui, 14.0f);
+        for (int k = 0; k < 4; ++k) gr_text(c, font(ui, 400, 12.0f), gx, v->r_lanes.y + gr_px(ui, 26.0f + 20.0f * (float)k + (k == 3 ? 8.0f : 0.0f)), kHow[k], k < 3 ? GR_C_TEXT_DIM : GR_C_TEXT_FAINT, v->r_lanes.x + v->r_lanes.w - gx - gr_px(ui, 8.0f));
+    }
     gr_canvas_clip(c, os);
     /* Cursor and playhead marks on the ruler */
     const GrRectI orl2 = gr_canvas_clip_push(c, gr_recti_of(v->r_ruler));
-    gr_canvas_rect(c, (GrRectF){ cx - gr_px(ui, 4.0f), v->r_ruler.y + v->r_ruler.h - gr_px(ui, 6.0f), gr_px(ui, 9.0f), gr_px(ui, 6.0f) }, GR_C_ACCENT, gr_px(ui, 2.0f));
+    gr_canvas_rect(c, (GrRectF){ cx - gr_px(ui, 4.0f), v->r_ruler.y + v->r_ruler.h - gr_px(ui, 6.0f), gr_px(ui, 9.0f), gr_px(ui, 6.0f) }, an ? GR_C_CLOSE : GR_C_ACCENT, gr_px(ui, 2.0f));
     if (running) gr_canvas_rect(c, (GrRectF){ roundf(x_of(v, at)), v->r_ruler.y, fmaxf(2.0f, gr_px(ui, 2.0f)), v->r_ruler.h }, GR_C_CLOSE, 0.0f);
     gr_canvas_clip(c, orl2);
     gr_scroll_draw(ui, p, HIT_SCROLL_L, &v->s_lanes, v->r_lanes);
@@ -408,7 +696,29 @@ static void draw_timeline(Tasks* v, GrUi* ui, GrRectF r) {
     gr_canvas_rect(c, ir, GR_C_PANEL, 0.0f);
     gr_canvas_rect(c, (GrRectF){ ir.x, ir.y, ir.w, line }, GR_C_LINE, 0.0f);
     if (insp > 0.0f) draw_inspector(v, ui, ir, false);
-    else gr_text(c, font(ui, 400, 11.0f), ir.x + gr_px(ui, GR_PAD), roundf(ir.y + ir.h * 0.5f + gr_px(ui, 4.0f)), L"Click a step to edit it \x00B7 click the time ruler to place the cursor \x00B7 Space runs the task", GR_C_TEXT_FAINT, ir.w - gr_px(ui, GR_PAD) * 2.0f);
+    else gr_text(c, font(ui, 400, 11.0f), ir.x + gr_px(ui, GR_PAD), roundf(ir.y + ir.h * 0.5f + gr_px(ui, 4.0f)), t->tracks.count ? L"Click a point to edit it \x00B7 double-click a lane for a new one \x00B7 Space plays" : L"Click a step to edit it \x00B7 click the time ruler to place the cursor \x00B7 Space runs the task", GR_C_TEXT_FAINT, ir.w - gr_px(ui, GR_PAD) * 2.0f);
+}
+
+/* Waiting for the signal */
+static void draw_listen(Tasks* v, GrUi* ui, GrRectF body) {
+    GrCanvas* c = ui->canvas;
+    GrPanel* p = &v->panel;
+    gr_canvas_rect(c, body, GR_RGBA(0x0A0A0D, 0xC0), 0.0f);
+    gr_hit_add(p, HIT_CANCEL, body, GR_CURSOR_ARROW);
+    const float w = fminf(gr_px(ui, 380.0f), body.w - gr_px(ui, 20.0f)), h = gr_px(ui, 128.0f), pad = gr_px(ui, 18.0f);
+    const GrRectF r = { roundf(body.x + (body.w - w) * 0.5f), roundf(body.y + fmaxf(gr_px(ui, 8.0f), (body.h - h) * 0.5f)), w, h };
+    gr_canvas_frame(c, r, GR_C_POPUP, gr_px(ui, 8.0f), fmaxf(1.0f, gr_px(ui, 1.0f)), GR_C_ACCENT);
+    const GrTask* t = task_of(v);
+    wchar_t s[120];
+    swprintf(s, 120, L"What should run \x201C%ls\x201D?", t ? t->name : L"");
+    GrFont* fb = font(ui, 600, 14.0f), *f = font(ui, 400, GR_LABEL_PX);
+    gr_text(c, fb, r.x + pad, r.y + gr_px(ui, 34.0f), s, GR_C_TEXT, w - pad * 2.0f);
+    gr_text(c, f, r.x + pad, r.y + gr_px(ui, 58.0f), L"Press a key, a combination, or a button of any device.", GR_C_TEXT_DIM, w - pad * 2.0f);
+    gr_text(c, f, r.x + pad, r.y + gr_px(ui, 78.0f), L"It works while the composer is in Live.", GR_C_TEXT_FAINT, w - pad * 2.0f);
+    const wchar_t* midi = gr_signals_devices();
+    gr_text(c, font(ui, 400, 10.5f), r.x + pad, r.y + gr_px(ui, 110.0f), midi, GR_C_TEXT_FAINT, w - pad * 2.0f - gr_px(ui, 80.0f));
+    const float bw = gr_button_width(ui, L"Cancel", GR_ICON_COUNT), bh = gr_px(ui, GR_CONTROL_H);
+    gr_button(ui, p, HIT_CANCEL, (GrRectF){ r.x + w - pad - bw, r.y + h - pad * 0.7f - bh, bw, bh }, L"Cancel", GR_ICON_COUNT, false, true);
 }
 
 static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
@@ -418,7 +728,9 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     const bool list = body.w >= gr_px(ui, 620.0f);
     const float bar = gr_px(ui, BAR_DIP);
     draw_bar(v, ui, (GrRectF){ body.x, body.y, body.w, bar }, list);
-    const float top = body.y + bar, h = body.h - bar, line = fmaxf(1.0f, gr_px(ui, 1.0f));
+    const float strip = gr_px(ui, STRIP_DIP);
+    draw_strip(v, ui, (GrRectF){ body.x, body.y + bar, body.w, strip });
+    const float top = body.y + bar + strip, h = body.h - bar - strip, line = fmaxf(1.0f, gr_px(ui, 1.0f));
     v->r_tasks = (GrRectF){ 0, 0, 0, 0 };
     if (list) {
         const float lw = gr_px(ui, LIST_DIP);
@@ -428,7 +740,156 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     } else {
         draw_timeline(v, ui, (GrRectF){ body.x, top, body.w, h });
     }
+    if (v->listening) draw_listen(v, ui, body);
     gr_popup_draw(&v->pop, ui, p, body);
+}
+
+/* ---- Points --------------------------------------------------------------------------------------------- */
+
+/* The layer selected, with the scene it is in */
+static GrLayer* layer_selected(GrScene** scene) {
+    const GrSelection s = gr_selection();
+    if (s.kind != GR_SEL_OBJECT || s.obj_type != GR_OBJ_LAYER) return NULL;
+    GrScene* sc = gr_scene_get(P_(), s.scene);
+    if (scene) *scene = sc;
+    return sc ? gr_layer_get(sc, s.obj, NULL) : NULL;
+}
+
+static void offer(Tasks* v, GrPopup* m, const GrLayer* l, const char* prop, const wchar_t* label, int cmd) {
+    const GrProp* p = gr_prop_find(GR_OBJ_LAYER, prop);
+    if (!p || !gr_animate_prop(p)) return;
+    GrPosed q;
+    memset(&q, 0, sizeof q);
+    q.prop = p;
+    if (!gr_vec_push(&v->could, q)) return;
+    GrPopItem* it = gr_popup_add(m, label, cmd + (int)v->could.count - 1, true);
+    if (it) { it->icon = GR_ICON_KEYFRAME; if (l) value_text(p, gr_prop_num(l, p), it->detail, 47); }
+}
+
+/* Points for the selected layer, in the Add menu */
+static void offer_points(Tasks* v, GrPopup* m) {
+    const GrLayer* l = layer_selected(NULL);
+    gr_vec_clear(&v->could);
+    if (!l) { gr_popup_heading(m, L"POINT"); gr_popup_add(m, L"Select a layer in the composer first", -1, false); return; }
+    wchar_t h[64];
+    swprintf(h, 64, L"POINT FOR %.48ls", l->name[0] ? l->name : L"THE LAYER");
+    gr_popup_heading(m, h);
+    offer(v, m, l, "x", L"Place", CMD_POINT);
+    offer(v, m, l, "w", L"Size", CMD_POINT);
+    offer(v, m, l, "opacity", L"Opacity", CMD_POINT);
+    offer(v, m, l, "rot", L"Rotation", CMD_POINT);
+    if (l->kind == GR_LK_SOURCE) offer(v, m, l, "gain_db", L"Sound level", CMD_POINT);
+    else offer(v, m, l, "fill.color", L"Colour", CMD_POINT);
+    for (int k = 0; k < gr_proc_count(l); ++k) {
+        const GrProcInfo* pi = gr_proc_info(l->proc[k].kind);
+        for (int i = 0; i < GR_PROC_VALUES && pi->v[i].label; ++i) {
+            char prop[24];
+            wchar_t lab[64];
+            gr_proc_prop(k, i, prop);
+            if (gr_proc_prop_label(l, prop, lab, 64)) offer(v, m, l, prop, lab, CMD_POINT);
+        }
+    }
+    gr_popup_add(m, L"Another property\x2026", CMD_POINT_MORE, true);
+}
+
+static void open_more_points(Tasks* v, GrRectF anchor) {
+    const GrLayer* l = layer_selected(NULL);
+    if (!l) return;
+    GrPopup* m = &v->pop;
+    gr_vec_clear(&v->could);
+    gr_popup_open(m, KIND_POP, anchor, POP_POINT);
+    gr_popup_heading(m, L"PROPERTY");
+    int n;
+    const GrProp* ps = gr_props(GR_OBJ_LAYER, &n);
+    for (int i = 0; i < n; ++i) {
+        if (!strncmp(ps[i].name, "proc", 4) && ps[i].name[4] - '1' >= gr_proc_count(l)) continue;
+        wchar_t lab[64];
+        if (!gr_proc_prop_label(l, ps[i].name, lab, 64)) {
+            const wchar_t* nice = gr_prop_label(ps[i].name);
+            if (nice) swprintf(lab, 64, L"%ls", nice); else swprintf(lab, 64, L"%hs", ps[i].name);
+        }
+        offer(v, m, l, ps[i].name, lab, CMD_POINT);
+    }
+}
+
+/* A point for a property of the selected layer, at the cursor, as it is now */
+static void point_for(Tasks* v, const char* prop) {
+    GrProduction* P = P_();
+    GrScene* sc = NULL;
+    GrLayer* l = layer_selected(&sc);
+    if (!l) return;
+    wchar_t target[96];
+    gr_target_text(P, GR_OBJ_LAYER, l->id, sc->id, target, 96);
+    const int tr = gr_track_of(P, v->task, target, prop, true);
+    const int k = tr >= 0 ? gr_key_put(P, v->task, tr, v->cursor, gr_prop_num(l, gr_prop_find(GR_OBJ_LAYER, prop))) : -1;
+    if (k >= 0) select_key(v, tr, k);
+}
+
+/* A point in a track where it has none, as the track is there */
+static void point_on(Tasks* v, int track, float ms) {
+    const GrTask* t = task_of(v);
+    if (!t || track < 0 || (size_t)track >= t->tracks.count) return;
+    const GrTrack* k = &t->tracks.items[track];
+    const GrProp* p = track_prop(k);
+    const int i = gr_key_put(P_(), v->task, track, ms, gr_track_at(k, p ? p->type : GR_P_FLOAT, ms));
+    if (i >= 0) select_key(v, track, i);
+}
+
+static void place_cursor(Tasks* v, float ms) {
+    v->cursor = ms;
+    GrAnimator* an = animating(v);
+    if (an) { an->playing = false; gr_animate_seek(an, P_(), ms); }
+}
+
+static void toggle_animate(Tasks* v) {
+    GrAnimator* a = gr_studio_animator();
+    const bool mine = animating(v) != NULL;
+    if (a->on) gr_animate_stop(a, P_());
+    if (!mine && task_of(v)) gr_animate_start(a, P_(), v->task, gr_studio_edited(), v->cursor);
+}
+
+/* ---- Signals -------------------------------------------------------------------------------------------- */
+
+static void heard(void* ctx, const GrSignal* s) {
+    Tasks* v = (Tasks*)ctx;
+    v->listening = false;
+    GrTask* t = task_of(v);
+    if (s && t) {
+        bool had = false;
+        for (size_t i = 0; i < t->signals.count; ++i) had |= gr_signal_same(&t->signals.items[i], s);
+        if (!had) { gr_vec_push(&t->signals, *s); gr_prod_touch(P_(), GR_OBJ_TASK, t->id); }
+    }
+    gr_panel_damage_all(&v->panel);
+}
+
+static void listen(Tasks* v, bool on) {
+    if (on == v->listening) return;
+    v->listening = on;
+    gr_signals_capture(on ? heard : NULL, v);
+    gr_panel_damage_all(&v->panel);
+}
+
+/* What may set it off: a key or a button, or a scene going on air */
+static void open_signals(Tasks* v, GrRectF anchor) {
+    GrProduction* P = P_();
+    GrPopup* m = &v->pop;
+    gr_popup_open(m, KIND_POP, anchor, POP_SIG);
+    gr_popup_heading(m, L"RUN THIS TASK WITH");
+    GrPopItem* it = gr_popup_add(m, L"A key or a button\x2026", CMD_LISTEN, true);
+    if (it) { it->icon = GR_ICON_KEY; wcscpy(it->tip, L"Press the key, the combination or the button of any device that will run it"); }
+    gr_popup_heading(m, L"WHEN A SCENE GOES ON AIR");
+    for (size_t i = 0; i < P->scenes.count && i < 0x800; ++i) if (gr_scene_listed(&P->scenes.items[i])) gr_popup_add(m, P->scenes.items[i].name, CMD_AIR + (int)i, true);
+}
+
+static void add_air(Tasks* v, size_t i) {
+    GrProduction* P = P_();
+    if (i >= P->scenes.count) return;
+    GrSignal s;
+    memset(&s, 0, sizeof s);
+    s.kind = GR_SIG_AIR;
+    s.a = P->scenes.items[i].id;
+    swprintf(s.label, 48, L"%.30ls on air", P->scenes.items[i].name);
+    heard(v, &s);
 }
 
 /* ---- Adding steps ---------------------------------------------------------------------------------------- */
@@ -436,6 +897,7 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
 static void open_actions(Tasks* v, GrRectF anchor) {
     GrPopup* m = &v->pop;
     gr_popup_open(m, KIND_POP, anchor, POP_ACTION);
+    offer_points(v, m);
     struct { int a; const wchar_t* label; const wchar_t* tip; int cat; } k[] = {
         { 0, L"SWITCHER", NULL, 0 },
         { A_CUT, L"Cut", L"Cut\nWhat is in preview goes on air at once", 0 },
@@ -471,6 +933,21 @@ static void add_target(Tasks* v, const wchar_t* target, const char* prop, const 
     gr_vec_push(&v->targets, t);
 }
 
+/* Ids and classes, as what an action acts on */
+static void name_targets(Tasks* v, GrPopup* m) {
+    GrNameList nl = { 0 };
+    gr_names_list(P_(), &nl);
+    if (nl.count) gr_popup_heading(m, L"IDS & CLASSES");
+    for (size_t i = 0; i < nl.count; ++i) {
+        wchar_t t[40];
+        swprintf(t, 40, L"%ls%ls", nl.items[i].cls ? L"." : L"#", nl.items[i].name);
+        add_target(v, t, NULL, NULL);
+        GrPopItem* it = gr_popup_add(m, t, CMD_TARGET + (int)v->targets.count - 1, true);
+        if (it) swprintf(it->detail, 48, L"%d", nl.items[i].uses);
+    }
+    gr_vec_free(&nl);
+}
+
 /* The second menu: what the chosen action acts on */
 static void open_targets(Tasks* v, int action, GrRectF anchor) {
     GrProduction* P = P_();
@@ -503,6 +980,7 @@ static void open_targets(Tasks* v, int action, GrRectF anchor) {
             }
         }
     } else if (action == A_SET) {
+        name_targets(v, m);
         gr_popup_heading(m, L"LAYERS");
         for (size_t i = 0; i < P->scenes.count; ++i)
             for (size_t j = 0; j < (gr_scene_listed(&P->scenes.items[i]) ? P->scenes.items[i].layers.count : 0); ++j) {
@@ -517,6 +995,7 @@ static void open_targets(Tasks* v, int action, GrRectF anchor) {
         for (size_t i = 0; i < P->banks.count; ++i) { add_target(v, P->banks.items[i].name, NULL, NULL); gr_popup_add(m, P->banks.items[i].name, CMD_TARGET + (int)v->targets.count - 1, true); }
     } else {
         /* Layers, as "Scene/Layer" */
+        name_targets(v, m);
         gr_popup_heading(m, L"LAYER");
         for (size_t i = 0; i < P->scenes.count; ++i)
             for (size_t j = 0; j < (gr_scene_listed(&P->scenes.items[i]) ? P->scenes.items[i].layers.count : 0); ++j) {
@@ -627,6 +1106,12 @@ static void open_more(Tasks* v, GrRectF anchor) {
     GrPopup* m = &v->pop;
     gr_popup_open(m, KIND_POP, anchor, POP_MORE);
     const bool rec = gr_studio_recording() != 0;
+    const GrTask* t = task_of(v);
+    if (v->bar[0].r.w <= 0) gr_popup_add(m, L"Choose a task\x2026", CMD_PICK, true);
+    if (v->bar[2].r.w <= 0) gr_popup_add(m, L"Add\x2026", CMD_ADD, t != NULL);
+    if (v->bar[8].r.w <= 0) { GrPopItem* it = gr_popup_add(m, L"Round and round", CMD_LOOP, t != NULL); if (it) it->checked = t && t->loop; }
+    if (v->bar[6].r.w <= 0) gr_popup_add(m, animating(v) ? L"Stop animating" : L"Animate", CMD_ANIMATE, task_of(v) != NULL);
+    if (v->bar[7].r.w <= 0) gr_popup_add(m, L"Signal\x2026", CMD_SIGNAL, task_of(v) != NULL);
     if (v->bar[3].r.w <= 0) gr_popup_add(m, rec ? L"Stop recording" : L"Record a task", CMD_REC, true);
     if (v->bar[4].r.w <= 0) { gr_popup_add(m, L"Zoom in", CMD_ZIN, true); gr_popup_add(m, L"Zoom out", CMD_ZOUT, true); gr_popup_add(m, L"Fit the task", CMD_FIT, true); }
 }
@@ -643,19 +1128,33 @@ static void zoom_at(Tasks* v, float factor, float x) {
     const float ms = ms_of(v, x);
     v->pps = GR_CLAMP(v->pps * factor, 4.0f, 4000.0f);
     v->k = v->pps * v->panel.ui.scale / 1000.0f;
-    v->t_off = fmaxf(0.0f, ms - (x - v->r_lanes.x) / v->k);
+    v->t_off = fmaxf(0.0f, ms - (x - x_start(v)) / v->k);
 }
 
 static void toggle_run(Tasks* v) {
     GrProduction* P = P_();
     const GrTask* t = task_of(v);
     if (!t) return;
+    GrAnimator* an = animating(v);
+    if (an) { gr_animate_play(an, P, gr_now()); return; }
     if (gr_task_running(P, t->id, gr_now(), NULL)) gr_task_stop(P, t->id);
     else gr_task_run(P, t->id, NULL, 0, gr_now());
 }
 
 static void run_cmd(Tasks* v, int owner, int cmd) {
     GrProduction* P = P_();
+    if (cmd >= CMD_POINT && cmd < CMD_POINT_MORE) {
+        const size_t i = (size_t)(cmd - CMD_POINT);
+        if (i >= v->could.count) return;
+        const char* prop = v->could.items[i].prop->name;
+        point_for(v, prop);
+        /* a place is two things, and so is a size */
+        if (owner == POP_ACTION && !strcmp(prop, "x")) point_for(v, "y");
+        if (owner == POP_ACTION && !strcmp(prop, "w")) point_for(v, "h");
+        return;
+    }
+    if (cmd >= CMD_AIR) { add_air(v, (size_t)(cmd - CMD_AIR)); return; }
+    if (cmd == CMD_POINT_MORE) { open_more_points(v, v->pop.anchor); return; }
     if (owner == POP_ACTION) {
         if (cmd == A_CUT) put(v, GR_ACT_CUT, L"", NULL, NULL, v->cursor, 0, 0);
         else if (cmd == A_AUTO) put(v, GR_ACT_AUTO, L"", NULL, NULL, v->cursor, 0, 0);
@@ -681,6 +1180,13 @@ static void run_cmd(Tasks* v, int owner, int cmd) {
     }
     switch (cmd) {
         case CMD_NEW: new_task(v); break;
+        case CMD_ANIMATE: toggle_animate(v); break;
+        case CMD_SIGNAL: open_signals(v, v->pop.anchor); break;
+        case CMD_LISTEN: listen(v, true); break;
+        case CMD_ADD: open_actions(v, v->pop.anchor); break;
+        case CMD_PICK: open_pick(v, v->pop.anchor); break;
+        case CMD_LOOP: { GrTask* t = task_of(v); if (t) gr_prop_set_num(P, GR_OBJ_TASK, t, gr_prop_find(GR_OBJ_TASK, "loop"), !t->loop); break; }
+        case CMD_SIG_REMOVE: { GrTask* t = task_of(v); if (t && v->sig >= 0 && (size_t)v->sig < t->signals.count) { gr_vec_remove(&t->signals, (size_t)v->sig); gr_prod_touch(P, GR_OBJ_TASK, t->id); } break; }
         case CMD_REC:
             if (gr_studio_recording()) gr_studio_record_stop();
             else { const GrObjId t = gr_studio_record_start(); v->task = t; v->sel = -1; gr_select_object(GR_OBJ_TASK, t, 0); }
@@ -706,6 +1212,12 @@ static float snap_ms(Tasks* v, float ms, int skip) {
         const float e[2] = { t->steps.items[i].at_ms, t->steps.items[i].at_ms + t->steps.items[i].dur_ms };
         for (int k = 0; k < 2; ++k) if (fabsf(e[k] - ms) < d) { d = fabsf(e[k] - ms); best = e[k]; }
     }
+    for (size_t i = 0; t && i < t->tracks.count; ++i)
+        for (size_t k = 0; k < t->tracks.items[i].keys.count; ++k) {
+            if (v->drag == DRAG_KEY && (int)i == v->sel_track && (int)k == v->sel_key) continue;
+            const float e = t->tracks.items[i].keys.items[k].at_ms;
+            if (fabsf(e - ms) < d) { d = fabsf(e - ms); best = e; }
+        }
     if (d < reach) return fmaxf(0.0f, best);
     const float grid = tick_step(v->k, gr_px(&v->panel.ui, 70.0f)) / 10.0f;
     return fmaxf(0.0f, roundf(ms / grid) * grid);
@@ -713,6 +1225,23 @@ static float snap_ms(Tasks* v, float ms, int skip) {
 
 static void apply_value(Tasks* v) {
     GrTask* t = task_of(v);
+    const GrTrack* kt = NULL;
+    const GrKey* key = key_sel(v, &kt);
+    if (key) {
+        const GrProp* p = track_prop(kt);
+        GrColor col;
+        double x = key->v;
+        wchar_t* end = v->value.text;
+        if (p && p->type == GR_P_COLOR) { if (gr_color_parse(v->value.text, &col)) x = (double)col; }
+        else if (p && p->type == GR_P_BOOL) x = !_wcsicmp(v->value.text, L"on") || !_wcsicmp(v->value.text, L"true") || !wcscmp(v->value.text, L"1");
+        else if (p && p->type == GR_P_ENUM) { for (int i = 0; i < p->count; ++i) { wchar_t w[32]; swprintf(w, 32, L"%hs", p->names[i]); if (!_wcsicmp(w, v->value.text)) x = i; } }
+        else { const double n = wcstod(v->value.text, &end); if (end != v->value.text) x = p && p->hi > p->lo ? GR_CLAMP(n, (double)p->lo, (double)p->hi) : n; }
+        gr_key_set(P_(), v->task, v->sel_track, v->sel_key, -1.0f, x, -1);
+        GrAnimator* an = animating(v);
+        if (an) gr_animate_seek(an, P_(), an->at_ms);
+        select_key(v, v->sel_track, v->sel_key);
+        return;
+    }
     if (!t || v->sel < 0 || (size_t)v->sel >= t->steps.count) return;
     GrStep s = t->steps.items[v->sel];
     wcsncpy(s.value, v->value.text, 159);
@@ -734,7 +1263,23 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
     v->px = x;
     const uint32_t kind = gr_id_kind(id), idx = gr_id_index(id);
     GrTask* t = task_of(v);
-    if (kind == KIND_TASK && idx < P->tasks.count) { v->task = P->tasks.items[idx].id; v->sel = -1; gr_select_object(GR_OBJ_TASK, v->task, 0); fit(v); gr_panel_damage_all(p); return; }
+    if (id == HIT_CANCEL) { listen(v, false); return; }
+    if (kind == KIND_KEY && t && (idx >> 12) < t->tracks.count) {
+        select_key(v, (int)(idx >> 12), (int)(idx & 0xFFF));
+        const GrKey* q = key_sel(v, NULL);
+        if (q) { v->drag = DRAG_KEY; v->from_at = q->at_ms; }
+        return;
+    }
+    if (kind == KIND_TRACK) {
+        if (x < v->r_lanes.x) return;
+        const float ms = snap_ms(v, ms_of(v, x), -1);
+        if (clicks == 2) point_on(v, (int)idx, ms);
+        place_cursor(v, ms);
+        if (clicks != 2) select_step(v, -1);
+        gr_panel_damage_all(p);
+        return;
+    }
+    if (kind == KIND_TASK && idx < P->tasks.count) { if (P->tasks.items[idx].id != v->task) { gr_animate_stop(gr_studio_animator(), P); v->sel_track = v->sel_key = -1; } v->task = P->tasks.items[idx].id; v->sel = -1; gr_select_object(GR_OBJ_TASK, v->task, 0); fit(v); gr_panel_damage_all(p); return; }
     if (kind == KIND_PLAY && idx < P->tasks.count) {
         const GrObjId tid = P->tasks.items[idx].id;
         if (gr_task_running(P, tid, gr_now(), NULL)) gr_task_stop(P, tid); else gr_task_run(P, tid, NULL, 0, gr_now());
@@ -748,6 +1293,11 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
         v->from_dur = t->steps.items[idx].dur_ms;
         return;
     }
+    if (kind == KIND_EASE && key_sel(v, NULL)) {
+        gr_key_set(P, v->task, v->sel_track, v->sel_key, -1.0f, key_sel(v, NULL)->v, (int)idx);
+        gr_panel_damage_all(p);
+        return;
+    }
     if (kind == KIND_EASE && t && v->sel >= 0 && (size_t)v->sel < t->steps.count) {
         GrStep s = t->steps.items[v->sel];
         s.ease = (uint8_t)idx;
@@ -756,8 +1306,9 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
         return;
     }
     switch (id) {
-        case HIT_RULER: v->cursor = snap_ms(v, ms_of(v, x), -1); v->drag = DRAG_RULER; gr_panel_damage_all(p); return;
-        case HIT_LANES: v->cursor = snap_ms(v, ms_of(v, x), -1); select_step(v, -1); return;
+        case HIT_RULER: place_cursor(v, snap_ms(v, ms_of(v, x), -1)); v->drag = DRAG_RULER; gr_panel_damage_all(p); return;
+        case HIT_KAT: if (key_sel(v, NULL)) { v->drag = DRAG_KAT; v->from_at = key_sel(v, NULL)->at_ms; } return;
+        case HIT_LANES: place_cursor(v, snap_ms(v, ms_of(v, x), -1)); select_step(v, -1); return;
         case HIT_AT: if (v->sel >= 0) { v->drag = DRAG_AT; v->from_at = t->steps.items[v->sel].at_ms; } return;
         case HIT_DUR: if (v->sel >= 0) { v->drag = DRAG_DUR; v->from_dur = t->steps.items[v->sel].dur_ms; } return;
         case HIT_VALUE: v->typing = true; gr_textbox_click(&v->value, &p->ui, v->r_value, x, shift, clicks); gr_panel_damage_all(p); return;
@@ -774,7 +1325,13 @@ static void drag(GrPanel* p, uint32_t id, float x, float y) {
     switch (v->drag) {
         case DRAG_CUE: if (t && v->sel >= 0) v->sel = gr_task_retime(P_(), v->task, v->sel, snap_ms(v, v->from_at + dms, v->sel), v->from_dur); break;
         case DRAG_END: if (t && v->sel >= 0) v->sel = gr_task_retime(P_(), v->task, v->sel, v->from_at, fmaxf(0.0f, snap_ms(v, v->from_at + v->from_dur + dms, v->sel) - v->from_at)); break;
-        case DRAG_RULER: v->cursor = snap_ms(v, ms_of(v, x), -1); break;
+        case DRAG_RULER: place_cursor(v, snap_ms(v, ms_of(v, x), -1)); break;
+        case DRAG_KEY: case DRAG_KAT: {
+            const GrKey* q = key_sel(v, NULL);
+            if (!q || (v->drag == DRAG_KEY && fabsf(x - v->px) < gr_px(&p->ui, 3.0f) && q->at_ms == v->from_at)) break;
+            gr_key_set(P_(), v->task, v->sel_track, v->sel_key, v->drag == DRAG_KEY ? snap_ms(v, v->from_at + dms, -1) : fmaxf(0.0f, roundf((v->from_at + (x - v->px) * 10.0f / p->ui.scale) / 10.0f) * 10.0f), q->v, -1);
+            break;
+        }
         case DRAG_AT: if (t && v->sel >= 0) v->sel = gr_task_retime(P_(), v->task, v->sel, roundf((v->from_at + (x - v->px) * 10.0f / p->ui.scale) / 10.0f) * 10.0f, t->steps.items[v->sel].dur_ms); break;
         case DRAG_DUR: if (t && v->sel >= 0) v->sel = gr_task_retime(P_(), v->task, v->sel, t->steps.items[v->sel].at_ms, roundf((v->from_dur + (x - v->px) * 10.0f / p->ui.scale) / 10.0f) * 10.0f); break;
         default:
@@ -793,22 +1350,43 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
     GrTask* t = task_of(v);
     const int was = v->drag;
     v->drag = DRAG_NONE;
-    if (was != DRAG_NONE && was != DRAG_AT && was != DRAG_DUR) return;
+    if (was != DRAG_NONE && was != DRAG_AT && was != DRAG_DUR && was != DRAG_KAT) return;
     if (!inside) return;
+    const uint32_t kind = gr_id_kind(id), idx = gr_id_index(id);
+    const GrKey* key = key_sel(v, NULL);
+    if (kind == KIND_TRACK_ON && t && idx < t->tracks.count) gr_track_off(P, v->task, (int)idx, !t->tracks.items[idx].off);
+    if (kind == KIND_TRACK_BIN && t && idx < t->tracks.count) { gr_track_remove(P, v->task, (int)idx); v->sel_track = v->sel_key = -1; }
+    if (kind == KIND_WHO && t && idx < t->tracks.count) {
+        GrTargets ts;
+        gr_targets(P, t->tracks.items[idx].target, gr_studio_edited(), &ts);
+        if (ts.n) gr_select_object(ts.at[0].type, ts.at[0].id, ts.at[0].scene);
+        gr_targets_free(&ts);
+    }
+    if (kind == KIND_SIG && t && idx < t->signals.count) {
+        v->sig = (int)idx;
+        gr_popup_open(&v->pop, KIND_POP, gr_hit_rect(p, id), POP_SIG);
+        gr_popup_heading(&v->pop, t->signals.items[idx].label);
+        gr_popup_add(&v->pop, L"Another signal\x2026", CMD_SIGNAL, true);
+        gr_popup_add(&v->pop, L"Remove this one", CMD_SIG_REMOVE, true);
+    }
     switch (id) {
         case HIT_AT + 1: case HIT_AT + 2: if (t && v->sel >= 0) v->sel = gr_task_retime(P, v->task, v->sel, t->steps.items[v->sel].at_ms + (id == HIT_AT + 2 ? 100.0f : -100.0f), t->steps.items[v->sel].dur_ms); break;
         case HIT_DUR + 1: case HIT_DUR + 2: if (t && v->sel >= 0) v->sel = gr_task_retime(P, v->task, v->sel, t->steps.items[v->sel].at_ms, t->steps.items[v->sel].dur_ms + (id == HIT_DUR + 2 ? 100.0f : -100.0f)); break;
+        case HIT_KAT + 1: case HIT_KAT + 2: if (key) gr_key_set(P, v->task, v->sel_track, v->sel_key, fmaxf(0.0f, key->at_ms + (id == HIT_KAT + 2 ? 100.0f : -100.0f)), key->v, -1); break;
+        case HIT_ANIMATE: toggle_animate(v); break;
+        case HIT_SIGNAL: if (t) open_signals(v, gr_hit_rect(p, HIT_SIGNAL)); break;
+        case HIT_LOOP: if (t) { gr_prop_set_num(P, GR_OBJ_TASK, t, gr_prop_find(GR_OBJ_TASK, "loop"), !t->loop); } break;
         case HIT_RUN: toggle_run(v); break;
         case HIT_REC: run_cmd(v, 0, CMD_REC); break;
         case HIT_NEW: new_task(v); break;
-        case HIT_DEL_TASK: if (t) { gr_task_remove(P, t->id); v->task = 0; v->sel = -1; } break;
+        case HIT_DEL_TASK: if (t) { gr_animate_stop(gr_studio_animator(), P); gr_task_remove(P, t->id); v->task = 0; v->sel = -1; } break;
         case HIT_ADD: if (t) open_actions(v, gr_hit_rect(p, HIT_ADD)); break;
         case HIT_PICK: open_pick(v, gr_hit_rect(p, HIT_PICK)); break;
         case HIT_MORE: open_more(v, gr_hit_rect(p, HIT_MORE)); break;
         case HIT_ZOOM_IN: run_cmd(v, 0, CMD_ZIN); break;
         case HIT_ZOOM_OUT: run_cmd(v, 0, CMD_ZOUT); break;
         case HIT_FIT: fit(v); break;
-        case HIT_REMOVE: if (t && v->sel >= 0) { gr_task_remove_step(P, v->task, v->sel); v->sel = -1; } break;
+        case HIT_REMOVE: if (key) { gr_key_remove(P, v->task, v->sel_track, v->sel_key); v->sel_track = v->sel_key = -1; } else if (t && v->sel >= 0) { gr_task_remove_step(P, v->task, v->sel); v->sel = -1; } break;
         default: break;
     }
     gr_panel_damage_all(p);
@@ -832,7 +1410,7 @@ static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
     GrTask* t = task_of(v);
     if (v->typing) {
         if (vk == VK_RETURN) { apply_value(v); gr_panel_damage_all(p); return true; }
-        if (vk == VK_ESCAPE) { v->typing = false; select_step(v, v->sel); return true; }
+        if (vk == VK_ESCAPE) { v->typing = false; if (key_sel(v, NULL)) select_key(v, v->sel_track, v->sel_key); else select_step(v, v->sel); return true; }
         bool moved;
         gr_textbox_key(&v->value, vk, ctrl, shift, &moved);
         gr_panel_damage_all(p);
@@ -840,11 +1418,18 @@ static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
     }
     switch (vk) {
         case VK_SPACE: toggle_run(v); gr_panel_damage_all(p); return true;
-        case VK_DELETE: if (t && v->sel >= 0) { gr_task_remove_step(P_(), v->task, v->sel); v->sel = -1; gr_panel_damage_all(p); } return true;
+        case VK_ESCAPE: if (animating(v)) { toggle_animate(v); gr_panel_damage_all(p); return true; } return false;
+        case VK_DELETE: if (key_sel(v, NULL)) { gr_key_remove(P_(), v->task, v->sel_track, v->sel_key); v->sel_track = v->sel_key = -1; gr_panel_damage_all(p); } else if (t && v->sel >= 0) { gr_task_remove_step(P_(), v->task, v->sel); v->sel = -1; gr_panel_damage_all(p); } return true;
         case 'D':
             if (ctrl && t && v->sel >= 0 && (size_t)v->sel < t->steps.count) { GrStep s = t->steps.items[v->sel]; s.at_ms = v->cursor; const int i = gr_task_add_at(P_(), v->task, &s); select_step(v, i); return true; }
             return false;
         case VK_LEFT: case VK_RIGHT:
+            if (key_sel(v, NULL)) {
+                const GrKey* q = key_sel(v, NULL);
+                gr_key_set(P_(), v->task, v->sel_track, v->sel_key, fmaxf(0.0f, q->at_ms + (vk == VK_RIGHT ? 1.0f : -1.0f) * (shift ? 1000.0f : 100.0f)), q->v, -1);
+                gr_panel_damage_all(p);
+                return true;
+            }
             if (t && v->sel >= 0 && (size_t)v->sel < t->steps.count) {
                 const float step = shift ? 1000.0f : 100.0f;
                 v->sel = gr_task_retime(P_(), v->task, v->sel, t->steps.items[v->sel].at_ms + (vk == VK_RIGHT ? step : -step), t->steps.items[v->sel].dur_ms);
@@ -870,19 +1455,19 @@ static void on_sel(void* ctx, const GrEvent* e) {
     Tasks* v = (Tasks*)ctx;
     (void)e;
     const GrSelection s = gr_selection();
-    if (s.kind == GR_SEL_OBJECT && s.obj_type == GR_OBJ_TASK && s.obj && s.obj != v->task) { v->task = s.obj; v->sel = -1; v->pps = 0.0f; }
+    if (s.kind == GR_SEL_OBJECT && s.obj_type == GR_OBJ_TASK && s.obj && s.obj != v->task) { gr_animate_stop(gr_studio_animator(), P_()); v->task = s.obj; v->sel = v->sel_track = v->sel_key = -1; v->pps = 0.0f; }
     gr_panel_damage_all(&v->panel);
 }
 
 GrPanel* gr_tasks_panel_create(void) {
     Tasks* v = (Tasks*)calloc(1, sizeof *v);
     if (!v) return NULL;
-    v->sel = -1;
+    v->sel = v->sel_track = v->sel_key = -1;
     v->sub_studio = gr_event_subscribe(gr_studio_topic(), on_studio, v);
     v->sub_sel = gr_event_subscribe(gr_select_topic(), on_sel, v);
     GrPanel* p = &v->panel;
     p->id = "tasks";
-    p->title = L"Tasks";
+    p->title = L"Timeline";
     p->ctx = v;
     p->draw = draw;
     p->press = press;
@@ -900,7 +1485,9 @@ void gr_tasks_panel_destroy(GrPanel* p) {
     gr_event_unsubscribe(v->sub_studio);
     gr_event_unsubscribe(v->sub_sel);
     gr_popup_free(&v->pop);
+    if (v->listening) gr_signals_capture(NULL, NULL);
     gr_vec_free(&v->targets);
+    gr_vec_free(&v->could);
     free(v->lane_of);
     gr_panel_free(p);
     free(v);
