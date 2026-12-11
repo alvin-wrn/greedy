@@ -6,6 +6,7 @@
 #include "scene/gr_gradeedit.h"
 #include "scene/gr_pictures.h"
 #include "ui/gr_controls.h"
+#include "ui/gr_popup.h"
 #include "ui/gr_gradeui.h"
 #include <math.h>
 #include <stdio.h>
@@ -14,7 +15,8 @@
 #include <wchar.h>
 
 enum { HIT_ON = 1, HIT_RESET, HIT_SCROLL, HIT_LSCROLL, HIT_PICTURE };
-enum { KIND_SLIDER = 1, KIND_DIAL, KIND_SWITCH, KIND_VALUE, KIND_SWATCH, KIND_PICK, KIND_ROW, KIND_CHECK, KIND_DUP, KIND_BIN, KIND_NEW };
+enum { KIND_SLIDER = 1, KIND_DIAL, KIND_SWITCH, KIND_VALUE, KIND_SWATCH, KIND_PICK, KIND_ROW, KIND_CHECK, KIND_DUP, KIND_BIN, KIND_NEW, KIND_POP };
+enum { CMD_ON, CMD_DUP, CMD_UP, CMD_DOWN, CMD_RESET, CMD_REMOVE };
 /* What is selected, when not one of the layer's effects */
 enum { AT_NONE = -1, AT_GRADE = -2 };
 #define GRADE_ROW 100u
@@ -48,6 +50,7 @@ typedef struct View {
     float     h, s, val;
     GrColor   was;
     GrRectF   r_sv, r_hue;
+    GrPopup   pop;                      /* an effect's menu */
 } View;
 
 static View*      g_view;
@@ -362,7 +365,14 @@ static void let_go(View* v) { if (v->pics) { v->pics = false; gr_pictures_hide(G
 
 static void draw_settings(View* v, GrUi* ui, GrRectF body);
 
+static void draw_body(GrPanel* p, GrUi* ui, GrRectF body);
+
 static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
+    draw_body(p, ui, body);
+    gr_popup_draw(&view_of(p)->pop, ui, p, body);
+}
+
+static void draw_body(GrPanel* p, GrUi* ui, GrRectF body) {
     View* v = view_of(p);
     GrCanvas* c = ui->canvas;
     gr_canvas_rect(c, body, GR_C_PANEL, 0.0f);
@@ -546,8 +556,58 @@ static void slide_to(View* v, int i, float x) {
     set_value(v, i, of_pos(pv, t));
 }
 
+/* ---- An effect's menu ---- */
+
+static void shift_to(View* v, int to) {
+    GrLayer* l = layer_of(v);
+    const int from = v->at;
+    if (!l || from < 0 || to < 0 || to >= gr_proc_count(l)) return;
+    gr_proc_move(gr_studio(), l, from, to);
+    gr_proc_panel_moved(v->layer, from, to);
+}
+
+static void run(View* v, int cmd) {
+    GrLayer* l = layer_of(v);
+    if (!l || v->at < 0) return;
+    switch (cmd) {
+        case CMD_ON: set_on(v, v->at, !l->proc[v->at].on); break;
+        case CMD_DUP: { const int at = gr_proc_dup(gr_studio(), l, v->at); if (at >= 0) pick_one(v, at); break; }
+        case CMD_UP: shift_to(v, v->at - 1); break;
+        case CMD_DOWN: shift_to(v, v->at + 1); break;
+        case CMD_RESET: gr_proc_reset(gr_studio(), l, v->at); break;
+        case CMD_REMOVE: remove_at(v, v->at); break;
+        default: break;
+    }
+}
+
+static void context(GrPanel* p, uint32_t id, float x, float y) {
+    View* v = view_of(p);
+    GrLayer* l = layer_of(v);
+    const uint32_t kind = gr_id_kind(id), i = gr_id_index(id);
+    gr_popup_close(&v->pop);
+    gr_panel_damage_all(p);
+    if (!l || (kind != KIND_ROW && kind != KIND_CHECK && kind != KIND_DUP && kind != KIND_BIN) || i == GRADE_ROW || (int)i >= gr_proc_count(l)) return;
+    pick_one(v, (int)i);
+    gr_popup_open(&v->pop, KIND_POP, (GrRectF){ x, y, 1.0f, 1.0f }, 0);
+    GrPopItem* it = gr_popup_add(&v->pop, L"On", CMD_ON, true);
+    if (it) it->checked = l->proc[i].on;
+    it = gr_popup_add(&v->pop, L"Duplicate", CMD_DUP, true);
+    if (it) { it->icon = GR_ICON_DUPLICATE; wcscpy(it->detail, L"Ctrl+D"); }
+    it = gr_popup_add(&v->pop, L"Up", CMD_UP, i > 0);
+    if (it) { it->icon = GR_ICON_ARROW_UP; wcscpy(it->detail, L"Ctrl+\x2191"); }
+    it = gr_popup_add(&v->pop, L"Down", CMD_DOWN, (int)i + 1 < gr_proc_count(l));
+    if (it) { it->icon = GR_ICON_ARROW_DOWN; wcscpy(it->detail, L"Ctrl+\x2193"); }
+    it = gr_popup_add(&v->pop, L"Reset", CMD_RESET, true);
+    if (it) it->icon = GR_ICON_REFRESH;
+    it = gr_popup_add(&v->pop, L"Delete", CMD_REMOVE, true);
+    if (it) { it->icon = GR_ICON_TRASH; wcscpy(it->detail, L"Del"); }
+}
+
 static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool shift, bool ctrl) {
     View* v = view_of(p);
+    bool mine;
+    const int cmd = gr_popup_press(&v->pop, id, &mine);
+    if (mine) { if (cmd >= 0) run(v, cmd); gr_panel_damage_all(p); return; }
     const uint32_t kind = gr_id_kind(id);
     v->row = v->row_to = -1;
     v->dragging = false;
@@ -657,6 +717,7 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
 
 static bool wheel(GrPanel* p, float x, float y, float dy) {
     View* v = view_of(p);
+    if (gr_popup_wheel(&v->pop, x, y, dy)) { gr_panel_damage_all(p); return true; }
     const uint32_t id = gr_hit_at(p, x, y, NULL), kind = gr_id_kind(id);
     const GrProc* q = proc_of(v);
     const int i = (int)gr_id_index(id);
@@ -673,12 +734,14 @@ static bool wheel(GrPanel* p, float x, float y, float dy) {
 
 static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
     View* v = view_of(p);
+    if (gr_popup_key(&v->pop, vk)) { gr_panel_damage_all(p); return true; }
     if (v->ed < 0) {
         if (v->at == AT_GRADE && gr_gradeui_key(v->grade, p, vk)) return true;
         GrLayer* l = layer_of(v);
         if (!l) return false;
         if (vk == VK_DELETE && v->at >= 0) { remove_at(v, v->at); return true; }
         if (vk == 'D' && ctrl && v->at >= 0) { const int at = gr_proc_dup(gr_studio(), l, v->at); if (at >= 0) pick_one(v, at); return true; }
+        if (ctrl && (vk == VK_UP || vk == VK_DOWN) && v->at >= 0) { shift_to(v, v->at + (vk == VK_UP ? -1 : 1)); return true; }
         if (vk == VK_UP && v->at > 0) { pick_one(v, v->at - 1); return true; }
         if (vk == VK_DOWN && v->at >= 0 && v->at + 1 < gr_proc_count(l)) { pick_one(v, v->at + 1); return true; }
         return false;
@@ -772,6 +835,7 @@ GrPanel* gr_proc_panel_create(void) {
     p->chr = chr;
     p->visible = visible;
     p->move = move;
+    p->context = context;
     g_view = v;
     name_it(v);
     return p;
@@ -785,6 +849,7 @@ void gr_proc_panel_destroy(GrPanel* p) {
     gr_event_unsubscribe(v->sub_pics);
     let_go(v);
     gr_gradeui_destroy(v->grade);
+    gr_popup_free(&v->pop);
     gr_panel_free(p);
     free(v);
 }

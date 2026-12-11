@@ -19,6 +19,7 @@
 #include "ui/gr_ui.h"
 
 #define GR_HIT_NONE 0u
+#define GR_POPUP_COVER 0xFFFFFEu            /* the index of the hit an open menu (ui/gr_popup) covers the panel with */
 
 typedef enum GrCursor { GR_CURSOR_ARROW, GR_CURSOR_HAND, GR_CURSOR_IBEAM, GR_CURSOR_SIZEWE, GR_CURSOR_CROSS, GR_CURSOR_SIZENS } GrCursor;
 
@@ -91,6 +92,8 @@ bool     gr_panel_wheel(GrPanel* p, float x, float y, float dy);
 bool     gr_panel_key(GrPanel* p, UINT vk, bool ctrl, bool shift);
 bool     gr_panel_char(GrPanel* p, wchar_t c);
 void     gr_panel_context(GrPanel* p, float x, float y);
+/* The one last pressed (the Edit menu acts on it); NULL: none, or it can't be seen any more */
+GrPanel* gr_panel_last(void);
 bool     gr_panel_drop(GrPanel* p, const struct GrDragItem* item, int phase, float x, float y);
 GrCursor gr_panel_cursor(const GrPanel* p, float x, float y);
 void     gr_panel_set_visible(GrPanel* p, bool on);

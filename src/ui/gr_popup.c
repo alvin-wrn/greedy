@@ -3,7 +3,7 @@
 #include <string.h>
 #include <wchar.h>
 
-#define COVER 0xFFFFFEu             /* the item index of the hit covering the body */
+#define COVER GR_POPUP_COVER
 
 void gr_popup_open(GrPopup* m, uint32_t kind, GrRectF anchor, int owner) {
     gr_vec_clear(&m->items);
@@ -53,10 +53,15 @@ void gr_popup_draw(GrPopup* m, GrUi* ui, GrPanel* p, GrRectF body) {
     /* Under the anchor, or above it if there's more room there; inside the body */
     const float below = body.y + body.h - (m->anchor.y + m->anchor.h) - gr_px(ui, 4.0f), above = m->anchor.y - body.y - gr_px(ui, 4.0f);
     const bool up = content > below && above > below;
-    const float h = fminf(content, fmaxf(ih * 2.0f, up ? above : below));
+    float h = fminf(content, fmaxf(ih * 2.0f, up ? above : below));
     float x = fminf(m->anchor.x, body.x + body.w - w - gr_px(ui, 4.0f));
     x = fmaxf(x, body.x + gr_px(ui, 4.0f));
-    const float y = up ? m->anchor.y - h - gr_px(ui, 2.0f) : m->anchor.y + m->anchor.h + gr_px(ui, 2.0f);
+    float y = up ? m->anchor.y - h - gr_px(ui, 2.0f) : m->anchor.y + m->anchor.h + gr_px(ui, 2.0f);
+    /* At a point (a right click) there is nothing to leave in sight: slid up or down until all of it fits */
+    if (m->anchor.w <= 1.0f && m->anchor.h <= 1.0f) {
+        h = fminf(content, body.h - gr_px(ui, 8.0f));
+        y = fmaxf(body.y + gr_px(ui, 4.0f), fminf(m->anchor.y + gr_px(ui, 2.0f), body.y + body.h - h - gr_px(ui, 4.0f)));
+    }
     m->r = (GrRectF){ roundf(x), roundf(y), w, roundf(h) };
     m->content = content;
     m->view = m->r.h;

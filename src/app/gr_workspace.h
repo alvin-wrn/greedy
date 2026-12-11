@@ -120,6 +120,8 @@ bool     gr_ws_mouse_up(GrWorkspace* ws, float x, float y);
 bool     gr_ws_context(GrWorkspace* ws, float x, float y);      /* the right button let go */
 void     gr_ws_mouse_leave(GrWorkspace* ws);
 bool     gr_ws_wheel(GrWorkspace* ws, float x, float y, float dy);
+/* The keyboard to a panel that can be seen; true: it is docked in the main window, false: in one of its own (or nowhere) */
+bool     gr_ws_focus(GrWorkspace* ws, GrPanel* p);
 bool     gr_ws_key(GrWorkspace* ws, UINT vk, bool ctrl, bool shift);
 bool     gr_ws_char(GrWorkspace* ws, wchar_t c);
 bool     gr_ws_set_cursor(GrWorkspace* ws, float x, float y);

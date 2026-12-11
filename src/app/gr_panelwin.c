@@ -371,7 +371,10 @@ static LRESULT proc_body(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_RBUTTONUP: {
             GrPanel* panel = gr_group_panel(p->group);
-            if (panel && !p->dragging && !p->body_down && gr_dock_hit(dk, mx, my, NULL) == GR_DOCK_BODY) gr_panel_context(panel, mx, my);
+            if (panel && !p->dragging && !p->body_down && gr_dock_hit(dk, mx, my, NULL) == GR_DOCK_BODY) {
+                if (panel->context) SetFocus(h);
+                gr_panel_context(panel, mx, my);
+            }
             return 0;
         }
         case WM_LBUTTONUP: {

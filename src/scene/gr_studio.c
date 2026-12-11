@@ -6,6 +6,7 @@
 #include "base/gr_settings.h"
 #include "base/gr_writer.h"
 #include "base/gr_fexist.h"
+#include "scene/gr_undo.h"
 #include <shlobj.h>
 #include <stdio.h>
 #include <wchar.h>
@@ -32,10 +33,15 @@ static uint32_t g_seen;             /* the version last told */
 static GrObjId g_edited;            /* the scene being edited */
 static bool g_live = true;
 static GrAnimator g_anim;
+static GrUndo g_undo;
+static GrTime g_dirty_at;           /* the oldest change not saved yet (0: none) */
+static GrTime g_started;
+#define SETTLE (8 * GR_TIME_SECOND)  /* how long the devices have to be found at the start before a spare takes over */
 
 static void changed(void* ctx, GrObjType what, GrObjId id) {
     (void)ctx;
     g_changed_at = gr_now();
+    if (!g_dirty_at) g_dirty_at = g_changed_at;
     if (g_posted) return;
     g_posted = gr_event_post(g_topic, (uint64_t)what, id, NULL);
 }
@@ -105,9 +111,12 @@ void gr_studio_start(void) {
         gr_incident(GR_INC_ERROR, GR_COMP_CORE, "production.open", "%s", u);
         gr_log("Studio   %ls (%ls)", g_notice, from);
     }
+    g_prod.starting = true;
+    g_started = gr_now();
     gr_prod_resolve(&g_prod);
     g_prod.changed = changed;
     g_prod.ctx = NULL;
+    gr_undo_reset(&g_undo, &g_prod);
 }
 
 void gr_studio_stop(void) {
@@ -126,6 +135,7 @@ void gr_studio_stop(void) {
     gr_event_unsubscribe(g_found_sub);
     gr_fexist_stop();
     g_prod.changed = NULL;
+    gr_undo_free(&g_undo);
     gr_prod_free(&g_prod);
 }
 
@@ -150,8 +160,9 @@ bool gr_studio_tick(void) {
     const GrTime now = gr_now();
     gr_prod_tick(&g_prod, now);
     if (g_anim.on) {
-        /* another scene, or from Preparation to Live: nothing is posed there unasked, it may be on air */
-        if (gr_studio_edited() != g_anim.scene) gr_animate_stop(&g_anim, &g_prod);
+        /* another scene, or from Preparation to Live: nothing is posed there unasked, it may be on air; and what
+           comes on air while it is animated is seen as it is */
+        if (gr_studio_edited() != g_anim.scene || gr_scene_on_air(&g_prod, g_anim.scene) || gr_task_running(&g_prod, g_anim.task, now, NULL)) gr_animate_stop(&g_anim, &g_prod);
         gr_animate_tick(&g_anim, &g_prod, now);
     }
     /* A transition moving changes no saved state, but the views must follow it */
@@ -162,14 +173,40 @@ bool gr_studio_tick(void) {
         /* A task waiting for its next moment changes nothing, but its timeline's playhead moves */
         g_posted = gr_event_post(g_topic, GR_OBJ_TASK, 0, NULL);
     }
-    if (g_prod.dirty && g_path[0] && now - g_changed_at > GR_TIME_SECOND) {
+    if (g_prod.starting && now - g_started > SETTLE) { g_prod.starting = false; gr_prod_resolve(&g_prod); }
+    /* A change is over when it has been quiet a moment and no button is held (a drag is one step) */
+    if (g_prod.version != g_undo.version && !gr_prod_moving(&g_prod) && now - g_changed_at > GR_TIME_SECOND / 3 && GetAsyncKeyState(VK_LBUTTON) >= 0) {
+        gr_animate_lift(&g_anim, &g_prod);
+        gr_undo_note(&g_undo, &g_prod);
+        gr_animate_lift(&g_anim, &g_prod);
+    }
+    /* Quiet for a second, or changing for ten (a task that loops never is quiet) */
+    if (g_prod.dirty && g_path[0] && (now - g_changed_at > GR_TIME_SECOND || (g_dirty_at && now - g_dirty_at > 10 * GR_TIME_SECOND))) {
         /* Written out by the file writer: the disk never holds the interface (a failure is logged there) */
         size_t n = 0;
+        gr_animate_lift(&g_anim, &g_prod);      /* as it is, not as it is posed */
         char* text = gr_prod_text(&g_prod, &n);
+        gr_animate_lift(&g_anim, &g_prod);
+        g_dirty_at = 0;
         if (text && gr_writer_put(g_path, text, n)) g_prod.dirty = false;
         else { gr_log("Studio   cannot save %ls", g_path); g_changed_at = now; }
     }
     return gr_studio_busy();
+}
+
+bool gr_studio_can_undo(bool redo) { return redo ? g_undo.future.count > 0 && g_undo.version == g_prod.version : g_undo.past.count > 0 || g_undo.version != g_prod.version; }
+
+bool gr_studio_undo(bool redo) {
+    /* animating, it goes on from the same moment */
+    const bool anim = g_anim.on;
+    const GrObjId task = g_anim.task, scene = g_anim.scene;
+    const float at = g_anim.at_ms;
+    g_prod.error[0] = 0;
+    gr_animate_stop(&g_anim, &g_prod);
+    const bool ok = redo ? gr_undo_forward(&g_undo, &g_prod) : gr_undo_back(&g_undo, &g_prod);
+    gr_prod_resolve(&g_prod);
+    if (anim) gr_animate_start(&g_anim, &g_prod, task, scene, at);
+    return ok;
 }
 
 GrObjId gr_studio_record_start(void) {

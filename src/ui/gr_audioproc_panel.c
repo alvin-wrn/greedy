@@ -271,7 +271,7 @@ static void draw_eq_graph(Audio* v, GrUi* ui, GrRectF g, const GrStripParams* sp
         swprintf(n, 4, L"%d", i + 1);
         gr_text(c, f, roundf(x - gr_font_width(f, n, -1) * 0.5f), roundf(y + gr_font_cap(f) * 0.5f), n, GR_RGB(0xFFFFFF), 0.0f);
         gr_hit_add(p, id, (GrRectF){ x - r - 2.0f, y - r - 2.0f, r * 2.0f + 4.0f, r * 2.0f + 4.0f }, GR_CURSOR_HAND);
-        gr_hit_tip(p, L"A band\nDrag: frequency across, gain up and down (Shift: finer). Wheel: width (Q). Double-click: on or off");
+        gr_hit_tip(p, L"A band\nDrag: frequency across, gain up and down (Shift: finer). Wheel: width (Q). Double-click: on or off. Del takes it out; the right button for its type");
     }
 #undef YOF
 }
@@ -650,13 +650,52 @@ static const char* band_prop(int band, const char* what) {
     return s;
 }
 
+/* A band out of the curve, as it was at first */
+static void band_reset(Audio* v) {
+    static const char* const k[] = { "freq", "gain", "q" };
+    for (size_t i = 0; i < GR_COUNT(k); ++i) { const char* pr = band_prop(v->band, k[i]); set_num(v, pr, default_of(pr)); }
+    set_bool(v, band_prop(v->band, "on"), false);
+}
+
+static const wchar_t* const kBandTypes[7] = { L"bell", L"low shelf", L"high shelf", L"low cut", L"high cut", L"notch", L"band pass" };
+
+static void band_cmd(Audio* v, int cmd) {
+    const GrStripParams sp = params(v);
+    if (cmd < 7) {
+        set_text(v, band_prop(v->band, "type"), kBandTypes[cmd]);
+        set_bool(v, band_prop(v->band, "on"), true);
+        if (!sp.eq_on) set_bool(v, "fx.eq.on", true);
+    } else if (cmd == 7) set_bool(v, band_prop(v->band, "on"), !sp.eq[v->band].on);
+    else band_reset(v);
+}
+
+static void context(GrPanel* p, uint32_t id, float x, float y) {
+    Audio* v = audio_of(p);
+    const uint32_t kind = gr_id_kind(id), i = gr_id_index(id);
+    gr_popup_close(&v->pop);
+    gr_panel_damage_all(p);
+    if ((kind != K_NODE && kind != K_BAND) || i >= GR_STRIP_BANDS) return;
+    static const wchar_t* const kNames[7] = { L"Bell", L"Low shelf", L"High shelf", L"Low cut", L"High cut", L"Notch", L"Band pass" };
+    const GrStripParams sp = params(v);
+    const GrStripBand* b = &sp.eq[i];
+    v->band = (int)i;
+    gr_popup_open(&v->pop, K_POP, (GrRectF){ x, y, 1.0f, 1.0f }, 0);
+    GrPopItem* it = gr_popup_add(&v->pop, L"On", 7, true);
+    if (it) it->checked = b->on;
+    it = gr_popup_add(&v->pop, L"Reset the band", 8, true);
+    if (it) { it->icon = GR_ICON_TRASH; wcscpy(it->detail, L"Del"); }
+    gr_popup_heading(&v->pop, L"Type");
+    for (int k = 0; k < 7; ++k) { it = gr_popup_add(&v->pop, kNames[k], k, true); if (it) it->checked = b->type == k; }
+    gr_panel_damage_all(p);
+}
+
 static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool shift, bool ctrl) {
     (void)ctrl; (void)shift;
     Audio* v = audio_of(p);
     bool mine;
     const int cmd = gr_popup_press(&v->pop, id, &mine);
     if (mine) {
-        (void)cmd;
+        if (cmd >= 0) band_cmd(v, cmd);
         gr_panel_damage_all(p);
         return;
     }
@@ -670,9 +709,8 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
         case K_GATEMODE: set_text(v, "fx.gate.mode", (const wchar_t*)(i == 0 ? L"gate" : i == 1 ? L"expander" : L"ducker")); break;
         case K_BAND: v->band = (int)i; break;
         case K_BANDTYPE: case K_BANDTYPE + 100: {
-            static const wchar_t* const k[7] = { L"bell", L"low shelf", L"high shelf", L"low cut", L"high cut", L"notch", L"band pass" };
             const uint32_t t = kind == K_BANDTYPE ? i : i + 4;
-            if (t < 7) { set_text(v, band_prop(v->band, "type"), k[t]); if (!sp.eq[v->band].on) set_bool(v, band_prop(v->band, "on"), true); if (!sp.eq_on) set_bool(v, "fx.eq.on", true); }
+            if (t < 7) { set_text(v, band_prop(v->band, "type"), kBandTypes[t]); if (!sp.eq[v->band].on) set_bool(v, band_prop(v->band, "on"), true); if (!sp.eq_on) set_bool(v, "fx.eq.on", true); }
             break;
         }
         case K_SLOPE: set_num(v, band_prop(v->band, "slope"), i == 0 ? 12.0f : i == 1 ? 24.0f : 48.0f); break;
@@ -774,6 +812,7 @@ static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
     (void)ctrl; (void)shift;
     Audio* v = audio_of(p);
     if (gr_popup_key(&v->pop, vk)) { gr_panel_damage_all(p); return true; }
+    if (vk == VK_DELETE && v->tab == TAB_EQ && is_sound(v->src.kind)) { band_reset(v); gr_panel_damage_all(p); return true; }
     return false;
 }
 
@@ -806,6 +845,7 @@ GrPanel* gr_audioproc_panel_create(void) {
     p->release = release;
     p->wheel = wheel;
     p->key = key;
+    p->context = context;
     return p;
 }
 

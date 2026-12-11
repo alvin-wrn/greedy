@@ -13,6 +13,7 @@
 #include "ui/gr_filepick.h"
 #include "ui/gr_popup.h"
 #include "ui/gr_proc_panel.h"
+#include "ui/gr_rename.h"
 #include "ui/gr_scenedraw.h"
 #include "ui/gr_widgets.h"
 #include <math.h>
@@ -30,18 +31,20 @@
 
 enum { HIT_STAGE = 1, HIT_SCENES, HIT_LAYERS, HIT_GO, HIT_NEW_SCENE, HIT_ADD, HIT_UP, HIT_DOWN, HIT_DEL_LAYER,
        HIT_SCROLL_S, HIT_SCROLL_L, HIT_MORE, HIT_LAYOUT, HIT_GUIDES, HIT_SAFE, HIT_RULER_TOP, HIT_RULER_LEFT, HIT_SHAPE, HIT_SHAPE_PLOT,
-       HIT_FX, HIT_GROUP, HIT_ALIGN_TO, HIT_SEND, HIT_DISCARD,
+       HIT_FX, HIT_GROUP, HIT_ALIGN_TO, HIT_SEND, HIT_DISCARD, HIT_RENAME, HIT_DUP_LAYER, HIT_DUP_SCENE, HIT_DEL_SCENE, HIT_SCENE_UP, HIT_SCENE_DOWN,
        HIT_DUR = 100 /* stepper: +1 -, +2 + */ };
 enum { KIND_SCENE = 1, KIND_LAYER, KIND_EYE, KIND_LOCK, KIND_HANDLE, KIND_TRANS, KIND_GUIDE, KIND_TAB, KIND_SIDETAB, KIND_POP,
        KIND_TOOL, KIND_ALIGN, KIND_MODE, KIND_FOLD, KIND_PROC, KIND_PROC_EYE, KIND_PROC_BIN, KIND_GO, KIND_PRESET };
 enum { DRAG_NONE, DRAG_MOVE, DRAG_SIZE, DRAG_SHAPE, DRAG_SCENE, DRAG_DUR, DRAG_GUIDE, DRAG_DRAW, DRAG_ROW, DRAG_MARQUEE, DRAG_PROC };
 /* What the popup was opened for, and its commands */
-enum { POP_ADD = 1, POP_MORE, POP_LAYOUT, POP_GUIDES, POP_ALIGN, POP_LAYER, POP_PROC };
+enum { POP_ADD = 1, POP_MORE, POP_LAYOUT, POP_GUIDES, POP_ALIGN, POP_LAYER, POP_PROC, POP_SCENE, POP_EMPTY, POP_GUIDE };
 enum { CMD_RES = 0x10000, CMD_FILE_SEL = 0x20000, CMD_BROWSE, CMD_MATTE, CMD_TITLE = 0x20100, CMD_NEST = 0x30000,
        CMD_LAYOUT = 0x40000, CMD_FIT = 0x40100, CMD_FILL, CMD_MARGIN, CMD_SHOW_GUIDES = 0x50000, CMD_SNAP, CMD_CENTRE_GUIDES, CMD_THIRDS_GUIDES,
        CMD_CLEAR_GUIDES, CMD_TRANS = 0x60000, CMD_DUR = 0x60100, CMD_CUT = 0x70000, CMD_AUTO, CMD_SHAPE, CMD_OUT, CMD_SAFE, CMD_ALIGN_TO = 0x80000,
        CMD_L_PROCS = 0x90000, CMD_L_VISIBLE = 0x90100, CMD_L_LOCK, CMD_L_COPY, CMD_L_GONE,
-       CMD_P_OPEN, CMD_P_ON, CMD_P_UP, CMD_P_DOWN, CMD_P_RESET, CMD_P_GONE };
+       CMD_P_OPEN, CMD_P_ON, CMD_P_UP, CMD_P_DOWN, CMD_P_RESET, CMD_P_GONE,
+       CMD_L_RENAME, CMD_L_CLIP, CMD_L_CUT, CMD_L_PASTE, CMD_L_GROUP, CMD_L_APART, CMD_L_UP, CMD_L_DOWN, CMD_L_ALL, CMD_L_ADD,
+       CMD_S_GO, CMD_S_SEE, CMD_S_RENAME, CMD_S_COPY, CMD_S_CLIP, CMD_S_PASTE, CMD_S_UP, CMD_S_DOWN, CMD_S_GONE, CMD_S_NEW, CMD_G_GONE };
 /* The drawing tools, and the kind of layer each one draws */
 enum { TOOL_SELECT, TOOL_RECT, TOOL_ELLIPSE, TOOL_POLYGON, TOOL_STAR, TOOL_TEXT, TOOLS };
 static const GrIconId kToolIcon[TOOLS] = { GR_ICON_POINTER, GR_ICON_RECT, GR_ICON_ELLIPSE, GR_ICON_POLYGON, GR_ICON_STAR, GR_ICON_TEXT };
@@ -111,6 +114,14 @@ typedef struct Comp {
     GrDrawList plan;                    /* what the stage shows, for picking */
     GrObjId    proc_layer;              /* an effect pressed, dragged or whose menu is open: its layer ... */
     int        proc_at, proc_to;        /* ... its place, and where it would go */
+    /* Editing */
+    bool       on_scenes;               /* the keys act on the list of scenes (the last thing pressed), not on layers */
+    GrRename   ren;                     /* a scene's or a layer's name being written */
+    GrLayerClip clip;                   /* what was copied: layers, or a scene */
+    GrObjId    clip_scene;
+    bool       scene_drop;              /* a scene dragged over the list: it would go there ... */
+    GrObjId    scene_before;            /* ... before this one (0: last) */
+    int        guide_at;                /* the guide whose menu is open */
 } Comp;
 
 static Comp* comp_of(GrPanel* p) { return (Comp*)p->ctx; }
@@ -479,9 +490,11 @@ static void draw_scenes(Comp* v, GrUi* ui, GrRectF r, bool header) {
     const GrBank* b = bank();
     const float pad = gr_px(ui, GR_PAD), rh = gr_px(ui, GR_ROW_H + 4.0f);
     GrFont* f = font(ui, 400, GR_LABEL_PX);
-    float y = header ? list_header(v, ui, r, r.y + gr_px(ui, 10.0f), L"SCENES", HIT_NEW_SCENE, L"New scene\nThe same size and rate as the one being edited")
+    float y = header ? list_header(v, ui, r, r.y + gr_px(ui, 10.0f), L"SCENES", 0, NULL)
                      : r.y + gr_px(ui, 4.0f);
-    v->r_scenes = (GrRectF){ r.x, y, r.w, fmaxf(0.0f, r.y + r.h - y) };
+    const float h = gr_px(ui, GR_CONTROL_H), foot = h + gr_px(ui, 16.0f), line = fmaxf(1.0f, gr_px(ui, 1.0f));
+    v->r_scenes = (GrRectF){ r.x, y, r.w, fmaxf(0.0f, r.y + r.h - foot - y) };
+    gr_hit_add(p, HIT_SCENES, v->r_scenes, GR_CURSOR_ARROW);
     v->s_scenes.view = v->r_scenes.h;
     /* Drafts (scenes being prepared) are no scenes of their own: they show in the stage, in Preparation */
     size_t listed = 0;
@@ -497,9 +510,17 @@ static void draw_scenes(Comp* v, GrUi* ui, GrRectF r, bool header) {
         if (row.y + row.h < v->r_scenes.y) continue;
         if (row.y > v->r_scenes.y + v->r_scenes.h) break;
         const uint32_t id = gr_id(KIND_SCENE, (uint32_t)i);
-        if (sc->id == v->scene) gr_canvas_rect(c, row, GR_C_SELECTED, 0.0f);
+        if (v->drag == DRAG_SCENE && v->scene_drop && v->scene_before == sc->id) gr_canvas_rect(c, (GrRectF){ row.x, row.y - line, row.w, line * 2.0f }, GR_C_ACCENT, 0.0f);
+        if (sc->id == v->scene) {
+            gr_canvas_rect(c, row, GR_C_SELECTED, 0.0f);
+            if (v->on_scenes) gr_canvas_rect(c, (GrRectF){ row.x, row.y, line * 2.0f, row.h }, GR_C_ACCENT, 0.0f);     /* the keys are for it */
+        }
         else if (p->hot == id || p->hot == gr_id(KIND_GO, (uint32_t)i)) gr_canvas_rect(c, row, GR_C_HOVER, 0.0f);
         const float base = roundf(row.y + (row.h + gr_font_cap(f)) * 0.5f);
+        if (gr_rename_is(&v->ren, GR_OBJ_SCENE, sc->id)) {
+            gr_rename_draw(&v->ren, ui, p, (GrRectF){ row.x + pad - gr_px(ui, 6.0f), row.y + gr_px(ui, 2.0f), row.w - pad * 2.0f + gr_px(ui, 12.0f), row.h - gr_px(ui, 4.0f) });
+            continue;
+        }
         /* The one on air wears a mark; the others can be sent there */
         const bool on = b && sc->id == b->program, going = b && b->running && sc->id == b->to;
         wchar_t n[16];
@@ -511,7 +532,7 @@ static void draw_scenes(Comp* v, GrUi* ui, GrRectF r, bool header) {
         const uint32_t go = gr_id(KIND_GO, (uint32_t)i);
         gr_hit_add(p, id, row, GR_CURSOR_ARROW);
         wchar_t tip[260];
-        swprintf(tip, 260, L"%ls%ls\nClick: edit it \x00B7 Double-click: see it in the Preview window \x00B7 Drag it to the Preview, or onto the stage or the layers to put it inside the scene being edited",
+        swprintf(tip, 260, L"%ls%ls\nClick: edit it \x00B7 Double-click: rename it \x00B7 Right-click: duplicate, delete and more \x00B7 Drag it along the list, to the Preview, or onto the stage to put it inside the scene being edited",
                  sc->name, on ? L" (live)" : L"");
         gr_hit_tip(p, tip);
         if (on) right -= live_pill(ui, right, mid, true) + gr_px(ui, 8.0f);
@@ -525,10 +546,26 @@ static void draw_scenes(Comp* v, GrUi* ui, GrRectF r, bool header) {
             gr_text(c, fs, right - nw, base, n, GR_C_TEXT_FAINT, 0.0f);
             right -= nw + gr_px(ui, 8.0f);
         }
-        gr_text(c, f, row.x + pad, base, sc->name, GR_C_TEXT, right - row.x - pad);        gr_hit_tip(p, tip);
+        gr_text(c, f, row.x + pad, base, sc->name, GR_C_TEXT, right - row.x - pad);
     }
+    if (v->drag == DRAG_SCENE && v->scene_drop && !v->scene_before) gr_canvas_rect(c, (GrRectF){ r.x, v->r_scenes.y + v->s_scenes.content - v->s_scenes.pos - line, r.w, line * 2.0f }, GR_C_ACCENT, 0.0f);
     gr_canvas_clip(c, o);
     gr_scroll_draw(ui, p, HIT_SCROLL_S, &v->s_scenes, v->r_scenes);
+    /* New, a copy, up, down and delete, as icons */
+    const float fy = r.y + r.h - foot + gr_px(ui, 8.0f), bw = gr_px(ui, 26.0f), step = bw + gr_px(ui, 3.0f);
+    float bx = r.x + pad;
+    const GrScene* me = live_scene(v);
+    const bool air = me && gr_scene_on_air(P, me->id);
+    gr_icon_button(ui, p, HIT_NEW_SCENE, (GrRectF){ bx, fy, bw, h }, GR_ICON_PLUS, false);
+    gr_hit_tip(p, L"New scene\nEmpty, the same size and rate as the one being edited");
+    gr_icon_button(ui, p, HIT_DUP_SCENE, (GrRectF){ bx += step, fy, bw, h }, GR_ICON_DUPLICATE, false);
+    gr_hit_tip(p, L"Duplicate (Ctrl+D)\nA new scene with all that this one has, to prepare one starting from another");
+    gr_icon_button(ui, p, HIT_SCENE_UP, (GrRectF){ bx += step, fy, bw, h }, GR_ICON_ARROW_UP, false);
+    gr_hit_tip(p, L"Up\nThis scene one place up the list (or drag it)");
+    gr_icon_button(ui, p, HIT_SCENE_DOWN, (GrRectF){ bx += step, fy, bw, h }, GR_ICON_ARROW_DOWN, false);
+    gr_hit_tip(p, L"Down\nThis scene one place down the list (or drag it)");
+    gr_icon_button(ui, p, HIT_DEL_SCENE, (GrRectF){ r.x + r.w - pad - bw, fy, bw, h }, GR_ICON_TRASH, false);
+    gr_hit_tip(p, air ? L"Delete\nThis scene is live: put another one on air first" : listed < 2 ? L"Delete\nThe only scene there is stays" : L"Delete (Del)\nThe whole scene; Ctrl+Z brings it back");
 }
 
 static const wchar_t* kind_label(GrProduction* P, const GrSource* s) {
@@ -623,6 +660,7 @@ static void draw_layers(Comp* v, GrUi* ui, GrRectF r, bool header) {
         n = all;
     }
     v->rows.count = n;
+    gr_hit_add(p, HIT_LAYERS, v->r_layers, GR_CURSOR_ARROW);
     v->s_layers.view = v->r_layers.h;
     v->s_layers.content = rh * (float)n;
     gr_scroll_clamp(&v->s_layers);
@@ -641,7 +679,7 @@ static void draw_layers(Comp* v, GrUi* ui, GrRectF r, bool header) {
         if (picked) gr_canvas_rect(c, row, l->id == v->layer ? GR_C_SELECTED : GR_C_ACCENT_SOFT, 0.0f);
         else if (p->hot == id) gr_canvas_rect(c, row, GR_C_HOVER, 0.0f);
         gr_hit_add(p, id, row, GR_CURSOR_ARROW);
-        gr_hit_tip(p, L"Select the layer (Ctrl: add or take away, Shift: a run of them)\nRight-click: its processors, and more\nDrag it up or down the list to put it elsewhere: between layers, or onto a group to go inside it");
+        gr_hit_tip(p, L"Select the layer (Ctrl: add or take away, Shift: a run of them)\nDouble-click: rename it \x00B7 Right-click: copy, processors, and more\nDrag it up or down the list to put it elsewhere: between layers, or onto a group to go inside it");
         /* Being dropped: a line where it would go, or the group it would go into */
         if ((v->drag == DRAG_ROW || v->drag == DRAG_SCENE || v->dnd == 1) && v->drop_target == l->id && v->drop_where >= 0) {
             if (v->drop_where == GR_DROP_INTO) gr_canvas_frame(c, row, GR_C_ACCENT_SOFT, 0.0f, line * 2.0f, GR_C_ACCENT);
@@ -670,6 +708,10 @@ static void draw_layers(Comp* v, GrUi* ui, GrRectF r, bool header) {
             }
             x += fold.w;
         }
+        if (gr_rename_is(&v->ren, GR_OBJ_LAYER, l->id)) {
+            gr_rename_draw(&v->ren, ui, p, (GrRectF){ x - gr_px(ui, 4.0f), row.y + gr_px(ui, 2.0f), row.x + row.w - pad - x + gr_px(ui, 8.0f), row.h - gr_px(ui, 4.0f) });
+            continue;
+        }
         GrFont* fs = font(ui, 400, 10.0f);
         const wchar_t* kind = layer_kind_label(P, l);
         const float kw = gr_font_width(fs, kind, -1);
@@ -685,7 +727,7 @@ static void draw_layers(Comp* v, GrUi* ui, GrRectF r, bool header) {
     /* Up, down, group and remove, as icons */
     const float fy = r.y + r.h - foot + gr_px(ui, 8.0f);
     const bool has = gr_layer_get(sc, v->layer, NULL) != NULL;
-    const float bw = gr_px(ui, 28.0f), gap = gr_px(ui, 4.0f);
+    const float bw = gr_px(ui, 25.0f), gap = gr_px(ui, 2.0f);
     float bx = r.x + pad;
     gr_icon_button(ui, p, HIT_UP, (GrRectF){ bx, fy, bw, h }, GR_ICON_ARROW_UP, false);
     gr_hit_tip(p, has ? L"Up\nThe selected layer one step nearer the top among those beside it (drawn over more)" : L"Up\nSelect a layer first");
@@ -698,6 +740,9 @@ static void draw_layers(Comp* v, GrUi* ui, GrRectF r, bool header) {
     bx += bw + gap;
     gr_icon_button(ui, p, HIT_FX, (GrRectF){ bx, fy, bw, h }, GR_ICON_FX, false);
     gr_hit_tip(p, has ? L"Processors\nColour, curves, blur, keys, glow and more on the selected layer, in cascade: each on what the one before gives" : L"Processors\nSelect a layer first");
+    bx += bw + gap;
+    gr_icon_button(ui, p, HIT_DUP_LAYER, (GrRectF){ bx, fy, bw, h }, GR_ICON_DUPLICATE, false);
+    gr_hit_tip(p, has ? L"Duplicate (Ctrl+D)\nA copy of the selected layers, just above them" : L"Duplicate\nSelect a layer first");
     gr_icon_button(ui, p, HIT_DEL_LAYER, (GrRectF){ r.x + r.w - pad - bw, fy, bw, h }, GR_ICON_TRASH, false);
     gr_hit_tip(p, has ? L"Remove (Delete)\nTakes the selected layers out of this scene; their sources stay for other scenes" : L"Remove\nSelect a layer first");
 }
@@ -864,7 +909,7 @@ static void draw_stage(Comp* v, GrUi* ui, GrRectF r) {
             else { const float y = roundf(st.y + g->at * v->k); gr_canvas_rect(c, (GrRectF){ view.x, y, view.w, line }, gc, 0.0f); hr = (GrRectF){ view.x, y - gr_px(ui, 3.0f), view.w, gr_px(ui, 7.0f) }; }
             gr_hit_add(p, gr_id(KIND_GUIDE, (uint32_t)i), hr, g->vertical ? GR_CURSOR_SIZEWE : GR_CURSOR_SIZENS);
             wchar_t tip[120];
-            swprintf(tip, 120, L"Guide at %.0f px\nDrag to move it; drag it back onto its ruler to remove it", g->at);
+            swprintf(tip, 120, L"Guide at %.0f px\nDrag to move it; drag it back onto its ruler, or right-click, to remove it", g->at);
             gr_hit_tip(p, tip);
         }
     /* The selection: each one's outline (turned with it), the key layer's handles (a layer of this scene: nested
@@ -947,6 +992,7 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     Comp* v = comp_of(p);
     GrCanvas* c = ui->canvas;
     gr_canvas_rect(c, body, GR_C_PANEL, 0.0f);
+    if (v->ren.on && !p->focused) gr_rename_end(&v->ren, p, true);
     float bar = gr_px(ui, BAR_DIP);
     draw_bar(v, ui, (GrRectF){ body.x, body.y, body.w, bar });
     v->r_shape = (GrRectF){ 0, 0, 0, 0 };
@@ -981,7 +1027,13 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
         static const wchar_t* const kTabs[] = { L"Stage", L"Layers", L"Scenes" };
         const float th = gr_px(ui, GR_TAB_H) + gr_px(ui, 6.0f);
         gr_tabs(ui, p, KIND_TAB, (GrRectF){ body.x + gr_px(ui, 8.0f), top + gr_px(ui, 4.0f), body.w - gr_px(ui, 16.0f), gr_px(ui, GR_TAB_H) }, kTabs, 3, v->tab);
-        const GrRectF rest = { body.x, top + th, body.w, h - th };
+        GrRectF rest = { body.x, top + th, body.w, h - th };
+        if (v->tab && P_()->error[0]) {     /* why something could not be done: the stage has its own line for it */
+            const float eh = gr_px(ui, 22.0f);
+            GrFont* f = font(ui, 400, 11.0f);
+            rest.h -= eh;
+            gr_text(c, f, rest.x + gr_px(ui, GR_PAD), roundf(rest.y + rest.h + (eh + gr_font_cap(f)) * 0.5f), P_()->error, GR_C_WARN, rest.w - gr_px(ui, GR_PAD) * 2.0f);
+        }
         if (v->tab) { v->r_stage = (GrRectF){ 0, 0, 0, 0 }; gr_pictures_hide(GR_VIEW_COMPOSER); }
         if (v->tab == 1) draw_layers(v, ui, rest, false);
         else if (v->tab == 2) draw_scenes(v, ui, rest, false);
@@ -1200,19 +1252,196 @@ static GrLayer* proc_layer(Comp* v) {
     return l && v->proc_at < gr_proc_count(l) ? l : NULL;
 }
 
+/* ---- Scenes and layers: copied, pasted, named, deleted ---- */
+
+static void pick_scene(Comp* v, GrObjId id) {
+    v->scene = id;
+    select_layer(v, 0);
+    v->on_scenes = true;
+    gr_select_object(GR_OBJ_SCENE, id, 0);
+    gr_panel_damage_all(&v->panel);
+}
+
+/* The listed scene beside another, in the list's order (0: none) */
+static GrObjId scene_beside(GrObjId id, bool up) {
+    const GrProduction* P = P_();
+    GrObjId last = 0;
+    bool seen = false;
+    for (size_t i = 0; i < P->scenes.count; ++i) {
+        const GrScene* sc = &P->scenes.items[i];
+        if (!gr_scene_listed(sc)) continue;
+        if (sc->id == id) { if (up) return last; seen = true; }
+        else if (seen) return sc->id;
+        last = sc->id;
+    }
+    return 0;
+}
+
+static void new_scene(Comp* v) {
+    GrProduction* P = P_();
+    const GrScene* from = live_scene(v);
+    wchar_t name[64];
+    for (int n = 1;; ++n) { swprintf(name, 64, L"Scene %d", n); if (!gr_scene_find(P, name)) break; }
+    GrScene* ns = gr_scene_add(P, name, from ? from->w : 1920, from ? from->h : 1080, from ? from->fps : (GrRate){ 60, 1 });
+    if (ns) pick_scene(v, ns->id);
+}
+
+static void copy_scene(Comp* v, GrObjId id) {
+    const GrScene* d = gr_scene_dup(P_(), id);
+    if (d) pick_scene(v, d->id);
+}
+
+static void delete_scene(Comp* v) {
+    GrProduction* P = P_();
+    const GrScene* sc = live_scene(v);
+    if (!sc) return;
+    const GrObjId id = sc->id, up = scene_beside(id, true), down = scene_beside(id, false), draft = gr_scene_draft(P, id, false) ? gr_scene_draft(P, id, false)->id : 0;
+    if (!up && !down) { swprintf(P->error, 160, L"The only scene there is stays: make another one first"); return; }
+    if (gr_scene_on_air(P, id)) { swprintf(P->error, 160, L"\x201C%.60ls\x201D is live: put another scene on air first, then delete it", sc->name); return; }
+    GrAnimator* an = gr_studio_animator();
+    if (an->on && (an->scene == id || an->scene == draft)) gr_animate_stop(an, P);
+    if (v->clip_scene == id) v->clip_scene = 0;
+    gr_scene_remove(P, id);
+    pick_scene(v, down ? down : up);
+}
+
+static void shift_scene(Comp* v, bool up) {
+    const GrScene* sc = live_scene(v);
+    if (!sc) return;
+    const GrObjId other = scene_beside(sc->id, up);
+    if (!other) return;
+    /* down: before the one after that one */
+    gr_scene_place(P_(), sc->id, up ? other : scene_beside(other, false));
+    v->on_scenes = true;
+    gr_panel_damage_all(&v->panel);
+}
+
+static void rename_it(Comp* v) {
+    const GrScene* sc = scene_of(v);
+    if (!sc) return;
+    if (v->on_scenes || !v->layer) gr_rename_start(&v->ren, &v->panel, HIT_RENAME, GR_OBJ_SCENE, v->scene, 0);
+    else {
+        if (v->tab == 0) v->tab = 1;        /* where its name is, when the panel is narrow */
+        v->side_tab = 0;
+        gr_rename_start(&v->ren, &v->panel, HIT_RENAME, GR_OBJ_LAYER, v->layer, sc->id);
+    }
+}
+
+static bool copy_layers(Comp* v) {
+    GrScene* sc = scene_of(v);
+    if (!sc || !v->nsel || !gr_layers_copy(sc, v->sel, (size_t)v->nsel, &v->clip)) return false;
+    v->clip_scene = 0;
+    return true;
+}
+
+static void paste_layers(Comp* v, const GrLayerClip* clip) {
+    GrScene* sc = scene_of(v);
+    if (!sc) return;
+    const size_t n = gr_layers_paste(P_(), sc, clip, v->layer, v->sel, SEL_MAX);
+    if (!n) return;                         /* the production says why */
+    v->nsel = (int)GR_MIN(n, (size_t)SEL_MAX);
+    v->layer = v->sel[v->nsel - 1];
+    v->on_scenes = false;
+    sel_tell(v);
+}
+
+static void paste(Comp* v) {
+    if (v->clip_scene) { if (gr_scene_get(P_(), v->clip_scene)) copy_scene(v, v->clip_scene); else v->clip_scene = 0; }
+    else if (v->clip.layers.count) paste_layers(v, &v->clip);
+    else swprintf(P_()->error, 160, L"Nothing has been copied yet");
+}
+static bool can_paste(const Comp* v) { return v->clip_scene || v->clip.layers.count; }
+
+static void duplicate_layers(Comp* v) {
+    GrScene* sc = scene_of(v);
+    GrLayerClip clip = { 0 };
+    if (sc && v->nsel && gr_layers_copy(sc, v->sel, (size_t)v->nsel, &clip)) paste_layers(v, &clip);
+    gr_layerclip_free(&clip);
+}
+
+static void select_all(Comp* v) {
+    GrScene* sc = scene_of(v);
+    if (!sc) return;
+    v->nsel = 0;
+    for (size_t i = sc->layers.count; i-- > 0 && v->nsel < SEL_MAX;) if (!sc->layers.items[i].parent) v->sel[v->nsel++] = sc->layers.items[i].id;
+    v->layer = v->nsel ? v->sel[0] : 0;
+    v->on_scenes = false;
+    sel_tell(v);
+}
+
+/* ---- Their menus ---- */
+
+static GrPopItem* item(GrPopup* m, const wchar_t* label, int cmd, bool enabled, GrIconId icon, const wchar_t* keys, const wchar_t* tip) {
+    GrPopItem* it = gr_popup_add(m, label, cmd, enabled);
+    if (!it) return NULL;
+    it->icon = icon;
+    if (keys) wcsncpy(it->detail, keys, 47);
+    if (tip) wcsncpy(it->tip, tip, 199);
+    return it;
+}
+
+static void open_scene_menu(Comp* v, GrRectF anchor) {
+    const GrScene* sc = live_scene(v);
+    if (!sc) return;
+    const bool air = gr_scene_on_air(P_(), sc->id), up = scene_beside(sc->id, true) != 0, down = scene_beside(sc->id, false) != 0;
+    GrPopup* m = &v->pop;
+    gr_popup_open(m, KIND_POP, anchor, POP_SCENE);
+    item(m, L"Go live", CMD_S_GO, !(bank() && bank()->program == sc->id && !bank()->running), GR_ICON_COUNT, NULL, L"Go live\nPuts this scene on air, with the transition chosen above");
+    item(m, L"See it in the Preview", CMD_S_SEE, true, GR_ICON_EYE, NULL, L"See it in the Preview\nIn the Preview window, without putting it on air");
+    gr_popup_heading(m, L"SCENE");
+    item(m, L"Rename", CMD_S_RENAME, true, GR_ICON_PENCIL, L"F2", L"Rename\nThe tasks that name it follow");
+    item(m, L"Duplicate", CMD_S_COPY, true, GR_ICON_DUPLICATE, L"Ctrl+D", L"Duplicate\nA new scene with all that this one has, to prepare one starting from another");
+    item(m, L"Copy", CMD_S_CLIP, true, GR_ICON_COUNT, L"Ctrl+C", NULL);
+    item(m, v->clip_scene ? L"Paste the scene" : L"Paste into it", CMD_S_PASTE, can_paste(v), GR_ICON_COUNT, L"Ctrl+V", v->clip_scene ? L"Paste\nA copy of the scene copied" : L"Paste\nThe layers copied, into this scene");
+    item(m, L"Up", CMD_S_UP, up, GR_ICON_ARROW_UP, NULL, NULL);
+    item(m, L"Down", CMD_S_DOWN, down, GR_ICON_ARROW_DOWN, NULL, NULL);
+    item(m, L"New scene", CMD_S_NEW, true, GR_ICON_PLUS, NULL, NULL);
+    item(m, L"Delete", CMD_S_GONE, !air && (up || down), GR_ICON_TRASH, L"Del",
+         air ? L"Delete\nIt is live: put another scene on air first" : up || down ? L"Delete\nThe whole scene; Ctrl+Z brings it back" : L"Delete\nThe only scene there is stays");
+}
+
+/* The right button where there is nothing: in the list of scenes, or in a scene */
+static void open_empty_menu(Comp* v, GrRectF anchor, bool scenes) {
+    GrPopup* m = &v->pop;
+    gr_popup_open(m, KIND_POP, anchor, POP_EMPTY);
+    if (scenes) {
+        item(m, L"New scene", CMD_S_NEW, true, GR_ICON_PLUS, NULL, NULL);
+        item(m, L"Paste", CMD_S_PASTE, v->clip_scene != 0, GR_ICON_COUNT, L"Ctrl+V", L"Paste\nA copy of the scene copied");
+        return;
+    }
+    const GrScene* sc = scene_of(v);
+    item(m, L"Add to scene\x2026", CMD_L_ADD, sc != NULL, GR_ICON_PLUS, NULL, NULL);
+    item(m, L"Paste", CMD_L_PASTE, sc && can_paste(v), GR_ICON_COUNT, L"Ctrl+V", NULL);
+    item(m, L"Select all", CMD_L_ALL, sc && sc->layers.count, GR_ICON_COUNT, L"Ctrl+A", NULL);
+}
+
+static void open_guide_menu(Comp* v, GrRectF anchor, int guide) {
+    v->guide_at = guide;
+    gr_popup_open(&v->pop, KIND_POP, anchor, POP_GUIDE);
+    item(&v->pop, L"Remove this guide", CMD_G_GONE, true, GR_ICON_TRASH, NULL, NULL);
+    gr_popup_add(&v->pop, L"Clear guides", CMD_CLEAR_GUIDES, true);
+}
+
 static void open_layer_menu(Comp* v, GrRectF anchor) {
     GrScene* sc = scene_of(v);
     const GrLayer* l = sc ? gr_layer_get(sc, v->layer, NULL) : NULL;
     if (!l) { swprintf(P_()->error, 160, L"Select a layer first"); return; }
     GrPopup* m = &v->pop;
     gr_popup_open(m, KIND_POP, anchor, POP_LAYER);
-    GrPopItem* it = gr_popup_add(m, L"Processors\x2026", CMD_L_PROCS, true);
-    if (it) { it->icon = GR_ICON_FX; wcscpy(it->tip, L"Processors\nColour, curves, blur, keys, glow and the rest: tick the ones this layer goes through, and set them"); }
-    gr_popup_heading(m, L"LAYER");
-    gr_popup_add(m, l->visible ? L"Hide" : L"Show", CMD_L_VISIBLE, true);
-    gr_popup_add(m, l->locked ? L"Unlock" : L"Lock", CMD_L_LOCK, true);
-    gr_popup_add(m, L"Duplicate", CMD_L_COPY, true);
-    gr_popup_add(m, L"Remove", CMD_L_GONE, true);
+    item(m, L"Processors\x2026", CMD_L_PROCS, true, GR_ICON_FX, NULL, L"Processors\nColour, curves, blur, keys, glow and the rest: tick the ones this layer goes through, and set them");
+    gr_popup_heading(m, v->nsel > 1 ? L"LAYERS" : L"LAYER");
+    item(m, L"Rename", CMD_L_RENAME, v->nsel == 1, GR_ICON_PENCIL, L"F2", L"Rename\nThe tasks that name it follow");
+    item(m, L"Duplicate", CMD_L_COPY, true, GR_ICON_DUPLICATE, L"Ctrl+D", NULL);
+    item(m, L"Cut", CMD_L_CUT, true, GR_ICON_COUNT, L"Ctrl+X", NULL);
+    item(m, L"Copy", CMD_L_CLIP, true, GR_ICON_COUNT, L"Ctrl+C", L"Copy\nTo paste in this scene or in another");
+    item(m, L"Paste", CMD_L_PASTE, can_paste(v), GR_ICON_COUNT, L"Ctrl+V", NULL);
+    item(m, l->visible ? L"Hide" : L"Show", CMD_L_VISIBLE, true, l->visible ? GR_ICON_EYE_OFF : GR_ICON_EYE, NULL, NULL);
+    item(m, l->locked ? L"Unlock" : L"Lock", CMD_L_LOCK, true, l->locked ? GR_ICON_UNLOCK : GR_ICON_LOCK, NULL, NULL);
+    item(m, L"Up", CMD_L_UP, v->nsel == 1, GR_ICON_ARROW_UP, NULL, L"Up\nOne step nearer the top (drawn over more)");
+    item(m, L"Down", CMD_L_DOWN, v->nsel == 1, GR_ICON_ARROW_DOWN, NULL, NULL);
+    if (v->nsel == 1 && l->kind == GR_LK_GROUP) item(m, L"Take the group apart", CMD_L_APART, true, GR_ICON_GROUP, L"Ctrl+Shift+G", NULL);
+    else item(m, L"Group", CMD_L_GROUP, true, GR_ICON_GROUP, L"Ctrl+G", NULL);
+    item(m, L"Delete", CMD_L_GONE, true, GR_ICON_TRASH, L"Del", L"Delete\nOut of this scene; what it shows stays for other scenes. Ctrl+Z brings it back");
 }
 
 static void open_proc_menu(Comp* v, GrRectF anchor) {
@@ -1270,7 +1499,26 @@ static bool run_layer_cmd(Comp* v, int cmd) {
                 if (vis) record_layer(v, l->visible ? GR_ACT_SHOW : GR_ACT_HIDE, "", L"");
             }
             return true;
-        case CMD_L_COPY: if (l) { const GrLayer* d = gr_layer_duplicate(P, sc, l->id); if (d) select_layer(v, d->id); } return true;
+        case CMD_L_COPY: duplicate_layers(v); return true;
+        case CMD_L_RENAME: v->on_scenes = false; rename_it(v); return true;
+        case CMD_L_CLIP: copy_layers(v); return true;
+        case CMD_L_CUT: if (copy_layers(v)) remove_selected(v, sc); return true;
+        case CMD_L_PASTE: case CMD_S_PASTE: paste(v); return true;
+        case CMD_L_GROUP: case CMD_L_APART: if (sc) group_selected(v, sc, cmd == CMD_L_APART); return true;
+        case CMD_L_UP: case CMD_L_DOWN: if (sc) step_layer(v, sc, cmd == CMD_L_UP); return true;
+        case CMD_L_ALL: select_all(v); return true;
+        case CMD_L_ADD: open_add(v, v->pop.anchor); return true;
+        case CMD_S_GO: go_live(v, v->scene); return true;
+        case CMD_S_SEE: show_scene(edited_id(v)); return true;
+        case CMD_S_RENAME: v->on_scenes = true; rename_it(v); return true;
+        case CMD_S_COPY: copy_scene(v, v->scene); return true;
+        case CMD_S_CLIP: v->clip_scene = v->scene; return true;
+        case CMD_S_UP: case CMD_S_DOWN: shift_scene(v, cmd == CMD_S_UP); return true;
+        case CMD_S_NEW: new_scene(v); return true;
+        case CMD_S_GONE: delete_scene(v); return true;
+        case CMD_G_GONE:
+            if (sc && v->guide_at < (int)sc->guides.count) { gr_vec_remove(&sc->guides, (size_t)v->guide_at); gr_prod_touch(P, GR_OBJ_SCENE, sc->id); }
+            return true;
         case CMD_L_GONE: if (sc) remove_selected(v, sc); return true;
         case CMD_P_OPEN: if (sc && proc_layer(v)) gr_proc_panel_show(sc->id, v->proc_layer, v->proc_at); return true;
         case CMD_P_ON: proc_on(v); return true;
@@ -1357,16 +1605,21 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
     const int cmd = gr_popup_press(&v->pop, id, &mine);
     if (mine) { if (cmd >= 0) run_cmd(v, cmd); gr_panel_damage_all(p); return; }
     P->error[0] = 0;
+    if (gr_rename_press(&v->ren, p, id, x, clicks, shift)) return;
+    sc = scene_of(v);                       /* a name given may have moved things */
     v->px = x; v->py = y;
     const uint32_t kind = gr_id_kind(id), idx = gr_id_index(id);
+    /* What the keys are for from here on */
+    if (kind == KIND_SCENE || id == HIT_SCENES || (id >= HIT_DUP_SCENE && id <= HIT_SCENE_DOWN)) v->on_scenes = true;
+    else if (kind == KIND_LAYER || kind == KIND_HANDLE || kind == KIND_PROC || id == HIT_STAGE || id == HIT_LAYERS) v->on_scenes = false;
+    if (id == HIT_LAYERS && !ctrl && !shift) { select_layer(v, 0); gr_select_object(GR_OBJ_SCENE, v->scene, 0); }
+    if (id == HIT_SCENES || id == HIT_LAYERS) { gr_panel_damage_all(p); return; }
     if (kind == KIND_TAB) { v->tab = (int)idx; gr_panel_damage_all(p); return; }
     if (kind == KIND_SIDETAB) { v->side_tab = (int)idx; gr_panel_damage_all(p); return; }
     if (kind == KIND_SCENE && idx < P->scenes.count) {
-        if (clicks == 2 && b) {     /* to the Preview window */
+        if (clicks == 2) {
             v->scene = P->scenes.items[idx].id;
-            show_scene(edited_id(v));
-            gr_bank_preview(P, b, P->scenes.items[idx].id);
-            if (gr_studio_recording()) gr_studio_record(GR_ACT_PREVIEW, P->scenes.items[idx].name, "", L"");
+            rename_it(v);
         } else {
             v->drag_scene = P->scenes.items[idx].id;     /* dragged far enough, it may be dropped on the stage as a nested scene */
         }
@@ -1392,6 +1645,7 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
     if (kind == KIND_LAYER && sc && idx < sc->layers.count) {
         const GrObjId lid = sc->layers.items[idx].id;
         if (ctrl) { sel_toggle(v, lid); return; }
+        if (clicks == 2 && !shift) { select_layer(v, lid); rename_it(v); return; }
         if (shift && v->layer) {
             /* a run of rows, from the key layer's to this one */
             int a = -1, b = -1;
@@ -1588,6 +1842,7 @@ static bool drop(GrPanel* p, const GrDragItem* it, int phase, float x, float y) 
 static void drag(GrPanel* p, uint32_t id, float x, float y) {
     Comp* v = comp_of(p);
     GrProduction* P = P_();
+    if (gr_rename_drag(&v->ren, p, id, x)) return;
     if (gr_id_kind(id) == KIND_SCENE && v->drag_scene && fabsf(y - v->py) + fabsf(x - v->px) > gr_px(&p->ui, 6.0f)) {
         if (v->drag != DRAG_SCENE) {        /* and to other panels: the Preview shows it */
             const GrScene* ds = gr_scene_get(P, v->drag_scene);
@@ -1599,7 +1854,7 @@ static void drag(GrPanel* p, uint32_t id, float x, float y) {
             gr_dnd_begin(p, &it);
         }
         v->drag = DRAG_SCENE;
-        if (v->tab == 2) v->tab = 0;
+        if (v->tab == 2 && y < v->r_scenes.y) v->tab = 0;       /* narrow: up out of the list, to the stage */
         gr_panel_damage_all(p);
     }
     if (gr_id_kind(id) == KIND_LAYER && v->row_layer && v->drag == DRAG_NONE && fabsf(y - v->py) + fabsf(x - v->px) > gr_px(&p->ui, 5.0f)) {
@@ -1641,6 +1896,18 @@ static void drag(GrPanel* p, uint32_t id, float x, float y) {
         }
         case DRAG_SCENE:                    /* over the list of layers: where it would go in it */
             if (gr_rectf_has(v->r_layers, x, y)) row_target(v, y, 0); else { v->drop_where = -1; v->drop_target = 0; }
+            /* along its own list: before which one */
+            v->scene_drop = gr_rectf_has(v->r_scenes, x, y);
+            v->scene_before = 0;
+            if (v->scene_drop) {
+                float top = v->r_scenes.y - v->s_scenes.pos;
+                const float rh = gr_px(&p->ui, GR_ROW_H + 4.0f);
+                for (size_t i = 0; i < P->scenes.count && !v->scene_before; ++i) {
+                    if (!gr_scene_listed(&P->scenes.items[i])) continue;
+                    if (y < top + rh * 0.5f) v->scene_before = P->scenes.items[i].id;
+                    top += rh;
+                }
+            }
             gr_panel_damage_all(p);
             return;
         case DRAG_ROW: row_target(v, y, v->row_layer); gr_panel_damage_all(p); return;
@@ -1750,7 +2017,10 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
         return;
     }
     if (was == DRAG_SCENE) {
-        if (sc && gr_rectf_has(v->r_layers, x, y)) {
+        if (v->scene_drop && gr_rectf_has(v->r_scenes, x, y)) {
+            if (v->scene_before != dropped) gr_scene_place(P, dropped, v->scene_before);
+        }
+        else if (sc && gr_rectf_has(v->r_layers, x, y)) {
             const GrObjId nl = gr_compose_nest(P, sc->id, dropped, -1.0f, 0.0f);
             to_target(v, nl);
             added(v, nl);
@@ -1773,11 +2043,7 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
     if (elsewhere) { v->drop_where = -1; v->drop_target = 0; gr_panel_damage_all(p); return; }
     if (dropped && gr_id_kind(id) == KIND_SCENE && inside) {
         /* A click on a scene, not a drag: it is the one edited */
-        v->scene = dropped;
-        v->layer = 0;
-        if (v->tab == 2) v->tab = 0;
-        gr_select_object(GR_OBJ_SCENE, dropped, 0);
-        gr_panel_damage_all(p);
+        pick_scene(v, dropped);
         return;
     }
     if (was == DRAG_MOVE || was == DRAG_SIZE) {
@@ -1794,7 +2060,6 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
     if (was == DRAG_DUR || was == DRAG_SHAPE) return;
     if (!inside) return;
     if (gr_id_kind(id) == KIND_GO) { const uint32_t gi = gr_id_index(id); if (gi < P->scenes.count) go_live(v, P->scenes.items[gi].id); gr_panel_damage_all(p); return; }
-    wchar_t name[64];
     switch (id) {
         case HIT_GO: run_cmd(v, CMD_AUTO); break;
         case HIT_SHAPE: run_cmd(v, CMD_SHAPE); break;
@@ -1806,14 +2071,11 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
         case HIT_LAYOUT: if (sc) { open_layout(v, gr_hit_rect(p, HIT_LAYOUT)); gr_panel_damage_all(p); } break;
         case HIT_GUIDES: if (sc) { open_guides(v, gr_hit_rect(p, HIT_GUIDES)); gr_panel_damage_all(p); } break;
         case HIT_SAFE: v->show_safe = !v->show_safe; gr_panel_damage_all(p); break;
-        case HIT_NEW_SCENE: {
-            for (int n = 1;; ++n) { swprintf(name, 64, L"Scene %d", n); if (!gr_scene_find(P, name)) break; }
-            const GrScene* from = sc;
-            GrScene* ns = gr_scene_add(P, name, from ? from->w : 1920, from ? from->h : 1080, from ? from->fps : (GrRate){ 60, 1 });
-            if (ns) { v->scene = ns->id; v->layer = 0; gr_select_object(GR_OBJ_SCENE, ns->id, 0); }
-            gr_panel_damage_all(p);
-            break;
-        }
+        case HIT_NEW_SCENE: new_scene(v); break;
+        case HIT_DUP_SCENE: copy_scene(v, v->scene); break;
+        case HIT_DEL_SCENE: delete_scene(v); gr_panel_damage_all(p); break;
+        case HIT_SCENE_UP: case HIT_SCENE_DOWN: shift_scene(v, id == HIT_SCENE_UP); break;
+        case HIT_DUP_LAYER: if (v->layer) duplicate_layers(v); else swprintf(P->error, 160, L"Select a layer first"); gr_panel_damage_all(p); break;
         case HIT_FX: run_cmd(v, CMD_L_PROCS); break;
         case HIT_UP: case HIT_DOWN: if (sc) step_layer(v, sc, id == HIT_UP); break;
         case HIT_DEL_LAYER: if (sc) remove_selected(v, sc); break;
@@ -1837,17 +2099,27 @@ static void context(GrPanel* p, uint32_t id, float x, float y) {
     const uint32_t kind = gr_id_kind(id), idx = gr_id_index(id);
     const GrRectF at = { x, y, 1.0f, 1.0f };
     gr_popup_close(&v->pop);
-    if (kind == KIND_PROC || kind == KIND_PROC_EYE || kind == KIND_PROC_BIN) {
+    gr_rename_end(&v->ren, p, true);
+    P_()->error[0] = 0;
+    sc = scene_of(v);
+    if ((kind == KIND_SCENE || kind == KIND_GO) && idx < P_()->scenes.count) { pick_scene(v, P_()->scenes.items[idx].id); open_scene_menu(v, at); }
+    else if (id == HIT_SCENES) open_empty_menu(v, at, true);
+    else if (id == HIT_LAYERS) { v->on_scenes = false; open_empty_menu(v, at, false); }
+    else if (kind == KIND_GUIDE && sc && idx < sc->guides.count) open_guide_menu(v, at, (int)idx);
+    else if (kind == KIND_PROC || kind == KIND_PROC_EYE || kind == KIND_PROC_BIN) {
         if (sc && (idx >> 4) < sc->layers.count) { v->proc_layer = sc->layers.items[idx >> 4].id; v->proc_at = (int)(idx & 15); open_proc_menu(v, at); }
     } else if ((kind == KIND_LAYER || kind == KIND_EYE || kind == KIND_LOCK || kind == KIND_FOLD) && sc && idx < sc->layers.count) {
         const GrObjId lid = sc->layers.items[idx].id;
         if (!sel_has(v, lid)) select_layer(v, lid); else { v->layer = lid; sel_tell(v); }
+        v->on_scenes = false;
         open_layer_menu(v, at);
     } else if ((id == HIT_STAGE || kind == KIND_HANDLE) && sc && v->k > 0.0f) {
         gr_scene_plan(P_(), sc->id, &v->plan);
         const GrObjId leaf = gr_arrange_pick(&v->plan, to_cx(v, x), to_cy(v, y), 3.0f * p->ui.scale / fmaxf(v->k, 1e-6f));
         const GrObjId hit = leaf ? gr_arrange_top(sc, leaf) : 0;
-        if (hit) {
+        v->on_scenes = false;
+        if (!hit) open_empty_menu(v, at, false);
+        else {
             if (sel_has(v, leaf)) v->layer = leaf;
             else if (!sel_has(v, hit)) select_layer(v, hit);
             open_layer_menu(v, at);
@@ -1868,8 +2140,25 @@ static bool wheel(GrPanel* p, float x, float y, float dy) {
 static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
     Comp* v = comp_of(p);
     if (gr_popup_key(&v->pop, vk)) { gr_panel_damage_all(p); return true; }
+    if (gr_rename_key(&v->ren, p, vk, ctrl, shift)) return true;
     GrProduction* P = P_();
     GrScene* sc = scene_of(v);
+    if (vk == VK_DELETE || vk == VK_F2 || (ctrl && !shift && wcschr(L"CXVD", (wchar_t)vk))) { P->error[0] = 0; gr_panel_damage_all(p); }
+    if (v->on_scenes && sc) {               /* on the list of scenes */
+        switch (vk) {
+            case VK_DELETE: delete_scene(v); return true;
+            case VK_UP: case VK_DOWN: {
+                const GrObjId to = scene_beside(v->scene, vk == VK_UP);
+                if (to && ctrl) shift_scene(v, vk == VK_UP);
+                else if (to) pick_scene(v, to);
+                return true;
+            }
+            case 'C': if (ctrl && !shift) { v->clip_scene = v->scene; return true; } break;
+            case 'X': if (ctrl && !shift) return true; break;     /* a scene is copied, or deleted */
+            case 'D': if (ctrl) { copy_scene(v, v->scene); return true; } break;
+            default: break;
+        }
+    }
     GrLayer* l = gr_layer_get(sc, v->layer, NULL);
     switch (vk) {
         case VK_RETURN: run_cmd(v, CMD_CUT); return true;
@@ -1879,23 +2168,20 @@ static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
             if (sc) remove_selected(v, sc);
             return true;
         case 'G': if (ctrl && sc) { group_selected(v, sc, shift); return true; } return false;
-        case 'A': if (ctrl && sc) {
-                v->nsel = 0;
-                for (size_t i = sc->layers.count; i-- > 0 && v->nsel < SEL_MAX;) if (!sc->layers.items[i].parent) v->sel[v->nsel++] = sc->layers.items[i].id;
-                v->layer = v->nsel ? v->sel[0] : 0;
-                sel_tell(v);
-                return true;
-            }
-            return false;
+        case 'A': if (ctrl && !shift) { select_all(v); return true; } return false;
+        case VK_F2: rename_it(v); return true;
+        case 'C': if (ctrl && !shift) { copy_layers(v); return true; } return false;
+        case 'X': if (ctrl && !shift) { if (copy_layers(v)) remove_selected(v, sc); return true; } return false;
         case VK_ESCAPE: if (v->tool != TOOL_SELECT) v->tool = TOOL_SELECT; else select_layer(v, 0); gr_panel_damage_all(p); return true;
         case 'V': case 'R': case 'E': case 'P': case 'S': case 'T': {
+            if (ctrl && vk == 'V' && !shift) { paste(v); return true; }
             if (ctrl) return false;
             static const UINT kKeys[TOOLS] = { 'V', 'R', 'E', 'P', 'S', 'T' };
             for (int t = 0; t < TOOLS; ++t) if (kKeys[t] == vk) v->tool = t;
             gr_panel_damage_all(p);
             return true;
         }
-        case 'D': if (ctrl && sc) { GrScene* d = gr_scene_dup(P, sc->id); if (d) { v->scene = d->id; v->layer = 0; } gr_panel_damage_all(p); return true; } return false;
+        case 'D': if (ctrl) { if (v->nsel) duplicate_layers(v); else copy_scene(v, v->scene); return true; } return false;
         case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN: {
             if (!l || !sc) return false;
             /* the whole selection, by canvas pixels (each in its own space) */
@@ -1917,6 +2203,8 @@ static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
     }
 }
 
+static bool chr(GrPanel* p, wchar_t c) { return gr_rename_chr(&comp_of(p)->ren, p, c); }
+
 static void on_studio(void* ctx, const GrEvent* e) { (void)e; gr_panel_damage_all(&((Comp*)ctx)->panel); }
 
 static void on_pics(void* ctx, const GrEvent* e) {
@@ -1936,6 +2224,7 @@ static void on_sel(void* ctx, const GrEvent* e) {
     /* Selected elsewhere (a layer from a task's target, a scene): follow it */
     const GrSelection s = gr_selection();
     if (s.kind == GR_SEL_OBJECT && s.obj_type == GR_OBJ_LAYER && s.scene && s.obj != v->layer) {
+        v->on_scenes = false;
         /* a draft's layer: that scene, in Preparation */
         const GrScene* sc = gr_scene_get(P_(), s.scene);
         v->prep = sc && sc->draft_of;
@@ -1943,6 +2232,11 @@ static void on_sel(void* ctx, const GrEvent* e) {
         v->layer = s.obj;
         v->nsel = 1;
         v->sel[0] = s.obj;
+    }
+    if (s.kind == GR_SEL_OBJECT && s.obj_type == GR_OBJ_SCENE && s.obj) {
+        const GrScene* sc = gr_scene_get(P_(), s.obj);
+        const GrObjId id = sc && sc->draft_of ? sc->draft_of : s.obj;
+        if (sc && id != v->scene) { v->scene = id; v->layer = 0; v->nsel = 0; }
     }
     gr_panel_damage_all(&v->panel);
 }
@@ -1969,6 +2263,7 @@ GrPanel* gr_composer_panel_create(void) {
     p->context = context;
     p->wheel = wheel;
     p->key = key;
+    p->chr = chr;
     return p;
 }
 
@@ -1981,6 +2276,7 @@ void gr_composer_panel_destroy(GrPanel* p) {
     gr_pictures_hide(GR_VIEW_COMPOSER);
     gr_drawlist_free(&v->scratch);
     gr_popup_free(&v->pop);
+    gr_layerclip_free(&v->clip);
     gr_panel_free(p);
     free(v);
 }

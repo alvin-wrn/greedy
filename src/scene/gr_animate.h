@@ -22,6 +22,8 @@ typedef struct GrAnimator {
 
 bool gr_animate_start(GrAnimator* a, GrProduction* P, GrObjId task, GrObjId scene, float at_ms);
 void gr_animate_stop(GrAnimator* a, GrProduction* P);
+/* What it has posed put back as it was, and posed again at the next call: to keep the production as it is */
+void gr_animate_lift(GrAnimator* a, GrProduction* P);
 void gr_animate_seek(GrAnimator* a, GrProduction* P, float ms);     /* the scene as it is at that moment */
 void gr_animate_play(GrAnimator* a, GrProduction* P, GrTime now);   /* from the cursor; again: stops there */
 /* Plays, and turns what was changed into points. True: something moved */

@@ -7,7 +7,11 @@
 #include "base/gr_settings.h"
 #include "media/gr_mtree.h"
 #include "io/gr_devices.h"
+#include "scene/gr_compose.h"
+#include "scene/gr_studio.h"
 #include "ui/gr_controls.h"
+#include "ui/gr_popup.h"
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <math.h>
 #include <stdio.h>
@@ -16,7 +20,8 @@
 #include <wchar.h>
 
 enum { HIT_SEARCH = 1, HIT_FILTERS, HIT_REFRESH, HIT_SCROLL, HIT_HIDDEN, HIT_MORE, HIT_CLEAR, HIT_ADD, HIT_RANGE = 16 };
-enum { KIND_TYPE = 1, KIND_EXT, KIND_ROW };
+enum { KIND_TYPE = 1, KIND_EXT, KIND_ROW, KIND_POP };
+enum { CMD_PREVIEW, CMD_ADD, CMD_OPEN, CMD_SHOW, CMD_RELOAD, CMD_REMOVE, CMD_FOLDER };
 
 #define EXT_SHOWN    12                      /* extension chips before "more" */
 #define SIZE_DECADES 8.0                     /* the size scale: 1 KB .. 100 GB */
@@ -43,6 +48,7 @@ typedef struct View {
     uint32_t       sel;
     GrScroll       scroll;
     float          px, py;                   /* the press */
+    GrPopup        pop;
     GrRectF        r_search, r_range, list;
     float          row_h;
 } View;
@@ -398,6 +404,7 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     y += line;
     v->list = (GrRectF){ body.x, y, body.w, fmaxf(0.0f, body.y + body.h - y) };
     draw_rows(v, ui);
+    gr_popup_draw(&v->pop, ui, p, body);
 }
 
 /* ---- Folders the user adds ---------------------------------------------------------------------- */
@@ -488,9 +495,106 @@ static void toggle(View* v, uint32_t node) {
     if (n && (n->flags & GR_MT_DIR)) gr_mt_expand(v->tree, node, !(n->flags & GR_MT_EXPANDED));
 }
 
+/* What can be done with the selected file or folder */
+static void preview(View* v) {
+    GrPreviewSource s;
+    wchar_t path[MAX_PATH];
+    if (gr_mt_path(v->tree, v->sel, path, MAX_PATH) > 0 && gr_preview_of_file(path, &s)) gr_preview_show(&s);
+}
+
+static void remove_folder(View* v) {             /* it leaves the list (nothing on disk is touched) */
+    const GrMtNode* n = gr_mt_node(v->tree, v->sel);
+    if (!n || !(n->flags & GR_MT_ROOT) || n->type != GR_MT_FOLDER) return;
+    gr_mt_remove_root(v->tree, v->sel);
+    save_roots(v);
+}
+
+static void reload(View* v) {
+    const GrMtNode* n = gr_mt_node(v->tree, v->sel);
+    if (n && !(n->flags & GR_MT_DEAD)) gr_mt_reload(v->tree, (n->flags & GR_MT_DIR) ? v->sel : n->parent);
+    gr_mt_sync_drives(v->tree);
+}
+
+static void open_menu(View* v, GrRectF at, bool row) {
+    const GrMtNode* n = row ? gr_mt_node(v->tree, v->sel) : NULL;
+    gr_popup_open(&v->pop, KIND_POP, at, 0);
+    GrPopItem* it;
+    if (n && !(n->flags & GR_MT_DIR)) {
+        const bool media = n->type == GR_MT_IMAGE || n->type == GR_MT_VIDEO || n->type == GR_MT_AUDIO;
+        it = gr_popup_add(&v->pop, L"Preview", CMD_PREVIEW, media);
+        if (it) { it->icon = GR_ICON_EYE; wcscpy(it->detail, L"Enter"); }
+        const GrScene* sc = gr_scene_get(gr_studio(), gr_studio_edited());
+        const GrScene* live = sc && sc->draft_of ? gr_scene_get(gr_studio(), sc->draft_of) : sc;
+        it = gr_popup_add(&v->pop, L"Add to the scene", CMD_ADD, media && sc);
+        if (it) { it->icon = GR_ICON_PLUS; swprintf(it->detail, 48, L"%.40ls", live ? live->name : L""); }
+    } else if (n) {
+        it = gr_popup_add(&v->pop, (n->flags & GR_MT_EXPANDED) ? L"Close" : L"Open", CMD_OPEN, true);
+        if (it) { it->icon = GR_ICON_FOLDER; wcscpy(it->detail, L"Enter"); }
+    }
+    if (n) {
+        it = gr_popup_add(&v->pop, L"Show in Explorer", CMD_SHOW, true);
+        if (it) it->icon = GR_ICON_WINDOW;
+        it = gr_popup_add(&v->pop, L"Read again", CMD_RELOAD, true);
+        if (it) { it->icon = GR_ICON_REFRESH; wcscpy(it->detail, L"F5"); }
+        if ((n->flags & GR_MT_ROOT) && n->type == GR_MT_FOLDER) {
+            it = gr_popup_add(&v->pop, L"Take out of the list", CMD_REMOVE, true);
+            if (it) { it->icon = GR_ICON_TRASH; wcscpy(it->detail, L"Del"); wcscpy(it->tip, L"The folder leaves this list. Nothing on disk is touched"); }
+        }
+    }
+    it = gr_popup_add(&v->pop, L"Add a folder\x2026", CMD_FOLDER, true);
+    if (it) it->icon = GR_ICON_PLUS;
+    gr_panel_damage_all(&v->panel);
+}
+
+static void run(View* v, int cmd) {
+    wchar_t path[MAX_PATH], args[MAX_PATH + 16];
+    switch (cmd) {
+        case CMD_PREVIEW: preview(v); break;
+        case CMD_ADD: {
+            GrProduction* P = gr_studio();
+            const GrObjId scene = gr_studio_edited();
+            const GrObjId src = gr_scene_get(P, scene) && gr_mt_path(v->tree, v->sel, path, MAX_PATH) > 0 ? gr_compose_source(P, 0, path) : 0;
+            const GrObjId l = src ? gr_compose_add(P, scene, src) : 0;
+            if (l) gr_select_object(GR_OBJ_LAYER, l, scene);
+            break;
+        }
+        case CMD_OPEN: toggle(v, v->sel); break;
+        case CMD_SHOW:
+            if (gr_mt_path(v->tree, v->sel, path, MAX_PATH) <= 0) break;
+            swprintf(args, GR_COUNT(args), L"/select,\"%ls\"", path);
+            ShellExecuteW(NULL, L"open", L"explorer.exe", args, NULL, SW_SHOWNORMAL);
+            break;
+        case CMD_RELOAD: reload(v); break;
+        case CMD_REMOVE: remove_folder(v); break;
+        case CMD_FOLDER: pick_folder(v); break;
+        default: break;
+    }
+}
+
+static void context(GrPanel* p, uint32_t id, float x, float y) {
+    View* v = view_of(p);
+    gr_popup_close(&v->pop);
+    gr_panel_damage_all(p);
+    if (!gr_rectf_has(v->list, x, y)) return;
+    uint32_t n;
+    const GrMtRow* rows = gr_mt_rows(v->tree, &n);
+    const uint32_t i = gr_id_index(id);
+    const bool row = gr_id_kind(id) == KIND_ROW && i < n;
+    if (row) {
+        wchar_t path[MAX_PATH];
+        v->sel = rows[i].node;
+        v->typing = false;
+        if (gr_mt_path(v->tree, v->sel, path, MAX_PATH) > 0) gr_select_file(path);
+    }
+    open_menu(v, (GrRectF){ x, y, 1.0f, 1.0f }, row);
+}
+
 static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool shift, bool ctrl) {
     (void)ctrl;
     View* v = view_of(p);
+    bool mine;
+    const int cmd = gr_popup_press(&v->pop, id, &mine);
+    if (mine) { if (cmd >= 0) run(v, cmd); gr_panel_damage_all(p); return; }
     v->px = x;
     v->py = y;
     const bool was_typing = v->typing;
@@ -522,11 +626,7 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
             (void)x;
             if (clicks == 1) toggle(v, node);
             const GrMtNode* mn = gr_mt_node(v->tree, node);
-            if (clicks == 2 && mn && !(mn->flags & GR_MT_DIR)) {      /* a file: to the Preview */
-                GrPreviewSource s;
-                wchar_t path[MAX_PATH];
-                if (gr_mt_path(v->tree, node, path, MAX_PATH) > 0 && gr_preview_of_file(path, &s)) gr_preview_show(&s);
-            }
+            if (clicks == 2 && mn && !(mn->flags & GR_MT_DIR)) preview(v);      /* a file: to the Preview */
             gr_panel_damage(p, v->list);
             return;
         }
@@ -535,12 +635,7 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
         case HIT_SEARCH:  gr_textbox_click(&v->search, &p->ui, v->r_search, x, shift, clicks); gr_panel_damage(p, v->r_search); break;
         case HIT_FILTERS: v->filters_open = !v->filters_open; save(v); gr_panel_damage_all(p); break;
         case HIT_ADD:     break;                 /* on release: the picker is modal */
-        case HIT_REFRESH: {
-            const GrMtNode* n = gr_mt_node(v->tree, v->sel);
-            if (n && !(n->flags & GR_MT_DEAD)) gr_mt_reload(v->tree, (n->flags & GR_MT_DIR) ? v->sel : n->parent);
-            gr_mt_sync_drives(v->tree);
-            break;
-        }
+        case HIT_REFRESH: reload(v); break;
         case HIT_HIDDEN:  v->hidden = !v->hidden; filter_changed(v); break;
         case HIT_MORE:    v->all_exts = !v->all_exts; gr_panel_damage_all(p); break;
         case HIT_CLEAR:
@@ -588,6 +683,7 @@ static void drag(GrPanel* p, uint32_t id, float x, float y) {
 
 static bool wheel(GrPanel* p, float x, float y, float dy) {
     View* v = view_of(p);
+    if (gr_popup_wheel(&v->pop, x, y, dy)) { gr_panel_damage_all(p); return true; }
     if (!gr_rectf_has(v->list, x, y)) return false;
     if (gr_scroll_by(&v->scroll, dy)) gr_panel_damage(p, v->list);
     return true;
@@ -595,6 +691,7 @@ static bool wheel(GrPanel* p, float x, float y, float dy) {
 
 static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
     View* v = view_of(p);
+    if (gr_popup_key(&v->pop, vk)) { gr_panel_damage_all(p); return true; }
     if (ctrl && vk == 'F') { v->typing = true; v->search.anchor = 0; v->search.caret = v->search.len; gr_panel_damage(p, v->r_search); return true; }
     if (v->typing) {
         if (vk == VK_ESCAPE) {
@@ -631,12 +728,12 @@ static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
             if (node && (node->flags & GR_MT_DIR) && (node->flags & GR_MT_EXPANDED)) gr_mt_expand(v->tree, rows[i].node, false);
             else if (i > 0) { const uint16_t d = rows[i].depth; while (i > 0 && rows[i].depth >= d) i--; }
             break;
-        case VK_RETURN: if (node) toggle(v, rows[i].node); break;
+        case VK_RETURN: if (node && (node->flags & GR_MT_DIR)) toggle(v, rows[i].node); else if (node) { v->sel = rows[i].node; preview(v); } break;
         case VK_F5:     if (node) gr_mt_reload(v->tree, (node->flags & GR_MT_DIR) ? rows[i].node : node->parent); break;
         case VK_DELETE:                      /* a folder the user added leaves the list (nothing on disk is touched) */
             if (node && (node->flags & GR_MT_ROOT) && node->type == GR_MT_FOLDER) {
-                gr_mt_remove_root(v->tree, rows[i].node);
-                save_roots(v);
+                v->sel = rows[i].node;
+                remove_folder(v);
                 rows = gr_mt_rows(v->tree, &n);
                 if (!n) return true;
                 i = GR_MIN(i, (int)n - 1);
@@ -692,6 +789,7 @@ GrPanel* gr_media_panel_create(void) {
     p->key = key;
     p->chr = chr;
     p->visible = visible;
+    p->context = context;
     return p;
 }
 
@@ -703,6 +801,7 @@ void gr_media_panel_destroy(GrPanel* p) {
     gr_mt_destroy(v->tree);
     gr_vec_free(&v->exts);
     free(v->ext_on);
+    gr_popup_free(&v->pop);
     gr_panel_free(p);
     free(v);
 }

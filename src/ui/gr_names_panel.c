@@ -4,6 +4,7 @@
 #include "scene/gr_names.h"
 #include "scene/gr_studio.h"
 #include "ui/gr_controls.h"
+#include "ui/gr_popup.h"
 #include "ui/gr_widgets.h"
 #include <math.h>
 #include <stdio.h>
@@ -12,7 +13,8 @@
 #include <wchar.h>
 
 enum { HIT_ID = 1, HIT_CLASS, HIT_RENAME, HIT_SCROLL };
-enum { KIND_ROW = 1, KIND_TICK, KIND_BIN, KIND_WHO, KIND_CHIP };
+enum { KIND_ROW = 1, KIND_TICK, KIND_BIN, KIND_WHO, KIND_CHIP, KIND_POP };
+enum { CMD_RENAME, CMD_TICK, CMD_REMOVE };
 enum { ED_NONE, ED_ID, ED_CLASS, ED_RENAME };
 enum { ROW_IDS, ROW_CLASSES, ROW_ENTRY, ROW_WHO, ROW_NOTE };
 
@@ -31,6 +33,7 @@ typedef struct Names {
     wchar_t    chips[12][32];                   /* the classes of the selected one, as drawn */
     int        nchips;
     int        sub_studio, sub_sel;
+    GrPopup    pop;
 } Names;
 
 static Names* names_of(GrPanel* p) { return (Names*)p->ctx; }
@@ -178,7 +181,7 @@ static void draw_row(Names* v, GrUi* ui, const Row* r, int i, GrRectF b, const v
         return;
     }
     gr_hit_add(p, id, b, GR_CURSOR_ARROW);
-    gr_hit_tip(p, L"Click to see who carries it; double-click to rename it everywhere, in the tasks too");
+    gr_hit_tip(p, L"Click to see who carries it; double-click (F2) to rename it everywhere, in the tasks too; Del takes it off everything");
     float x = b.x + pad;
     gr_draw_icon(ui, open ? GR_ICON_CHEVRON_DOWN : GR_ICON_CHEVRON_RIGHT, (GrRectF){ x, b.y + (b.h - ip) * 0.5f, ip, ip }, 13.0f, GR_C_TEXT_FAINT);
     x += ip + gr_px(ui, 6.0f);
@@ -233,6 +236,7 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     }
     gr_canvas_clip(c, oc);
     gr_scroll_draw(ui, p, HIT_SCROLL, &v->scroll, v->r_list);
+    gr_popup_draw(&v->pop, ui, p, body);
 }
 
 /* ---- Writing ---- */
@@ -265,9 +269,58 @@ static void apply(Names* v) {
     }
 }
 
+/* The entry that is open: what the menu and the keys act on */
+static const GrNameEntry* opened(Names* v) {
+    for (size_t i = 0; v->open[0] && i < v->list.count; ++i) if (v->list.items[i].cls == v->open_cls && !wcscmp(v->list.items[i].name, v->open)) return &v->list.items[i];
+    return NULL;
+}
+
+static void run(Names* v, int cmd) {
+    const GrNameEntry* e = opened(v);
+    GrObjType type;
+    GrObjId scene;
+    void* o = chosen(&type, &scene);
+    if (!e) return;
+    const GrNameEntry was = *e;
+    switch (cmd) {
+        case CMD_RENAME: v->ed_cls = was.cls; wcscpy(v->ed_old, was.name); edit(v, ED_RENAME, was.name); break;
+        case CMD_TICK: if (o) gr_class_set(gr_studio(), type, o, was.name, !gr_class_has(gr_name_classes(type, o), was.name)); break;
+        case CMD_REMOVE: v->open[0] = 0; gr_names_rename(gr_studio(), was.cls, was.name, L""); break;
+        default: break;
+    }
+}
+
+static void context(GrPanel* p, uint32_t id, float x, float y) {
+    Names* v = names_of(p);
+    const uint32_t kind = gr_id_kind(id), idx = gr_id_index(id);
+    gr_popup_close(&v->pop);
+    if (v->ed) apply(v);
+    if ((kind == KIND_ROW || kind == KIND_BIN || kind == KIND_TICK) && idx < v->rows.count && (size_t)v->rows.items[idx].entry < v->list.count) {
+        const GrNameEntry* e = &v->list.items[v->rows.items[idx].entry];
+        v->open_cls = e->cls;
+        wcscpy(v->open, e->name);
+        GrObjType type;
+        GrObjId scene;
+        void* o = chosen(&type, &scene);
+        gr_popup_open(&v->pop, KIND_POP, (GrRectF){ x, y, 1.0f, 1.0f }, 0);
+        GrPopItem* it = gr_popup_add(&v->pop, L"Rename everywhere", CMD_RENAME, true);
+        if (it) { it->icon = GR_ICON_PENCIL; wcscpy(it->detail, L"F2"); }
+        if (e->cls) {
+            it = gr_popup_add(&v->pop, L"On the selected one", CMD_TICK, o != NULL);
+            if (it) it->checked = o && gr_class_has(gr_name_classes(type, o), e->name);
+        }
+        it = gr_popup_add(&v->pop, L"Take it off everything", CMD_REMOVE, true);
+        if (it) { it->icon = GR_ICON_TRASH; wcscpy(it->detail, L"Del"); }
+    }
+    gr_panel_damage_all(p);
+}
+
 static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool shift, bool ctrl) {
     (void)ctrl;
     Names* v = names_of(p);
+    bool mine;
+    const int cmd = gr_popup_press(&v->pop, id, &mine);
+    if (mine) { if (cmd >= 0) run(v, cmd); gr_panel_damage_all(p); return; }
     GrObjType type;
     GrObjId scene;
     void* o = chosen(&type, &scene);
@@ -319,6 +372,7 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
 
 static bool wheel(GrPanel* p, float x, float y, float dy) {
     Names* v = names_of(p);
+    if (gr_popup_wheel(&v->pop, x, y, dy)) { gr_panel_damage_all(p); return true; }
     if (!gr_rectf_has(v->r_list, x, y)) return false;
     if (gr_scroll_by(&v->scroll, dy)) gr_panel_damage_all(p);
     return true;
@@ -326,7 +380,13 @@ static bool wheel(GrPanel* p, float x, float y, float dy) {
 
 static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
     Names* v = names_of(p);
-    if (!v->ed) return false;
+    if (gr_popup_key(&v->pop, vk)) { gr_panel_damage_all(p); return true; }
+    if (!v->ed) {
+        if ((vk != VK_DELETE && vk != VK_F2) || !opened(v)) return false;
+        run(v, vk == VK_F2 ? CMD_RENAME : CMD_REMOVE);
+        gr_panel_damage_all(p);
+        return true;
+    }
     if (vk == VK_RETURN) { const bool more = v->ed == ED_CLASS; apply(v); if (more) edit(v, ED_CLASS, L""); }
     else if (vk == VK_ESCAPE) v->ed = ED_NONE;
     else { bool moved; gr_textbox_key(&v->box, vk, ctrl, shift, &moved); }
@@ -366,6 +426,7 @@ GrPanel* gr_names_panel_create(void) {
     p->wheel = wheel;
     p->key = key;
     p->chr = chr;
+    p->context = context;
     return p;
 }
 
@@ -376,6 +437,7 @@ void gr_names_panel_destroy(GrPanel* p) {
     gr_event_unsubscribe(v->sub_sel);
     gr_vec_free(&v->list);
     gr_vec_free(&v->rows);
+    gr_popup_free(&v->pop);
     gr_panel_free(p);
     free(v);
 }

@@ -76,6 +76,7 @@ enum { ITEM_FAULT, ITEM_GPU, ITEM_CPU, ITEM_WORKERS, ITEM_VIDEO, ITEM_RAM, ITEM_
 typedef struct MenuDef { const wchar_t* title; wchar_t mnemonic; const char* cmds[12]; } MenuDef;
 static const MenuDef kMenuDefs[] = {
     { L"File",   L'f', { "app.exit" } },
+    { L"Edit",   L'e', { "edit.undo", "edit.redo", "-", "edit.cut", "edit.copy", "edit.paste", "edit.duplicate", "edit.rename", "edit.delete", "-", "edit.all" } },
     { L"View",   L'v', { "view.statusbar" } },
     { L"Window", L'w', { "window.io_browser", "window.media_browser", "window.preview", "window.composer", "window.tasks", "window.names", "window.audioproc", "window.mixer", "window.properties", "-", "window.perfmon" } },
     { L"Help",   L'h', { "help.log", "help.incidents", "-", "help.website" } },
@@ -771,9 +772,39 @@ static void cmd_website(void* ctx, int64_t arg) {
     shell_open(L"https://github.com/alvin-wrn/greedy");
 }
 
+/* Edit: undo is the production's; the rest go to the panel last pressed, as its keys */
+static void cmd_undo(void* ctx, int64_t arg) { (void)ctx; (void)arg; gr_studio_undo(false); }
+static void cmd_redo(void* ctx, int64_t arg) { (void)ctx; (void)arg; gr_studio_undo(true); }
+static bool can_undo(void* ctx) { (void)ctx; return gr_studio_can_undo(false); }
+static bool can_redo(void* ctx) { (void)ctx; return gr_studio_can_undo(true); }
+static bool can_edit(void* ctx) { (void)ctx; return gr_panel_last() != NULL; }
+static void edit_key(App* a, UINT vk, bool ctrl) {
+    GrPanel* p = gr_panel_last();
+    if (!p) return;
+    if (gr_ws_focus(&a->ws, p)) SetFocus(a->hwnd);
+    gr_panel_key(p, vk, ctrl, false);
+}
+static void cmd_edit_x(void* ctx, int64_t arg) { (void)arg; edit_key((App*)ctx, 'X', true); }
+static void cmd_edit_c(void* ctx, int64_t arg) { (void)arg; edit_key((App*)ctx, 'C', true); }
+static void cmd_edit_v(void* ctx, int64_t arg) { (void)arg; edit_key((App*)ctx, 'V', true); }
+static void cmd_edit_d(void* ctx, int64_t arg) { (void)arg; edit_key((App*)ctx, 'D', true); }
+static void cmd_edit_a(void* ctx, int64_t arg) { (void)arg; edit_key((App*)ctx, 'A', true); }
+static void cmd_edit_f2(void* ctx, int64_t arg) { (void)arg; edit_key((App*)ctx, VK_F2, false); }
+static void cmd_edit_del(void* ctx, int64_t arg) { (void)arg; edit_key((App*)ctx, VK_DELETE, false); }
+
 static void register_commands(App* a) {
     const GrCmdDef defs[] = {
         { "app.exit",             L"Exit",                  L"Alt+F4",       0,   false, false, false, cmd_exit, NULL, NULL, a },
+        { "edit.undo",            L"Undo",                  L"Ctrl+Z",       'Z', true,  false, false, cmd_undo, can_undo, NULL, a },
+        { "edit.redo",            L"Redo",                  L"Ctrl+Y",       'Y', true,  false, false, cmd_redo, can_redo, NULL, a },
+        { "edit.redo2",           L"Redo",                  L"Ctrl+Shift+Z", 'Z', true,  true,  false, cmd_redo, can_redo, NULL, a },
+        { "edit.cut",             L"Cut",                   L"Ctrl+X",       0,   false, false, false, cmd_edit_x, can_edit, NULL, a },
+        { "edit.copy",            L"Copy",                  L"Ctrl+C",       0,   false, false, false, cmd_edit_c, can_edit, NULL, a },
+        { "edit.paste",           L"Paste",                 L"Ctrl+V",       0,   false, false, false, cmd_edit_v, can_edit, NULL, a },
+        { "edit.duplicate",       L"Duplicate",             L"Ctrl+D",       0,   false, false, false, cmd_edit_d, can_edit, NULL, a },
+        { "edit.rename",          L"Rename",                L"F2",           0,   false, false, false, cmd_edit_f2, can_edit, NULL, a },
+        { "edit.delete",          L"Delete",                L"Del",          0,   false, false, false, cmd_edit_del, can_edit, NULL, a },
+        { "edit.all",             L"Select All",            L"Ctrl+A",       0,   false, false, false, cmd_edit_a, can_edit, NULL, a },
         { "view.statusbar",       L"Status Bar",            NULL,            0,   false, false, false, cmd_statusbar, NULL, chk_statusbar, a },
         { "window.io_browser",    L"I/O Browser",           L"Ctrl+Shift+I", 'I', true,  true,  false, cmd_io, NULL, chk_io, a },
         { "window.media_browser", L"Media Browser",         L"Ctrl+Shift+E", 'E', true,  true,  false, cmd_media, NULL, chk_media, a },

@@ -2,11 +2,13 @@
 #include "base/gr_cmd.h"
 #include "base/gr_events.h"
 #include "base/gr_res.h"
+#include "base/gr_select.h"
 #include "media/gr_preview.h"
 #include "scene/gr_sound.h"
 #include "scene/gr_studio.h"
 #include "ui/gr_controls.h"
 #include "ui/gr_popup.h"
+#include "ui/gr_rename.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,15 +16,16 @@
 #include <wchar.h>
 
 /* Hit kinds: index = the strip's place (the master's controls use MASTER_IX) */
-enum { K_FADER = 1, K_PAN, K_MUTE, K_SOLO, K_AFV, K_FX, K_PLAY, K_STRIP, K_OUTPICK, K_MONPICK, K_MONLVL, K_DIM, K_CEIL, K_RESET, K_HSCROLL, K_POP, K_TIP };
+enum { K_FADER = 1, K_PAN, K_MUTE, K_SOLO, K_AFV, K_FX, K_PLAY, K_STRIP, K_OUTPICK, K_MONPICK, K_MONLVL, K_DIM, K_CEIL, K_RESET, K_HSCROLL, K_POP, K_TIP, K_NAME };
 #define MASTER_IX 0xFFFF
-enum { POP_OUT = 1, POP_MON };
+enum { POP_OUT = 1, POP_MON, POP_STRIP };
+enum { CMD_RENAME, CMD_MUTE, CMD_SOLO, CMD_AFV, CMD_ZERO, CMD_CENTRE, CMD_FX, CMD_REMOVE };
 
 typedef struct Disp { GrObjId src; float pre, l, r; } Disp;      /* the bars, falling 20 dB a second */
 
 typedef struct Mixer {
     GrPanel   panel;
-    int       sub_studio, sub_sound;
+    int       sub_studio, sub_sound, sub_sel;
     GrScroll  hs;                            /* strips across: pos is pixels scrolled sideways */
     GrRectF   strips;                        /* where the strips are */
     Disp      disp[GR_MIX_MAX];
@@ -38,6 +41,8 @@ typedef struct Mixer {
     int       pop_what;
     GrResInfo outs[32];
     int       nouts;
+    GrRename  ren;
+    GrObjId   sel;                           /* the strip that is Greedy's selection */
 } Mixer;
 
 static Mixer* of(GrPanel* p) { return (Mixer*)p->ctx; }
@@ -192,13 +197,21 @@ static void draw_strip(Mixer* v, GrUi* ui, int ix, GrObjId id, GrRectF r, float 
     /* Body and tally */
     gr_canvas_rect(c, r, GR_RGB(0x1B1B21), gr_px(ui, 4.0f));
     if (on_air) gr_canvas_rect(c, (GrRectF){ r.x, r.y, r.w, gr_px(ui, 3.0f) }, s->mix_afv ? GR_C_CLOSE : GR_C_ACCENT, gr_px(ui, 1.5f));
+    if (id == v->sel) gr_canvas_frame(c, r, 0u, gr_px(ui, 4.0f), fmaxf(1.0f, gr_px(ui, 1.0f)), GR_C_ACCENT);
     gr_hit_add(p, gr_id(K_STRIP, (uint32_t)ix), r, GR_CURSOR_ARROW);
     gr_hit_tip(p, on_air ? (s->mix_afv ? L"On air\nIt shows in the programme scene, so it is heard (audio follows video)" : L"Always in the mix\nIt doesn't follow the programme scene")
                          : (s->mix_afv ? L"Off air\nIt follows video: heard when a layer that shows it is in the programme scene" : L"Closed or muted"));
     const float pad = gr_px(ui, 6.0f), x = r.x + pad, w = r.w - pad * 2.0f;
     GrFont* fn = font(ui, 600, 10.5f), *fs = font(ui, 400, 9.0f);
     float y = r.y + gr_px(ui, 8.0f);
-    gr_text(c, fn, x, y + gr_font_cap(fn), s->name, GR_C_TEXT, w);
+    if (gr_rename_is(&v->ren, GR_OBJ_SOURCE, id)) gr_rename_draw(&v->ren, ui, p, (GrRectF){ r.x + gr_px(ui, 2.0f), y - gr_px(ui, 5.0f), r.w - gr_px(ui, 4.0f), gr_px(ui, 20.0f) });
+    else {
+        gr_text(c, fn, x, y + gr_font_cap(fn), s->name, GR_C_TEXT, w);
+        gr_hit_add(p, gr_id(K_NAME, (uint32_t)ix), (GrRectF){ x, y - gr_px(ui, 4.0f), w, gr_px(ui, 16.0f) }, GR_CURSOR_ARROW);
+        wchar_t tip[160];
+        swprintf(tip, 160, L"%.63ls\nClick to select it, double-click to rename it; the right button for everything else", s->name);
+        gr_hit_tip(p, tip);
+    }
     y += gr_px(ui, 14.0f);
     wchar_t sb[48];
     const wchar_t* st = has ? state_text(&ch, &cm, file, sb, 48) : L"Not connected";
@@ -427,6 +440,8 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     GrCanvas* c = ui->canvas;
     gr_canvas_rect(c, body, GR_C_PANEL, 0.0f);
     list(v);
+    const GrSelection sl = gr_selection();
+    v->sel = sl.kind == GR_SEL_OBJECT && sl.obj_type == GR_OBJ_SOURCE ? sl.obj : 0;
     const double now = (double)GetTickCount64();
     const float fall = v->disp_ms > 0.0 ? (float)((now - v->disp_ms) * 0.02) : 0.0f;
     v->disp_ms = now;
@@ -481,6 +496,12 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
         }
     }
     draw_master(v, ui, master, fall);
+    if (gr_studio()->error[0] && v->sel) {
+        GrFont* fe = font(ui, 400, 10.5f);
+        const float eh = gr_px(ui, 22.0f);
+        gr_canvas_rect(c, (GrRectF){ area.x, area.y, area.w, eh }, GR_C_CHROME, 0.0f);
+        gr_text(c, fe, area.x + pad, roundf(area.y + (eh + gr_font_cap(fe)) * 0.5f), gr_studio()->error, GR_C_WARN, area.w - pad * 2.0f);
+    }
     gr_popup_draw(&v->pop, ui, p, body);
     /* Redrawn while anything moves: a bar up, falling, a clip playing */
     for (int i = 0; i < GR_MIX_MAX && !moving; ++i) if (v->disp[i].src && (v->disp[i].l > -89.9f || v->disp[i].r > -89.9f)) moving = true;
@@ -531,19 +552,110 @@ static void open_picker(Mixer* v, int what, uint32_t id) {
     }
 }
 
+/* ---- A strip's menu ------------------------------------------------------------------------------------- */
+
+/* Does anything on air show it? Then it can't go. */
+static bool in_use(GrObjId id) {
+    GrProduction* P = gr_studio();
+    for (size_t k = 0; k < P->scenes.count; ++k) {
+        const GrScene* sc = &P->scenes.items[k];
+        if (!gr_scene_on_air(P, sc->id)) continue;
+        for (size_t i = 0; i < sc->layers.count; ++i) if (sc->layers.items[i].kind == GR_LK_SOURCE && sc->layers.items[i].source == id) return true;
+    }
+    return false;
+}
+
+static int used_in(GrObjId id) {
+    GrProduction* P = gr_studio();
+    int n = 0;
+    for (size_t k = 0; k < P->scenes.count; ++k)
+        for (size_t i = 0; i < P->scenes.items[k].layers.count; ++i) n += P->scenes.items[k].layers.items[i].kind == GR_LK_SOURCE && P->scenes.items[k].layers.items[i].source == id;
+    return n;
+}
+
+static void remove_strip(GrObjId id) {
+    GrProduction* P = gr_studio();
+    const GrSource* s = gr_src_get(P, id);
+    if (!s) return;
+    if (in_use(id)) { swprintf(P->error, 160, L"\x201C%.60ls\x201D is on air: take it off air first", s->name); return; }
+    gr_select_clear();
+    gr_src_remove(P, id);
+}
+
+static void open_strip(Mixer* v, GrRectF at, GrObjId id) {
+    const GrSource* s = gr_src_get(gr_studio(), id);
+    if (!s) return;
+    GrSoundCh ch;
+    const bool has = gr_sound_channel(id, &ch), air = in_use(id);
+    const int uses = used_in(id);
+    v->pop_what = POP_STRIP;
+    v->sel = id;
+    gr_popup_open(&v->pop, K_POP, at, 0);
+    GrPopItem* it = gr_popup_add(&v->pop, L"Rename", CMD_RENAME, true);
+    if (it) { it->icon = GR_ICON_PENCIL; wcscpy(it->detail, L"F2"); }
+    it = gr_popup_add(&v->pop, L"Processing\x2026", CMD_FX, true);
+    if (it) it->icon = GR_ICON_SLIDERS;
+    it = gr_popup_add(&v->pop, L"Mute", CMD_MUTE, true);
+    if (it) it->checked = s->mix_mute;
+    it = gr_popup_add(&v->pop, L"Solo", CMD_SOLO, has);
+    if (it) it->checked = has && ch.solo;
+    it = gr_popup_add(&v->pop, L"Audio follows video", CMD_AFV, true);
+    if (it) it->checked = s->mix_afv;
+    gr_popup_add(&v->pop, L"Fader to 0 dB", CMD_ZERO, s->mix_fader != 0.0f);
+    gr_popup_add(&v->pop, L"Pan to the centre", CMD_CENTRE, s->mix_pan != 0.0f);
+    it = gr_popup_add(&v->pop, L"Remove", CMD_REMOVE, !air);
+    if (it) {
+        it->icon = GR_ICON_TRASH;
+        wcscpy(it->detail, air ? L"on air" : L"Del");
+        if (air) wcscpy(it->tip, L"It is on air: take it off air first");
+        else if (uses) swprintf(it->tip, 200, L"Takes this source out of the production, with the %d layer%ls that show it. Ctrl+Z brings it back", uses, uses == 1 ? L"" : L"s");
+        else wcscpy(it->tip, L"Takes this source out of the production: no layer shows it. Ctrl+Z brings it back");
+    }
+}
+
+static void strip_cmd(Mixer* v, int cmd) {
+    const GrObjId id = v->sel;
+    GrSoundCh ch;
+    const GrSource* s = gr_src_get(gr_studio(), id);
+    if (!s) return;
+    switch (cmd) {
+        case CMD_RENAME: gr_rename_start(&v->ren, &v->panel, gr_id(K_NAME, MASTER_IX), GR_OBJ_SOURCE, id, 0); break;
+        case CMD_MUTE: set_prop(id, "mix.mute", s->mix_mute ? L"false" : L"true"); break;
+        case CMD_SOLO: if (gr_sound_channel(id, &ch)) gr_sound_solo(id, !ch.solo); break;
+        case CMD_AFV: set_prop(id, "mix.afv", s->mix_afv ? L"false" : L"true"); break;
+        case CMD_ZERO: set_num(id, "mix.fader", 0.0f); break;
+        case CMD_CENTRE: set_num(id, "mix.pan", 0.0f); break;
+        case CMD_FX: show_fx(id); break;
+        case CMD_REMOVE: remove_strip(id); break;
+        default: break;
+    }
+}
+
+static void context(GrPanel* p, uint32_t id, float x, float y) {
+    Mixer* v = of(p);
+    gr_popup_close(&v->pop);
+    gr_rename_end(&v->ren, p, true);
+    const uint32_t kind = gr_id_kind(id), i = gr_id_index(id);
+    const bool strip = (kind == K_TIP && (i & 0xF000) != 0xF000) || kind == K_STRIP || kind == K_NAME || (i != MASTER_IX && (kind == K_FADER || kind == K_PAN || kind == K_MUTE || kind == K_SOLO || kind == K_AFV || kind == K_FX || kind == K_PLAY));
+    const GrObjId sid = strip ? strip_id(v, i & 0xFFF) : 0;
+    if (sid) { gr_select_object(GR_OBJ_SOURCE, sid, 0); open_strip(v, (GrRectF){ x, y, 1.0f, 1.0f }, sid); }
+    gr_panel_damage_all(p);
+}
+
 static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool shift, bool ctrl) {
-    (void)shift;
     Mixer* v = of(p);
     bool mine;
     const int cmd = gr_popup_press(&v->pop, id, &mine);
     if (mine) {
-        if (cmd >= 0) {
+        if (cmd >= 0 && v->pop_what == POP_STRIP) strip_cmd(v, cmd);
+        else if (cmd >= 0) {
             const wchar_t* key = cmd == 0 ? L"" : (cmd - 1 < v->nouts ? v->outs[cmd - 1].key : NULL);
             if (key) { if (v->pop_what == POP_OUT) gr_sound_set_output(key); else gr_sound_set_monitor(key); }
         }
         gr_panel_damage_all(p);
         return;
     }
+    if (gr_rename_press(&v->ren, p, id, x, clicks, shift)) return;
     const uint32_t kind = gr_id_kind(id), i = gr_id_index(id);
     const GrObjId sid = strip_id(v, i);
     GrProduction* P = gr_studio();
@@ -574,6 +686,11 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
         case K_CEIL:
             if (clicks == 2) { ms.ceiling_dbtp = -1.0f; gr_sound_set_master(&ms); break; }
             v->drag = id; v->drag_y = y; v->drag_v = ms.ceiling_dbtp;
+            break;
+        case K_STRIP: case K_NAME:
+            if (!s) break;
+            gr_select_object(GR_OBJ_SOURCE, sid, 0);
+            if (kind == K_NAME && clicks == 2) gr_rename_start(&v->ren, p, gr_id(K_NAME, MASTER_IX), GR_OBJ_SOURCE, sid, 0);
             break;
         case K_MUTE: if (s) set_prop(sid, "mix.mute", s->mix_mute ? L"false" : L"true"); break;
         case K_AFV: if (s) set_prop(sid, "mix.afv", s->mix_afv ? L"false" : L"true"); break;
@@ -606,8 +723,8 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
 }
 
 static void drag(GrPanel* p, uint32_t id, float x, float y) {
-    (void)id;
     Mixer* v = of(p);
+    if (gr_rename_drag(&v->ren, p, id, x)) return;
     if (!v->drag) return;
     const uint32_t kind = gr_id_kind(v->drag), i = gr_id_index(v->drag);
     const float k = GetKeyState(VK_SHIFT) < 0 ? 0.1f : 1.0f;
@@ -663,11 +780,32 @@ static bool wheel(GrPanel* p, float x, float y, float dy) {
 }
 
 static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
-    (void)ctrl; (void)shift;
     Mixer* v = of(p);
     if (gr_popup_key(&v->pop, vk)) { gr_panel_damage_all(p); return true; }
-    return false;
+    if (gr_rename_key(&v->ren, p, vk, ctrl, shift)) return true;
+    if (ctrl) return false;
+    int at = -1;
+    for (int i = 0; i < v->n; ++i) if (v->ids[i] == v->sel) at = i;
+    switch (vk) {
+        case VK_LEFT: case VK_RIGHT: {
+            if (!v->n) return false;
+            const int to = at < 0 ? 0 : GR_CLAMP(at + (vk == VK_RIGHT ? 1 : -1), 0, v->n - 1);
+            const float step = gr_px(&p->ui, 96.0f);
+            v->hs.pos = fminf(v->hs.pos, step * (float)to);
+            v->hs.pos = fmaxf(v->hs.pos, step * (float)(to + 1) - v->hs.view);
+            gr_scroll_clamp(&v->hs);
+            gr_select_object(GR_OBJ_SOURCE, v->ids[to], 0);
+            break;
+        }
+        case VK_F2: if (at < 0) return false; strip_cmd(v, CMD_RENAME); break;
+        case VK_DELETE: if (at < 0) return false; remove_strip(v->sel); break;
+        default: return false;
+    }
+    gr_panel_damage_all(p);
+    return true;
 }
+
+static bool chr(GrPanel* p, wchar_t c) { return gr_rename_chr(&of(p)->ren, p, c); }
 
 static void on_change(void* ctx, const GrEvent* e) { (void)e; gr_panel_damage_all(&((Mixer*)ctx)->panel); }
 
@@ -676,6 +814,7 @@ GrPanel* gr_mixer_panel_create(void) {
     if (!v) return NULL;
     v->prog_l = v->prog_r = -90.0f;
     v->sub_studio = gr_event_subscribe(gr_studio_topic(), on_change, v);
+    v->sub_sel = gr_event_subscribe(gr_select_topic(), on_change, v);
     v->sub_sound = gr_sound_topic() ? gr_event_subscribe(gr_sound_topic(), on_change, v) : 0;
     GrPanel* p = &v->panel;
     p->id = "mixer";
@@ -687,6 +826,8 @@ GrPanel* gr_mixer_panel_create(void) {
     p->release = release;
     p->wheel = wheel;
     p->key = key;
+    p->chr = chr;
+    p->context = context;
     return p;
 }
 
@@ -694,6 +835,7 @@ void gr_mixer_panel_destroy(GrPanel* p) {
     if (!p) return;
     Mixer* v = of(p);
     gr_event_unsubscribe(v->sub_studio);
+    gr_event_unsubscribe(v->sub_sel);
     if (v->sub_sound) gr_event_unsubscribe(v->sub_sound);
     gr_popup_free(&v->pop);
     gr_panel_free(p);

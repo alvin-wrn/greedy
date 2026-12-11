@@ -7,9 +7,12 @@
 #include "base/gr_res.h"
 #include "base/gr_select.h"
 #include "base/gr_settings.h"
+#include "scene/gr_animate.h"
+#include "scene/gr_names.h"
 #include "scene/gr_paint.h"
 #include "scene/gr_studio.h"
 #include "ui/gr_controls.h"
+#include "ui/gr_popup.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +26,7 @@ enum { KIND_FOLD = 1, KIND_PROGS, KIND_FMT, KIND_BUFMODE, KIND_NAMES, KIND_TIMIN
        KIND_OBJ0, KIND_OBJ1, KIND_OFIELD, KIND_OPARAM, KIND_OSTEP, KIND_ODEL,
        KIND_OPAINT0, KIND_OPAINT1, KIND_OGRAD0, KIND_OGRAD1, KIND_OGBAR, KIND_OSTOPH, KIND_PICK, KIND_PICKREC, KIND_OLPARAM,
        KIND_OBIND, KIND_OLABEL, KIND_OCORNERS, KIND_OSTOPACT,
-       KIND_OTIP = 48, KIND_OSEG = 64 /* + the segmented control's number this frame (Props.segs) */ };
+       KIND_OTIP = 48, KIND_OPOP, KIND_OSEG = 64 /* + the segmented control's number this frame (Props.segs) */ };
 #define SEG_MAX (256 - KIND_OSEG)
 enum { ED_PROP, ED_FIELD, ED_NEW_FIELD, ED_PARAM, ED_NEW_PARAM, ED_STEP, ED_NEW_STEP, ED_ARGS,
        ED_PICK, ED_LPARAM, ED_NEW_LPARAM, ED_BIND, ED_NEW_BIND, ED_CORNERS };   /* what the text box edits */
@@ -78,6 +81,10 @@ typedef struct Props {
     bool       odrag_moved;
     wchar_t    args[192];                              /* a task's arguments for Run */
     wchar_t    num[8];
+    GrPopup    pop;                                    /* a property's choices */
+    uint32_t   pop_id, pop_obj;                        /* which property's control opened it, of what */
+    struct { uint32_t id; const wchar_t* const* labels; } drops[32];   /* the ones drawn with names of their own */
+    int        ndrops;
     /* design elements */
     uint16_t   segs[SEG_MAX];                          /* each segmented control this frame: slot << 12 | property */
     int        nsegs;
@@ -171,6 +178,7 @@ static void resolve(Props* v) {
     const GrSelection s = gr_selection();
     const bool fresh = s.seq != v->seq;
     if (fresh) {
+        gr_popup_close(&v->pop);
         commit_name(v);
         if (v->ed_kind >= 0) obj_commit(v);
         v->odrag = 0;
@@ -633,6 +641,14 @@ static void obj_set_text(Props* v, int slot, int prop, const wchar_t* text) {
     if (!o || prop >= n) return;
     const GrProp* pr = &props[prop];
     GrProduction* P = gr_studio();
+    if (!strcmp(pr->name, "name") && (t == GR_OBJ_SCENE || t == GR_OBJ_TASK)) {
+        /* Scenes and tasks are called by their name: never none, nor another's */
+        while (*text == L' ') text++;
+        const GrScene* sc = t == GR_OBJ_SCENE ? gr_scene_find(P, text) : NULL;
+        const GrTask* tk = t == GR_OBJ_TASK ? gr_task_find(P, text) : NULL;
+        if (!*text) return;
+        if ((sc && sc != o) || (tk && tk != o)) { swprintf(P->error, 160, L"There is another %ls called \x201C%.60ls\x201D: choose another name", sc ? L"scene" : L"task", text); return; }
+    }
     if (pr->type == GR_P_ID) {
         /* A name: what it names, a source first */
         const GrSource* s = gr_src_find(P, text);
@@ -674,7 +690,7 @@ static const wchar_t* prop_tip(const char* name) {
         { "bg", L"Background\nThe colour behind every layer" },
         { "program", L"Live\nThe scene on air now: what the audience sees and hears" },
         { "preview", L"Next\nThe scene a task's Cut or Auto takes to air: it changes places with the live one" },
-        { "trans", L"Transition\nHow Auto takes Preview to air: cut, mix, dip through a colour, wipe or stinger" },
+        { "trans", L"Transition\nHow Auto takes the next scene to air: cut, mix, dip through a colour, wipe or stinger" },
         { "trans_ms", L"Duration\nHow long Auto's transition takes, in milliseconds" },
         { "dip", L"Dip colour\nThe colour a dip transition passes through" },
         { "stinger", L"Stinger\nThe animation played over a stinger transition" },
@@ -774,8 +790,9 @@ static void prop_control(Props* v, GrUi* ui, int slot, int i, const GrProp* pr, 
                 }
                 gr_segmented(ui, p, k, r, names, pr->count, (int)gr_prop_num(o, pr), true);
             } else {
-                /* Many choices: a click steps through them, the wheel both ways */
+                /* Many choices: a click lists them, the wheel steps through them */
                 const int e = (int)gr_prop_num(o, pr);
+                if (labels && v->ndrops < (int)GR_COUNT(v->drops)) { v->drops[v->ndrops].id = id; v->drops[v->ndrops++].labels = labels; }
                 if (labels) swprintf(text, 200, L"%ls", labels[GR_CLAMP(e, 0, pr->count - 1)]);
                 else { gr_prop_get(o, pr, text, 200); text[0] = (wchar_t)towupper(text[0]); }
                 obj_field(v, ui, id, (GrRectF){ r.x, r.y, r.w, r.h }, text, false, 0);
@@ -791,8 +808,16 @@ static void prop_control(Props* v, GrUi* ui, int slot, int i, const GrProp* pr, 
             break;
         }
         case GR_P_ID:
-            id_text((uint32_t)gr_prop_num(o, pr), text, 200);
+            if (v->sel.obj_type == GR_OBJ_TASK && !(uint32_t)gr_prop_num(o, pr)) wcscpy(text, L"Any scene");
+            else if (!strcmp(pr->name, "parent")) {
+                const GrLayer* l = gr_layer_get(gr_scene_get(gr_studio(), v->sel.scene), (GrObjId)gr_prop_num(o, pr), NULL);
+                wcscpy(text, l ? l->name : L"\x2014");
+            } else id_text((uint32_t)gr_prop_num(o, pr), text, 200);
             obj_field(v, ui, id, r, text, false, 0);
+            {
+                const float is = gr_px(ui, 12.0f);
+                gr_draw_icon(ui, GR_ICON_CHEVRON_DOWN, (GrRectF){ r.x + r.w - is - gr_px(ui, 8.0f), r.y + (r.h - is) * 0.5f, is, is }, 12.0f, GR_C_TEXT_DIM);
+            }
             break;
         default: {
             gr_prop_get(o, pr, text, 200);
@@ -820,6 +845,8 @@ static GrRectF prop_label(Props* v, GrUi* ui, float x, float y, float w, int slo
     const GrRectF r = obj_row(ui, x, y, w, label);
     gr_hit_add(p, lid, (GrRectF){ x, r.y, r.x - x, r.h }, layer ? GR_CURSOR_HAND : GR_CURSOR_ARROW);
     const wchar_t* tip = prop_tip(pr->name);
+    if (v->sel.obj_type == GR_OBJ_TASK && !strcmp(pr->name, "scene")) tip = L"Scene\nThe scene this task is for: it is listed under it in Timeline, and its layers come first. Changing it points the steps at the layers of the same names there";
+    if (v->sel.obj_type == GR_OBJ_TASK && !strcmp(pr->name, "loop")) tip = L"Loop\nStarts again at the end, until it is stopped";
     wchar_t buf[400];
     if (layer) {
         swprintf(buf, 400, L"%ls%ls%hs\nClick the name to bind it to an expression: {name}, {i * 120}, {team | home: #E33, away: #36F, else: #888}",
@@ -1310,16 +1337,17 @@ static float draw_object(Props* v, GrUi* ui, GrRectF E) {
                 }
                 if (v->ed_kind == ED_NEW_STEP) obj_field(v, ui, HIT_OADD_STEP, (GrRectF){ x, y, w, rh }, L"", false, 0);
                 else gr_button(ui, p, HIT_OADD_STEP, (GrRectF){ x, y, gr_button_width(ui, L"Step", GR_ICON_PLUS), rh }, L"Step", GR_ICON_PLUS, false, true);
+                gr_hit_tip(p, L"Add a step, written as text\nIn Timeline steps are added from a menu, with nothing to write. Here: show, hide, toggle, set, field, program, cut, auto, wait, run\x2026");
                 y += rh + gap;
-                note(ui, x, &y, w, L"action | target | property | value", GR_C_TEXT_FAINT);
-                swprintf(text, 300, L"Actions: preview program cut auto tbar show hide toggle set field spare mark replay wait run");
-                note(ui, x, &y, w, text, GR_C_TEXT_FAINT);
+                note(ui, x, &y, w, L"The same steps as in Timeline, as text:", GR_C_TEXT_FAINT);
+                note(ui, x, &y, w, L"action | what | property | value", GR_C_TEXT_FAINT);
             }
             if (section(v, ui, E.x, E.w, &y, PS_RUN)) {
                 const GrRectF r = obj_row(ui, x, y, w, L"Arguments");
                 obj_field(v, ui, HIT_OARGS, r, v->args[0] ? v->args : L"(the defaults)", false, 0);
                 y += rh + gap;
-                gr_button(ui, p, HIT_ORUN, (GrRectF){ x, y, gr_button_width(ui, L"Run now", GR_ICON_PLAY), rh }, L"Run now", GR_ICON_PLAY, true, tk->steps.count > 0);
+                gr_button(ui, p, HIT_ORUN, (GrRectF){ x, y, gr_button_width(ui, L"Run live", GR_ICON_PLAY), rh }, L"Run live", GR_ICON_PLAY, true, tk->steps.count > 0 || tk->tracks.count > 0);
+                gr_hit_tip(p, L"Run live\nRuns the task for real, on what is on air");
                 y += rh + gap;
                 note(ui, x, &y, w, L"Values in order, separated by ;", GR_C_TEXT_FAINT);
             }
@@ -1424,7 +1452,91 @@ static void obj_run(Props* v) {
         *semi = 0;
         s = semi + 1;
     }
+    gr_animate_stop(gr_studio_animator(), gr_studio());     /* for real: nothing is left posed meanwhile */
     gr_task_run(gr_studio(), tk->id, (const wchar_t* const*)args, n, gr_now());
+}
+
+/* ---- Choosing from a list: one of a property's values, or what an id points to -------------------- */
+
+static bool parented(const GrScene* sc, GrObjId layer, GrObjId under) {       /* is it inside that one? */
+    const GrLayer* l = gr_layer_get((GrScene*)sc, layer, NULL);
+    for (int k = 0; l && l->parent && k < 64; ++k) { if (l->parent == under) return true; l = gr_layer_get((GrScene*)sc, l->parent, NULL); }
+    return false;
+}
+
+static void choose_open(Props* v, uint32_t id) {
+    GrObjType t;
+    const int slot = (int)(gr_id_kind(id) - KIND_OBJ0), prop = (int)gr_id_index(id);
+    void* o = obj_at(v, slot, &t);
+    int n = 0;
+    const GrProp* props = o ? gr_props(t, &n) : NULL;
+    if (!o || prop >= n) return;
+    const GrProp* pr = &props[prop];
+    GrProduction* P = gr_studio();
+    const double now = gr_prop_num(o, pr);
+    v->pop_id = id;
+    v->pop_obj = v->sel.obj;
+    gr_popup_open(&v->pop, KIND_OPOP, gr_hit_rect(&v->panel, id), 0);
+    gr_panel_damage_all(&v->panel);
+    GrPopItem* it;
+    if (pr->type == GR_P_ENUM) {
+        const wchar_t* const* labels = NULL;
+        for (int i = 0; i < v->ndrops; ++i) if (v->drops[i].id == id) labels = v->drops[i].labels;
+        for (int i = 0; i < pr->count; ++i) {
+            wchar_t s[32];
+            if (labels) swprintf(s, 32, L"%.31ls", labels[i]);
+            else { swprintf(s, 32, L"%hs", pr->names[i]); s[0] = (wchar_t)towupper(s[0]); }
+            it = gr_popup_add(&v->pop, s, i, true);
+            if (it) it->checked = i == (int)now;
+        }
+        return;
+    }
+    const bool task = t == GR_OBJ_TASK;
+    const bool scenes = !strcmp(pr->name, "scene") || t == GR_OBJ_BANK, groups = !strcmp(pr->name, "parent");
+    it = gr_popup_add(&v->pop, task ? L"Any scene" : groups ? L"In no group" : L"None", 0, true);
+    if (it) { it->checked = now == 0.0; if (task) wcscpy(it->tip, L"Not tied to one scene: it shows with every scene's tasks"); }
+    if (groups) {
+        const GrScene* sc = gr_scene_get(P, v->sel.scene);
+        for (size_t i = 0; sc && i < sc->layers.count; ++i) {
+            const GrLayer* l = &sc->layers.items[i];
+            if (l->kind != GR_LK_GROUP || l->id == v->sel.obj || parented(sc, l->id, v->sel.obj)) continue;
+            it = gr_popup_add(&v->pop, l->name, (int)l->id, true);
+            if (it) it->checked = l->id == (GrObjId)now;
+        }
+    } else if (scenes && strcmp(pr->name, "stinger")) {
+        for (size_t i = 0; i < P->scenes.count; ++i) {
+            const GrScene* sc = &P->scenes.items[i];
+            if (sc->draft_of) continue;
+            it = gr_popup_add(&v->pop, sc->name, (int)sc->id, true);
+            if (it) { it->checked = sc->id == (GrObjId)now; it->icon = GR_ICON_MONITOR; }
+        }
+    } else {
+        for (size_t i = 0; i < P->sources.count; ++i) {
+            const GrSource* s = &P->sources.items[i];
+            if (t == GR_OBJ_SOURCE && s->id == ((const GrSource*)o)->id) continue;
+            it = gr_popup_add(&v->pop, s->name, (int)s->id, true);
+            if (it) { it->checked = s->id == (GrObjId)now; swprintf(it->detail, 48, L"%hs", gr_src_kind_names[s->kind]); }
+        }
+    }
+}
+
+static void choose(Props* v, int cmd) {
+    if (v->pop_obj != v->sel.obj) return;
+    GrObjType t;
+    const int slot = (int)(gr_id_kind(v->pop_id) - KIND_OBJ0), prop = (int)gr_id_index(v->pop_id);
+    void* o = obj_at(v, slot, &t);
+    int n = 0;
+    const GrProp* props = o ? gr_props(t, &n) : NULL;
+    if (!o || prop >= n) return;
+    GrProduction* P = gr_studio();
+    P->error[0] = 0;
+    if (t == GR_OBJ_TASK && !strcmp(props[prop].name, "scene")) {
+        gr_animate_stop(gr_studio_animator(), P);
+        gr_task_rescene(P, v->sel.obj, (GrObjId)cmd);
+        return;
+    }
+    obj_set_num(v, slot, prop, (double)cmd);
+    if (props[prop].type == GR_P_ID) gr_prod_resolve(P);
 }
 
 /* ---- Design elements: input ------------------------------------------------------------------------ */
@@ -1822,8 +1934,7 @@ static bool obj_press(Props* v, uint32_t id, float x, float y, int clicks) {
         wchar_t text[200];
         switch (pr->type) {
             case GR_P_BOOL: obj_set_num(v, slot, (int)idx, gr_prop_num(o, pr) != 0.0 ? 0.0 : 1.0); break;
-            case GR_P_ENUM: obj_set_num(v, slot, (int)idx, fmod(gr_prop_num(o, pr) + 1.0, (double)pr->count)); break;
-            case GR_P_ID: id_text((uint32_t)gr_prop_num(o, pr), text, 200); obj_edit(v, ED_PROP, id, text, x); break;
+            case GR_P_ENUM: case GR_P_ID: choose_open(v, id); break;
             default:
                 if (numeric(pr) && clicks < 2) { v->odrag = id; v->odrag_x = x; v->odrag_from = gr_prop_num(o, pr); v->odrag_moved = false; break; }
                 gr_prop_get(o, pr, text, 200);
@@ -1948,7 +2059,7 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     Props* v = props_of(p);
     GrCanvas* c = ui->canvas;
     resolve(v);
-    v->nsegs = 0;
+    v->nsegs = v->ndrops = 0;
     const float pad = gr_px(ui, GR_PAD);
     GrFont* tf = font(ui, 600, 13.0f);
     GrFont* small = font(ui, 400, 10.5f);
@@ -1992,13 +2103,14 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
         gr_scroll_clamp(&v->scroll);
         gr_canvas_clip(c, outer);
         gr_scroll_draw(ui, p, HIT_SCROLL, &v->scroll, v->view);
+        gr_popup_draw(&v->pop, ui, p, body);
         return;
     }
     if (!v->have_res && !file) {
         v->view = (GrRectF){ 0 };
         const wchar_t* s = v->sel.kind == GR_SEL_NONE ? L"Nothing selected" : L"It isn't there any more";
         gr_text(c, f, body.x + pad, roundf(body.y + gr_px(ui, 26.0f)), s, GR_C_TEXT_DIM, body.w - pad * 2.0f);
-        gr_text(c, small, body.x + pad, roundf(body.y + gr_px(ui, 44.0f)), L"Select a bus, a device or a file to see everything about it here", GR_C_TEXT_FAINT, body.w - pad * 2.0f);
+        gr_text(c, small, body.x + pad, roundf(body.y + gr_px(ui, 44.0f)), L"Select a scene, a layer, a task, a device or a file to see everything about it here", GR_C_TEXT_FAINT, body.w - pad * 2.0f);
         return;
     }
     /* The header: what it is, fixed above the sections */
@@ -2074,6 +2186,9 @@ static void fold(Props* v, int sec) {
 static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool shift, bool ctrl) {
     (void)ctrl;
     Props* v = props_of(p);
+    bool mine;
+    const int cmd = gr_popup_press(&v->pop, id, &mine);
+    if (mine) { if (cmd >= 0) choose(v, cmd); gr_panel_damage_all(p); return; }
     if (id != HIT_NAME && v->naming) commit_name(v);
     if (id != HIT_APP && v->adding) { v->adding = false; gr_panel_damage(p, v->r_app); }
     if (gr_id_kind(id) == KIND_FOLD) { obj_commit(v); fold(v, (int)gr_id_index(id)); return; }
@@ -2128,6 +2243,8 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
     }
 }
 
+static void context(GrPanel* p, uint32_t id, float x, float y) { (void)id; (void)x; (void)y; gr_popup_close(&props_of(p)->pop); gr_panel_damage_all(p); }
+
 static void drag(GrPanel* p, uint32_t id, float x, float y) {
     Props* v = props_of(p);
     if (v->sel.kind == GR_SEL_OBJECT && obj_drag(v, id, x, y)) return;
@@ -2149,6 +2266,7 @@ static void drag(GrPanel* p, uint32_t id, float x, float y) {
 
 static bool wheel(GrPanel* p, float x, float y, float dy) {
     Props* v = props_of(p);
+    if (gr_popup_wheel(&v->pop, x, y, dy)) { gr_panel_damage_all(p); return true; }
     if (!gr_rectf_has(v->view, x, y)) return false;
     /* On a stepper the wheel steps it; elsewhere it scrolls */
     const uint32_t hit = gr_hit_at(p, x, y, NULL);
@@ -2166,6 +2284,7 @@ static bool wheel(GrPanel* p, float x, float y, float dy) {
 
 static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
     Props* v = props_of(p);
+    if (gr_popup_key(&v->pop, vk)) { gr_panel_damage_all(p); return true; }
     if (obj_key(v, vk, ctrl, shift)) return true;
     if (v->adding) {
         if (vk == VK_RETURN && v->app.len) {
@@ -2231,6 +2350,7 @@ GrPanel* gr_props_panel_create(void) {
     p->key = key;
     p->chr = chr;
     p->visible = visible;
+    p->context = context;
     return p;
 }
 
@@ -2243,6 +2363,7 @@ void gr_props_panel_destroy(GrPanel* p) {
     gr_event_unsubscribe(v->sub_studio);
     gr_event_unsubscribe(v->sub_files);
     watch(v, false);
+    gr_popup_free(&v->pop);
     gr_panel_free(p);
     free(v);
 }

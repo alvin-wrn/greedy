@@ -31,6 +31,11 @@ void  gr_names_list(GrProduction* P, GrNameList* out);
 /* Renamed everywhere, the tasks that use it too; an empty name takes it off everything (tasks are left as
    they are). False: that id exists already */
 bool  gr_names_rename(GrProduction* P, bool cls, const wchar_t* old, const wchar_t* to);
+/* Something was called `old` and isn't any more: the tasks that named it name it as it is now */
+void  gr_name_follow(GrProduction* P, GrObjType type, GrObjId id, const wchar_t* old);
+/* A task made for another scene (0: none in particular): what it acted on in the one before, by name, it acts
+   on in this one */
+void  gr_task_rescene(GrProduction* P, GrObjId task, GrObjId scene);
 bool  gr_class_has(const wchar_t* classes, const wchar_t* cls);
 void  gr_class_set(GrProduction* P, GrObjType type, void* obj, const wchar_t* cls, bool on);
 /* The id and classes of an object that can have them (NULL: it can't) */

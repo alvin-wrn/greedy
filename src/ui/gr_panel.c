@@ -115,6 +115,9 @@ void gr_panel_draw(GrPanel* p, GrUi* ui, GrRectF body) {
     if (p->draw) { Call c = { .p = p, .kind = C_DRAW, .ui = ui, .body = body }; call(&c); }
 }
 
+static GrPanel* g_last;
+GrPanel* gr_panel_last(void) { return g_last && g_last->shown ? g_last : NULL; }
+
 static void set_hot(GrPanel* p, uint32_t id) {
     if (id == p->hot) return;
     const uint32_t before = p->hot;
@@ -139,6 +142,7 @@ void gr_panel_mouse_down(GrPanel* p, float x, float y, int clicks, bool shift, b
     const uint32_t id = gr_hit_at(p, x, y, NULL);
     gr_tooltip_hide();
     p->focused = true;
+    g_last = p;
     p->clicks = clicks;
     p->active = id;
     set_hot(p, id);
@@ -177,9 +181,25 @@ bool gr_panel_char(GrPanel* p, wchar_t ch) {
     return p->chr && call(&c) && c.result;
 }
 
+/* What a right click is over. An open menu covers the panel (ui/gr_popup): it closes, and what it covered gets
+   the click, as in any program. */
+static uint32_t under_menu(const GrPanel* p, float x, float y) {
+    for (size_t i = p->hits.count; i-- > 0;) {
+        if (gr_id_index(p->hits.items[i].id) != GR_POPUP_COVER) continue;
+        const uint32_t kind = gr_id_kind(p->hits.items[i].id);
+        for (size_t k = p->hits.count; k-- > 0;)
+            if (gr_id_kind(p->hits.items[k].id) != kind && gr_rectf_has(p->hits.items[k].r, x, y)) return p->hits.items[k].id;
+        return GR_HIT_NONE;
+    }
+    return gr_hit_at(p, x, y, NULL);
+}
+
 void gr_panel_context(GrPanel* p, float x, float y) {
     if (!p->context || p->active != GR_HIT_NONE) return;
-    Call c = { .p = p, .kind = C_CONTEXT, .id = gr_hit_at(p, x, y, NULL), .x = x, .y = y };
+    gr_tooltip_hide();
+    p->focused = true;          /* what it chooses may need the keyboard (a name to write) */
+    g_last = p;
+    Call c = { .p = p, .kind = C_CONTEXT, .id = under_menu(p, x, y), .x = x, .y = y };
     call(&c);
 }
 
@@ -203,4 +223,4 @@ void gr_panel_set_visible(GrPanel* p, bool on) {
     if (p->visible) { Call c = { .p = p, .kind = C_VISIBLE, .flag = on }; if (!on || gr_comp_ok(p->comp)) { if (gr_comp_ok(p->comp)) call(&c); else run_call(&c); } }
 }
 
-void gr_panel_free(GrPanel* p) { gr_tooltip_forget(p); gr_vec_free(&p->hits); gr_vec_free(&p->tips); }
+void gr_panel_free(GrPanel* p) { if (g_last == p) g_last = NULL; gr_tooltip_forget(p); gr_vec_free(&p->hits); gr_vec_free(&p->tips); }

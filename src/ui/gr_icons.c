@@ -90,7 +90,12 @@ static const char* const k_KEYFRAME[] = { "M8 1.8L14.2 8L8 14.2L1.8 8Z" };
 static const char* const k_SLIDERS[] = { "M2 4.6H8.2", "M12.2 4.6H14", "M8.4 4.6a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0 -3.8 0", "M2 11.4H3.8", "M7.8 11.4H14", "M4 11.4a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0 -3.8 0" };
 static const char* const k_MORE[] = { "M1.8 8a1.4 1.4 0 1 0 2.8 0a1.4 1.4 0 1 0 -2.8 0", "M6.6 8a1.4 1.4 0 1 0 2.8 0a1.4 1.4 0 1 0 -2.8 0", "M11.4 8a1.4 1.4 0 1 0 2.8 0a1.4 1.4 0 1 0 -2.8 0" };
 
+static const char* const k_DUPLICATE[] = { "M6.4 5.2H12.8A1.2 1.2 0 0 1 14 6.4V12.8A1.2 1.2 0 0 1 12.8 14H6.4A1.2 1.2 0 0 1 5.2 12.8V6.4A1.2 1.2 0 0 1 6.4 5.2Z", "M2.8 10.6A1 1 0 0 1 2 9.6V3.2A1.2 1.2 0 0 1 3.2 2H9.6A1 1 0 0 1 10.6 2.8", "M9.6 7.4V11.8", "M7.4 9.6H11.8" };
+static const char* const k_PENCIL[] = { "M10.9 2.6L13.4 5.1L5.4 13.1L2.2 13.8L2.9 10.6Z", "M9.2 4.3L11.7 6.8" };
+
 static const GrSvg kIcons[GR_ICON_COUNT] = {
+    [GR_ICON_DUPLICATE] = { k_DUPLICATE, 4, 16.0f, 16.0f, 1.4f, false },
+    [GR_ICON_PENCIL] = { k_PENCIL, 2, 16.0f, 16.0f, 1.4f, false },
     [GR_ICON_EYE] = { k_EYE, 2, 16.0f, 16.0f, 1.5f, false },
     [GR_ICON_EYE_OFF] = { k_EYE_OFF, 3, 16.0f, 16.0f, 1.5f, false },
     [GR_ICON_LOCK] = { k_LOCK, 3, 16.0f, 16.0f, 1.5f, false },

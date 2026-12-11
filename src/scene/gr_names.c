@@ -200,7 +200,7 @@ void gr_target_text(GrProduction* P, GrObjType type, GrObjId id, GrObjId scene, 
 
 /* ---- The list of them ---- */
 
-typedef struct Coll { GrNameList* out; } Coll;
+typedef struct Coll { GrProduction* P; GrNameList* out; } Coll;
 static void entry(GrNameList* l, const wchar_t* name, bool cls, int uses, int steps) {
     for (size_t i = 0; i < l->count; ++i)
         if (l->items[i].cls == cls && (cls ? !wcscmp(l->items[i].name, name) : !_wcsicmp(l->items[i].name, name))) { l->items[i].uses += uses; l->items[i].steps += steps; return; }
@@ -213,10 +213,18 @@ static void entry(GrNameList* l, const wchar_t* name, bool cls, int uses, int st
     gr_vec_push(l, e);
 }
 static bool collect(void* ctx, GrObjType type, void* obj, GrObjId id, const GrScene* sc) {
-    (void)id; (void)sc;
+    (void)id;
     Coll* c = (Coll*)ctx;
-    if (gr_name_id(type, obj)[0]) entry(c->out, gr_name_id(type, obj), false, 1, 0);
-    for (const wchar_t* s = gr_name_classes(type, obj); *s;) { wchar_t w[32]; if (take_word(&s, w)) entry(c->out, w, true, 1, 0); else s++; }
+    /* What a draft's layer has and its live one has too is counted once; what only the draft has, is its own */
+    const void* live = NULL;
+    if (type == GR_OBJ_LAYER && sc && sc->draft_of && ((const GrLayer*)obj)->origin) {
+        GrScene* from = gr_scene_get(c->P, sc->draft_of);
+        if (from) live = gr_layer_get(from, ((const GrLayer*)obj)->origin, NULL);
+    }
+    if (type == GR_OBJ_SCENE && ((const GrScene*)obj)->draft_of) live = gr_scene_get(c->P, ((const GrScene*)obj)->draft_of);
+    const wchar_t* tag = gr_name_id(type, obj);
+    if (tag[0]) entry(c->out, tag, false, !(live && !_wcsicmp(gr_name_id(type, (void*)live), tag)), 0);
+    for (const wchar_t* s = gr_name_classes(type, obj); *s;) { wchar_t w[32]; if (take_word(&s, w)) entry(c->out, w, true, !(live && gr_class_has(gr_name_classes(type, (void*)live), w)), 0); else s++; }
     return true;
 }
 /* The ids and classes a target names */
@@ -236,8 +244,8 @@ static int by_name(const void* a, const void* b) {
 
 void gr_names_list(GrProduction* P, GrNameList* out) {
     gr_vec_clear(out);
-    Coll c = { out };
-    each(P, 0, false, collect, &c);
+    Coll c = { P, out };
+    each(P, 0, true, collect, &c);
     for (size_t i = 0; i < P->tasks.count; ++i) {
         const GrTask* t = &P->tasks.items[i];
         for (size_t k = 0; k < t->steps.count; ++k) in_target(out, t->steps.items[k].target);
@@ -315,4 +323,110 @@ bool gr_names_rename(GrProduction* P, bool cls, const wchar_t* old, const wchar_
         if (hit) gr_prod_touch(P, GR_OBJ_TASK, t->id);
     }
     return true;
+}
+
+/* ---- Tasks keep finding what is renamed ---------------------------------------------------------------- */
+
+static bool put(GrProduction* P, GrTask* t, wchar_t* target, const wchar_t* to) {
+    if (!wcscmp(target, to)) return false;
+    wcsncpy(target, to, 95);
+    target[95] = 0;
+    gr_prod_touch(P, GR_OBJ_TASK, t->id);
+    return true;
+}
+
+/* A layer of `scene` called `old`, now `name`: what a target that meant it should say (false: it meant another) */
+static bool layer_meant(GrProduction* P, const GrTask* t, const wchar_t* target, const GrScene* sc, const wchar_t* old) {
+    const size_t n = wcslen(sc->name);
+    if (!wcsncmp(target, sc->name, n) && target[n] == L'/') return !wcscmp(target + n + 1, old);
+    if (wcscmp(target, old)) return false;
+    if (t->scene == sc->id) return true;
+    GrTargets ts;                               /* by its name alone: if nothing is called that any more, it was this one */
+    gr_targets(P, target, 0, &ts);
+    const bool other = ts.n > 0;
+    gr_targets_free(&ts);
+    return !other;
+}
+
+static void layer_renamed(GrProduction* P, GrObjId scene, GrObjId layer, const wchar_t* old) {
+    const GrScene* sc = gr_scene_get(P, scene);
+    if (!sc) return;
+    /* another of that name below it, in the same scene: that is the one a name finds */
+    for (size_t i = 0; i < sc->layers.count && sc->layers.items[i].id != layer; ++i) if (!wcscmp(sc->layers.items[i].name, old)) return;
+    wchar_t to[96] = L"";
+    for (size_t i = 0; i < P->tasks.count; ++i) {
+        GrTask* t = &P->tasks.items[i];
+        for (size_t k = 0; k < t->steps.count + t->tracks.count; ++k) {
+            wchar_t* tg = k < t->steps.count ? t->steps.items[k].target : t->tracks.items[k - t->steps.count].target;
+            if (!layer_meant(P, t, tg, sc, old)) continue;
+            if (!to[0]) gr_target_text(P, GR_OBJ_LAYER, layer, scene, to, 96);
+            if (to[0]) put(P, t, tg, to);
+        }
+    }
+}
+
+void gr_name_follow(GrProduction* P, GrObjType type, GrObjId id, const wchar_t* old) {
+    if (!old[0] || !P->tasks.count) return;
+    if (type == GR_OBJ_LAYER) {
+        for (size_t i = 0; i < P->scenes.count; ++i)
+            if (!P->scenes.items[i].draft_of && gr_layer_get(&P->scenes.items[i], id, NULL)) { layer_renamed(P, P->scenes.items[i].id, id, old); return; }
+        return;                                 /* a draft's: its tasks follow when it is sent */
+    }
+    const wchar_t* name = type == GR_OBJ_SCENE ? (gr_scene_get(P, id) ? gr_scene_get(P, id)->name : NULL) : type == GR_OBJ_SOURCE ? (gr_src_get(P, id) ? gr_src_get(P, id)->name : NULL) :
+                          type == GR_OBJ_BANK ? (gr_bank_get(P, id) ? gr_bank_get(P, id)->name : NULL) : (gr_task_get(P, id) ? gr_task_get(P, id)->name : NULL);
+    if (!name) return;
+    GrObjType ot;
+    const bool other = gr_object_named(P, old, &ot) != NULL;       /* something else is called that: it is what is meant */
+    wchar_t now[64];
+    wcsncpy(now, name, 63);
+    now[63] = 0;
+    const size_t n = wcslen(old);
+    const bool scene_left = type == GR_OBJ_SCENE && gr_scene_find(P, old);
+    for (size_t i = 0; i < P->tasks.count; ++i) {
+        GrTask* t = &P->tasks.items[i];
+        for (size_t k = 0; k < t->steps.count + t->tracks.count; ++k) {
+            GrStep* s = k < t->steps.count ? &t->steps.items[k] : NULL;
+            wchar_t* tg = s ? s->target : t->tracks.items[k - t->steps.count].target;
+            if (type == GR_OBJ_SCENE && !scene_left && !wcsncmp(tg, old, n) && tg[n] == L'/') {
+                wchar_t to[200];
+                swprintf(to, 200, L"%ls%ls", now, tg + n);
+                if (wcslen(to) < 96) put(P, t, tg, to);
+                continue;
+            }
+            /* a step that can only mean this kind of thing means it, whatever else is called the same */
+            const bool sure = s && ((type == GR_OBJ_SCENE && !scene_left && (s->act == GR_ACT_PREVIEW || s->act == GR_ACT_PROGRAM)) || (type == GR_OBJ_TASK && s->act == GR_ACT_RUN));
+            if (!wcscmp(tg, old) && (sure || !other)) put(P, t, tg, now);
+            if (s && type == GR_OBJ_SOURCE && s->act == GR_ACT_SPARE && !wcscmp(s->value, old)) { wcscpy(s->value, now); gr_prod_touch(P, GR_OBJ_TASK, t->id); }
+        }
+    }
+}
+
+void gr_task_rescene(GrProduction* P, GrObjId task, GrObjId scene) {
+    GrTask* t = gr_task_get(P, task);
+    const GrScene* to = scene ? gr_scene_get(P, scene) : NULL;
+    if (to && to->draft_of) { scene = to->draft_of; to = gr_scene_get(P, scene); }
+    if (!t || t->scene == scene) return;
+    const GrScene* from = t->scene ? gr_scene_get(P, t->scene) : NULL;
+    t->scene = scene;
+    gr_prod_touch(P, GR_OBJ_TASK, task);
+    if (!to || !from) return;
+    const size_t n = wcslen(from->name);
+    for (size_t k = 0; k < t->steps.count + t->tracks.count; ++k) {
+        wchar_t* tg = k < t->steps.count ? t->steps.items[k].target : t->tracks.items[k - t->steps.count].target;
+        const wchar_t* layer = NULL;
+        wchar_t name[64], out[200];
+        if (!wcsncmp(tg, from->name, n) && tg[n] == L'/') layer = tg + n + 1;
+        else if (tg[0] == L'#') {               /* one thing's handle: the layer of the same name there is its counterpart */
+            GrTargets ts;
+            gr_targets(P, tg, 0, &ts);
+            if (ts.n == 1 && ts.at[0].type == GR_OBJ_LAYER && ts.at[0].scene == from->id) { wcscpy(name, ((const GrLayer*)ts.at[0].obj)->name); layer = name; }
+            gr_targets_free(&ts);
+            bool there = false;
+            for (size_t i = 0; layer && i < to->layers.count; ++i) there |= !wcscmp(to->layers.items[i].name, layer);
+            if (!there) layer = NULL;
+        }
+        if (!layer) continue;
+        swprintf(out, 200, L"%ls/%ls", to->name, layer);
+        if (wcslen(out) < 96) put(P, t, tg, out);
+    }
 }

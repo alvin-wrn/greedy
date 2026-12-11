@@ -9,7 +9,10 @@
 #include "base/gr_select.h"
 #include "base/gr_settings.h"
 #include "io/gr_devices.h"
+#include "scene/gr_compose.h"
+#include "scene/gr_studio.h"
 #include "ui/gr_controls.h"
+#include "ui/gr_popup.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +21,8 @@
 #include <wctype.h>
 
 enum { HIT_SEARCH = 1, HIT_SCROLL, HIT_NEW_BUS };
-enum { KIND_TAB = 1, KIND_SECTION, KIND_ROW };
+enum { KIND_TAB = 1, KIND_SECTION, KIND_ROW, KIND_POP };
+enum { CMD_PREVIEW, CMD_ADD, CMD_NEW_BUS, CMD_REMOVE, CMD_REMOVE_SURE, CMD_KEEP, CMD_REFRESH };
 enum { TAB_ASIO, TAB_AUDIO, TAB_VIDEO, TABS };
 
 /* A section lists one kind of resource; need and refuse pick among them by state (all, if both are 0) */
@@ -55,6 +59,8 @@ typedef struct View {
     float      px, py;                                 /* the press */
     GrRectF    r_search, list;
     float      row_h, head_h;
+    GrPopup    pop;
+    GrResInfo  pop_of;                                 /* what its menu is about (id 0: nothing) */
     int        sub_res, sub_cmd, sub_sel;
 } View;
 
@@ -251,6 +257,7 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     y += bh + gr_px(ui, 6.0f);
     v->list = (GrRectF){ body.x, y, body.w, fmaxf(0.0f, body.y + body.h - y) };
     draw_rows(v, ui);
+    gr_popup_draw(&v->pop, ui, p, body);
 }
 
 /* ---- Input -------------------------------------------------------------------------------------- */
@@ -262,9 +269,84 @@ static void save(View* v) {
     gr_event_post(GR_EV_LAYOUT, 0, 0, NULL);
 }
 
+/* ---- The menu of a device, or of the list --------------------------------------------------------- */
+
+static const GrResInfo* selected(View* v) {
+    for (int s = 0; s < SECTIONS; ++s)
+        for (int i = 0; kSections[s].tab == v->tab && i < v->count[s]; ++i) if (v->items[s][i].id == v->sel) return &v->items[s][i];
+    return NULL;
+}
+
+/* What can be a layer: what gives picture or sound */
+static bool addable(const GrResInfo* r) { return r->kind != GR_RES_AUDIO_OUT && r->kind != GR_RES_ASIO; }
+
+static void open_menu(View* v, GrRectF at, const GrResInfo* r) {
+    memset(&v->pop_of, 0, sizeof v->pop_of);
+    if (r) v->pop_of = *r;
+    gr_popup_open(&v->pop, KIND_POP, at, 0);
+    GrPopItem* it;
+    if (r) {
+        gr_popup_heading(&v->pop, r->name);
+        GrPreviewSource s;
+        it = gr_popup_add(&v->pop, L"Preview", CMD_PREVIEW, gr_preview_of_res(r->id, &s));
+        if (it) { it->icon = GR_ICON_EYE; wcscpy(it->detail, L"Enter"); }
+        if (addable(r)) {
+            const GrScene* sc = gr_scene_get(gr_studio(), gr_studio_edited());
+            const GrScene* live = sc && sc->draft_of ? gr_scene_get(gr_studio(), sc->draft_of) : sc;
+            it = gr_popup_add(&v->pop, L"Add to the scene", CMD_ADD, sc != NULL);
+            if (it) { it->icon = GR_ICON_PLUS; swprintf(it->detail, 48, L"%.40ls", live ? live->name : L""); }
+        }
+        if (r->kind == GR_RES_ASIO_BUS) {
+            it = gr_popup_add(&v->pop, L"Remove the bus\x2026", CMD_REMOVE, true);
+            if (it) { it->icon = GR_ICON_TRASH; wcscpy(it->detail, L"Del"); }
+        }
+    }
+    if (v->tab == TAB_ASIO) { it = gr_popup_add(&v->pop, L"New bus", CMD_NEW_BUS, true); if (it) it->icon = GR_ICON_PLUS; }
+    it = gr_popup_add(&v->pop, L"Look for devices again", CMD_REFRESH, true);
+    if (it) { it->icon = GR_ICON_REFRESH; wcscpy(it->detail, L"F5"); }
+    gr_panel_damage_all(&v->panel);
+}
+
+/* Programs lose the bus, and it cannot be undone: asked */
+static void ask_remove(View* v, GrRectF at, const GrResInfo* r) {
+    wchar_t t[64];
+    v->pop_of = *r;
+    gr_popup_open(&v->pop, KIND_POP, at, 0);
+    swprintf(t, 64, L"Remove %.40ls for good?", r->name);
+    gr_popup_heading(&v->pop, t);
+    GrPopItem* it = gr_popup_add(&v->pop, L"Remove it", CMD_REMOVE_SURE, true);
+    if (it) { it->icon = GR_ICON_TRASH; wcscpy(it->tip, L"The programs that use it lose it. This cannot be undone"); }
+    gr_popup_add(&v->pop, L"Keep it", CMD_KEEP, true);
+    gr_panel_damage_all(&v->panel);
+}
+
+static void preview(GrResId id) { GrPreviewSource s; if (gr_preview_of_res(id, &s)) gr_preview_show(&s); }
+
+static void run(View* v, int cmd) {
+    const GrRectF at = v->pop.anchor;
+    switch (cmd) {
+        case CMD_PREVIEW: preview(v->pop_of.id); break;
+        case CMD_ADD: {
+            GrProduction* P = gr_studio();
+            const GrObjId scene = gr_studio_edited(), src = gr_scene_get(P, scene) ? gr_compose_source(P, v->pop_of.id, NULL) : 0;
+            const GrObjId l = src ? gr_compose_add(P, scene, src) : 0;
+            if (l) gr_select_object(GR_OBJ_LAYER, l, scene);
+            break;
+        }
+        case CMD_NEW_BUS: gr_cmd_run_name("asio.bus.add", 0); break;
+        case CMD_REMOVE: ask_remove(v, at, &v->pop_of); break;
+        case CMD_REMOVE_SURE: gr_select_clear(); gr_cmd_run_name("asio.bus.remove", (int64_t)v->pop_of.ext); break;
+        case CMD_REFRESH: gr_devices_refresh(GR_DEV_ALL); break;
+        default: break;
+    }
+}
+
 static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool shift, bool ctrl) {
     (void)ctrl;
     View* v = view_of(p);
+    bool mine;
+    const int cmd = gr_popup_press(&v->pop, id, &mine);
+    if (mine) { if (cmd >= 0) run(v, cmd); gr_panel_damage_all(p); return; }
     v->px = x;
     v->py = y;
     const bool was = v->typing;
@@ -291,10 +373,7 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
                 const GrResInfo* it = &v->items[v->rows.items[i].section][v->rows.items[i].item];
                 v->sel = it->id;
                 gr_select_resource(it->id);
-                if (clicks == 2) {                         /* to the Preview */
-                    GrPreviewSource s;
-                    if (gr_preview_of_res(it->id, &s)) gr_preview_show(&s);
-                }
+                if (clicks == 2) preview(it->id);
             }
             gr_panel_damage(p, v->list);
             return;
@@ -334,8 +413,25 @@ static void drag(GrPanel* p, uint32_t id, float x, float y) {
     else if (id == HIT_SCROLL && gr_scroll_drag(&v->scroll, &p->ui, v->list, y)) gr_panel_damage(p, v->list);
 }
 
+static void context(GrPanel* p, uint32_t id, float x, float y) {
+    View* v = view_of(p);
+    const uint32_t i = gr_id_index(id);
+    gr_popup_close(&v->pop);
+    gr_panel_damage_all(p);
+    if (!gr_rectf_has(v->list, x, y)) return;
+    const GrResInfo* r = NULL;
+    if (gr_id_kind(id) == KIND_ROW && i < v->rows.count && v->rows.items[i].item >= 0) {
+        r = &v->items[v->rows.items[i].section][v->rows.items[i].item];
+        v->sel = r->id;
+        v->typing = false;
+        gr_select_resource(r->id);
+    }
+    open_menu(v, (GrRectF){ x, y, 1.0f, 1.0f }, r);
+}
+
 static bool wheel(GrPanel* p, float x, float y, float dy) {
     View* v = view_of(p);
+    if (gr_popup_wheel(&v->pop, x, y, dy)) { gr_panel_damage_all(p); return true; }
     if (!gr_rectf_has(v->list, x, y)) return false;
     if (gr_scroll_by(&v->scroll, dy)) gr_panel_damage(p, v->list);
     return true;
@@ -345,6 +441,7 @@ static void searched(View* v) { v->rows_dirty = true; v->scroll.pos = 0.0f; gr_p
 
 static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
     View* v = view_of(p);
+    if (gr_popup_key(&v->pop, vk)) { gr_panel_damage_all(p); return true; }
     if (ctrl && vk == 'F') { v->typing = true; gr_panel_damage(p, v->r_search); return true; }
     if (ctrl && vk == VK_TAB) { v->tab = (v->tab + (shift ? TABS - 1 : 1)) % TABS; v->rows_dirty = true; save(v); gr_panel_damage_all(p); return true; }
     if (v->typing) {
@@ -355,6 +452,17 @@ static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
         return vk != VK_TAB;
     }
     if (vk == VK_F5) { gr_devices_refresh(GR_DEV_ALL); return true; }
+    if (vk == VK_RETURN && v->sel) { preview(v->sel); return true; }
+    if (vk == VK_DELETE) {
+        const GrResInfo* r = selected(v);
+        if (r && r->kind == GR_RES_ASIO_BUS) {
+            GrRectF at = { v->list.x + gr_px(&p->ui, GR_PAD), v->list.y, 1.0f, 1.0f };
+            for (size_t i = 0; i < v->rows.count; ++i)
+                if (v->rows.items[i].item >= 0 && v->items[v->rows.items[i].section][v->rows.items[i].item].id == r->id) { const GrRectF h = gr_hit_rect(p, gr_id(KIND_ROW, (uint32_t)i)); if (h.w > 0.0f) at = h; }
+            ask_remove(v, at, r);
+        }
+        return true;
+    }
     if (vk != VK_UP && vk != VK_DOWN) return false;
     build_rows(v);
     int at = -1;
@@ -396,6 +504,7 @@ GrPanel* gr_io_panel_create(void) {
     p->wheel = wheel;
     p->key = key;
     p->chr = chr;
+    p->context = context;
     return p;
 }
 
@@ -407,6 +516,7 @@ void gr_io_panel_destroy(GrPanel* p) {
     gr_event_unsubscribe(v->sub_sel);
     for (int s = 0; s < SECTIONS; ++s) free(v->items[s]);
     gr_vec_free(&v->rows);
+    gr_popup_free(&v->pop);
     gr_panel_free(p);
     free(v);
 }

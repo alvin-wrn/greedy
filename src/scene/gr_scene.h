@@ -312,6 +312,8 @@ typedef struct GrProduction {
     GrObjId  next_id;
     uint32_t version;                           /* changes with every change */
     bool     dirty;                             /* not saved since */
+    bool     starting;                          /* devices are still being found: no spare takes over yet */
+    bool     loading;                           /* being read: names are set, not changed */
     wchar_t  error[160];                        /* what the last failed call says */
     /* Lookups the production keeps: by id (a direct table: ids are dense) and by name (a hash). Adding keeps
        them; removing, moving a layer or renaming has them rebuilt at the next lookup. */
@@ -331,6 +333,10 @@ bool      gr_prod_save(GrProduction* P, const wchar_t* path);
 /* The file's contents, malloc'd (NULL: out of memory), to be written elsewhere; the caller clears dirty */
 char*     gr_prod_text(GrProduction* P, size_t* len);
 bool      gr_prod_load(GrProduction* P, const wchar_t* path);   /* replaces what it holds; false: error says why */
+/* How it is now, apart from what is happening (what is on air, what the devices say, preparations that hold
+   nothing of their own), malloc'd; and back to it, all that kept as it is (scene/gr_undo) */
+char*     gr_prod_snapshot(GrProduction* P, size_t* len);
+bool      gr_prod_restore(GrProduction* P, const char* text, size_t len);
 /* Opening the file a production is kept in without ever losing what is there: what can't be read, or not
    whole, is copied aside before anything is saved over it; if not even that can be done, `save` is another file */
 typedef enum GrOpened {
@@ -363,7 +369,9 @@ const wchar_t* gr_src_field_get(const GrSource* s, const char* key);
 GrScene*  gr_scene_add(GrProduction* P, const wchar_t* name, int w, int h, GrRate fps);
 GrScene*  gr_scene_get(GrProduction* P, GrObjId id);
 GrScene*  gr_scene_find(GrProduction* P, const wchar_t* name);
-GrScene*  gr_scene_dup(GrProduction* P, GrObjId id);
+GrScene*  gr_scene_dup(GrProduction* P, GrObjId id);            /* right after it, with a name of its own */
+void      gr_scene_place(GrProduction* P, GrObjId id, GrObjId before);    /* in the list, before another (0: last) */
+bool      gr_scene_on_air(const GrProduction* P, GrObjId id);  /* seen now, or on its way in or out */
 void      gr_scene_remove(GrProduction* P, GrObjId id);
 /* A layer showing `source` on top, fitted inside the canvas keeping the source's shape. NULL: a loop (a scene
    into itself) or no memory; error says which. The pointer lasts until the next layer is added or removed. */
@@ -386,6 +394,14 @@ GrLayer*  gr_layer_group(GrProduction* P, GrScene* sc, const GrObjId* ids, size_
 void      gr_layer_ungroup(GrProduction* P, GrScene* sc, GrObjId group);
 /* A copy above it (a group with all it holds); returns the copy */
 GrLayer*  gr_layer_duplicate(GrProduction* P, GrScene* sc, GrObjId id);
+/* Layers copied (groups with all they hold) and put in a scene, the same one or another: on top of `above`
+   (0: of everything), a little aside in the scene they came from. Returns how many now stand there by
+   themselves, their ids in roots; what can't be there (a source that is gone, a scene inside itself) is left
+   out and error says so. */
+typedef struct GrLayerClip { GR_VEC(GrLayer) layers; GrObjId scene; } GrLayerClip;
+size_t    gr_layers_copy(GrScene* sc, const GrObjId* ids, size_t n, GrLayerClip* out);
+size_t    gr_layers_paste(GrProduction* P, GrScene* sc, const GrLayerClip* c, GrObjId above, GrObjId* roots, size_t cap);
+void      gr_layerclip_free(GrLayerClip* c);
 bool      gr_layer_in(GrScene* sc, GrObjId id, GrObjId group);   /* is it inside the group, at any depth */
 void      gr_layer_set_text(GrProduction* P, GrLayer* l, const wchar_t* text);
 /* A property drawn from an expression (scene/gr_expr); NULL or empty: its own value again. False: a property
@@ -439,6 +455,8 @@ GrTask*   gr_task_add(GrProduction* P, const wchar_t* name);
 GrTask*   gr_task_get(GrProduction* P, GrObjId id);
 GrTask*   gr_task_find(GrProduction* P, const wchar_t* name);
 void      gr_task_remove(GrProduction* P, GrObjId id);
+GrTask*   gr_task_dup(GrProduction* P, GrObjId id);             /* right after it; what sets the original off doesn't set the copy off */
+void      gr_task_place(GrProduction* P, GrObjId id, GrObjId before);     /* in the list, before another (0: last) */
 bool      gr_task_step(GrTask* t, GrActKind act, const wchar_t* target, const char* prop, const wchar_t* value);
 bool      gr_task_param(GrTask* t, const wchar_t* name, const wchar_t* def);
 /* Steps in time order (stable); older waits made into moments. Called on load and before a run. */

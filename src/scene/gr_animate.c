@@ -44,6 +44,8 @@ static void pose(GrAnimator* a, GrProduction* P) {
         GrTargets ts;
         gr_targets(P, k->target, a->scene, &ts);
         for (size_t q = 0; q < ts.n; ++q) {
+            /* only what is in the scene worked on: anything else may be on air */
+            if (ts.at[q].type != GR_OBJ_LAYER || ts.at[q].scene != a->scene) continue;
             const GrProp* p = gr_prop_find(ts.at[q].type, k->prop);
             if (!p) continue;
             const double now = gr_prop_num(ts.at[q].obj, p), v = gr_track_at(k, p->type, a->at_ms);
@@ -60,7 +62,6 @@ bool gr_animate_start(GrAnimator* a, GrProduction* P, GrObjId task, GrObjId scen
     GrTask* t = gr_task_get(P, task);
     const GrScene* sc = gr_scene_get(P, scene);
     if (!t || !sc) return false;
-    if (!t->scene) t->scene = sc->draft_of ? sc->draft_of : sc->id;
     a->on = true;
     a->task = task;
     a->scene = scene;
@@ -80,6 +81,25 @@ void gr_animate_stop(GrAnimator* a, GrProduction* P) {
     }
     gr_vec_free(&a->posed);
     gr_vec_free(&a->seen);
+}
+
+void gr_animate_lift(GrAnimator* a, GrProduction* P) {
+    if (!a->on) return;
+    void (*cb)(void*, GrObjType, GrObjId) = P->changed;
+    const uint32_t version = P->version;
+    const bool dirty = P->dirty;
+    P->changed = NULL;
+    for (size_t i = 0; i < a->posed.count; ++i) {
+        GrPosed* q = &a->posed.items[i];
+        void* o = object_of(P, q);
+        if (!o) continue;
+        const double now = gr_prop_num(o, q->prop);
+        if (now != q->was) gr_prop_set_num(P, q->type, o, q->prop, q->was);
+        q->was = now;
+    }
+    P->changed = cb;
+    P->version = version;
+    P->dirty = dirty;
 }
 
 void gr_animate_seek(GrAnimator* a, GrProduction* P, float ms) {

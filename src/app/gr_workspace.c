@@ -1270,6 +1270,10 @@ bool gr_ws_context(GrWorkspace* ws, float x, float y) {
     GrWsGroup* G = ws->body ? NULL : docked_at(ws, x, y, &h, NULL);
     GrPanel* p = G && h == GR_DOCK_BODY ? gr_group_panel(&G->g) : NULL;
     if (!p) return false;
+    if (p->context && ws->focus != p) {
+        if (ws->focus) { ws->focus->focused = false; gr_panel_damage_all(ws->focus); }
+        ws->focus = p;
+    }
     gr_panel_context(p, x, y);
     return true;
 }
@@ -1299,6 +1303,16 @@ bool gr_ws_wheel(GrWorkspace* ws, float x, float y, float dy) {
     if (!G || h != GR_DOCK_BODY) return false;
     GrPanel* p = gr_group_panel(&G->g);
     return p && gr_panel_wheel(p, x, y, dy);
+}
+
+bool gr_ws_focus(GrWorkspace* ws, GrPanel* p) {
+    const GrWsGroup* G = group_of(ws, p, NULL);
+    if (!G) return false;
+    p->focused = true;
+    if (floating(G)) { if (G->win.hwnd) SetFocus(G->win.hwnd); return false; }
+    if (ws->focus && ws->focus != p) { ws->focus->focused = false; gr_panel_damage_all(ws->focus); }
+    ws->focus = p;
+    return true;
 }
 
 bool gr_ws_key(GrWorkspace* ws, UINT vk, bool ctrl, bool shift) { return ws->focus && gr_panel_key(ws->focus, vk, ctrl, shift); }

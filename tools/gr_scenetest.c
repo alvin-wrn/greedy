@@ -12,6 +12,7 @@
 #include "scene/gr_animate.h"
 #include "scene/gr_layout.h"
 #include "scene/gr_taskedit.h"
+#include "scene/gr_undo.h"
 #include "media/gr_colorscope.h"
 #include "base/gr_clock.h"
 #include "base/gr_hdr.h"
@@ -1459,8 +1460,139 @@ static void animation(void) {
     gr_prod_free(&P);
 }
 
-int main(void) {
-    gr_clock_init();
+/* Scenes, layers and tasks copied, moved, renamed and deleted; and every change taken back */
+static void editing(void) {
+    printf("Editing (copies, the clipboard, names, undo):\n");
+    GrProduction P;
+    gr_prod_init(&P);
+    const GrObjId bank = gr_bank_add(&P, L"Main")->id;
+    const GrObjId cam = device(&P, L"Cam", 1920, 1080, 50, 0)->id;
+    const GrObjId a = gr_scene_add(&P, L"Scene 1", 1920, 1080, (GrRate){ 60, 1 })->id;
+    const GrObjId b = gr_scene_add(&P, L"Scene 2", 1920, 1080, (GrRate){ 60, 1 })->id;
+#define SC(i) gr_scene_get(&P, i)
+    const GrObjId lcam = gr_layer_add(&P, SC(a), cam)->id;
+    const GrObjId grp = gr_layer_add_kind(&P, SC(a), GR_LK_GROUP, 0, 100, 50, 400, 300)->id;
+    const GrObjId in = gr_layer_add_kind(&P, SC(a), GR_LK_RECT, grp, 10, 20, 30, 30)->id;
+    /* Scenes */
+    const GrObjId c1 = gr_scene_dup(&P, a)->id, c2 = gr_scene_dup(&P, a)->id, c3 = gr_scene_dup(&P, c1)->id;
+    CHECK(!wcscmp(SC(c1)->name, L"Scene 1 copy") && !wcscmp(SC(c2)->name, L"Scene 1 copy 2") && !wcscmp(SC(c3)->name, L"Scene 1 copy 3"), "copies have names of their own");
+    CHECK(P.scenes.items[1].id == c2 && P.scenes.items[2].id == c1 && P.scenes.items[3].id == c3 && P.scenes.items[4].id == b, "a copy goes right after its original");
+    CHECK(SC(c1)->layers.count == 3 && SC(c1)->layers.items[2].parent == SC(c1)->layers.items[1].id, "with all it holds, groups pointing at their copies");
+    gr_scene_place(&P, c3, a);
+    CHECK(P.scenes.items[0].id == c3 && gr_scene_get(&P, a)->id == a && gr_scene_find(&P, L"Scene 2")->id == b, "moved in the list, all still found");
+    gr_scene_place(&P, c3, 0);
+    CHECK(P.scenes.items[P.scenes.count - 1].id == c3, "and to the end");
+    /* Layers: a copy, and the clipboard to another scene */
+    const GrObjId d1 = gr_layer_duplicate(&P, SC(a), in)->id, d2 = gr_layer_duplicate(&P, SC(a), in)->id;
+    CHECK(wcscmp(gr_layer_get(SC(a), d1, NULL)->name, gr_layer_get(SC(a), d2, NULL)->name), "two copies of a layer, two names");
+    gr_layer_remove(&P, SC(a), d1);
+    gr_layer_remove(&P, SC(a), d2);
+    GrLayerClip clip = { 0 };
+    GrObjId roots[8];
+    CHECK(gr_layers_copy(SC(a), (GrObjId[]){ grp, in }, 2, &clip) == 2 && clip.scene == a, "a group copied takes what it holds, once");
+    CHECK(gr_layers_paste(&P, SC(b), &clip, 0, roots, 8) == 1 && SC(b)->layers.count == 2, "pasted into another scene");
+    CHECK(SC(b)->layers.items[1].parent == roots[0] && SC(b)->layers.items[0].x == 100.0f, "in the same place, its content inside it");
+    CHECK(gr_layers_paste(&P, SC(a), &clip, grp, roots, 8) == 1 && gr_layer_get(SC(a), roots[0], NULL)->x == 120.0f, "pasted where it came from it stands aside");
+    CHECK(wcscmp(gr_layer_get(SC(a), roots[0], NULL)->name, gr_layer_get(SC(a), grp, NULL)->name), "with another name");
+    size_t i0, i1;
+    gr_layer_get(SC(a), grp, &i0); gr_layer_get(SC(a), roots[0], &i1);
+    CHECK(i1 == i0 + 1, "just above the one selected");
+    CHECK(gr_layers_copy(SC(a), &in, 1, &clip) == 1 && gr_layers_paste(&P, SC(b), &clip, 0, roots, 8) == 1 &&
+          gr_layer_get(SC(b), roots[0], NULL)->x == 110.0f && gr_layer_get(SC(b), roots[0], NULL)->y == 70.0f, "one out of its group stands where it was seen");
+    GrSource* nest = gr_src_add(&P, GR_SRC_SCENE, L"Scene 1 inside");
+    nest->scene = a;
+    const GrObjId nid = nest->id, nl = gr_layer_add(&P, SC(b), nid)->id;
+    gr_layers_copy(SC(b), &nl, 1, &clip);
+    CHECK(gr_layers_paste(&P, SC(a), &clip, 0, roots, 8) == 0 && P.error[0], "a scene is never pasted inside itself");
+    gr_layerclip_free(&clip);
+    /* Tasks: made for a scene, copied, and what they name renamed */
+    const GrObjId t = gr_task_add(&P, L"Fly")->id;
+#define TK(i) gr_task_get(&P, i)
+    TK(t)->scene = a;
+    gr_task_step(TK(t), GR_ACT_PROGRAM, L"Scene 1", "", L"");
+    gr_task_step(TK(t), GR_ACT_SHOW, L"Cam", "", L"");
+    gr_key_put(&P, t, gr_track_of(&P, t, L"Scene 1/Cam", "x", true), 100, 5);
+    GrSignal sig = { GR_SIG_AIR, b, 0, 0, L"Scene 2" };
+    gr_vec_push(&TK(t)->signals, sig);
+    const GrObjId t2 = gr_task_dup(&P, t)->id;
+    CHECK(!wcscmp(TK(t2)->name, L"Fly copy") && TK(t2)->tracks.items[0].keys.count == 1 && TK(t2)->steps.count == 2 && !TK(t2)->signals.count && TK(t2)->scene == a, "a task copied, what sets it off not");
+    CHECK(TK(t2)->tracks.items[0].keys.items != TK(t)->tracks.items[0].keys.items, "with points of its own");
+    gr_prop_set(&P, GR_OBJ_SCENE, SC(a), gr_prop_find(GR_OBJ_SCENE, "name"), L"Opening");
+    CHECK(!wcscmp(TK(t)->steps.items[0].target, L"Opening") && !wcscmp(TK(t)->tracks.items[0].target, L"Opening/Cam"), "a scene renamed: its tasks follow");
+    gr_prop_set(&P, GR_OBJ_LAYER, gr_layer_get(SC(a), lcam, NULL), gr_prop_find(GR_OBJ_LAYER, "name"), L"Wide");
+    CHECK(!wcscmp(TK(t)->tracks.items[0].target, L"Opening/Wide") && !wcscmp(TK(t)->steps.items[1].target, L"Opening/Wide"), "a layer renamed too");
+    GrScene* dr = gr_scene_draft(&P, a, true);
+    const GrObjId drid = dr->id;
+    gr_prop_set(&P, GR_OBJ_LAYER, &dr->layers.items[0], gr_prop_find(GR_OBJ_LAYER, "name"), L"Close");
+    CHECK(!wcscmp(TK(t)->tracks.items[0].target, L"Opening/Wide"), "in a preparation, not yet");
+    gr_scene_send(&P, a);
+    CHECK(!wcscmp(TK(t)->tracks.items[0].target, L"Opening/Close"), "but when it is sent");
+    gr_prop_set(&P, GR_OBJ_SCENE, SC(drid), gr_prop_find(GR_OBJ_SCENE, "name"), L"Start");
+    CHECK(!wcscmp(SC(a)->name, L"Start") && !wcscmp(SC(drid)->name, L"Start") && !wcscmp(TK(t)->tracks.items[0].target, L"Start/Close"), "a preparation is called what its scene is");
+    gr_task_rescene(&P, t, c1);
+    CHECK(TK(t)->scene == c1 && !wcscmp(TK(t)->tracks.items[0].target, L"Scene 1 copy/Close") && !wcscmp(TK(t)->steps.items[0].target, L"Start"), "made for another scene: its layers are that one's, what it switches stays");
+    gr_task_place(&P, t2, t);
+    CHECK(P.tasks.items[0].id == t2 && gr_task_get(&P, t)->id == t, "tasks moved in the list");
+    /* Undo */
+    GrBank* bk = gr_bank_get(&P, bank);
+    gr_bank_program(&P, bk, a);
+    GrUndo u = { 0 };
+    gr_undo_reset(&u, &P);
+    CHECK(!gr_undo_back(&u, &P) && !gr_undo_note(&u, &P), "nothing to undo yet");
+    gr_prop_set_num(&P, GR_OBJ_LAYER, gr_layer_get(SC(a), lcam, NULL), gr_prop_find(GR_OBJ_LAYER, "x"), 77.0);
+    CHECK(gr_undo_note(&u, &P), "a change is a step");
+    gr_scene_remove(&P, b);
+    CHECK(!gr_scene_get(&P, b) && !TK(t)->signals.count, "a scene deleted, and what it set off with it");
+    gr_bank_program(&P, gr_bank_get(&P, bank), c2);
+    CHECK(gr_undo_back(&u, &P) && gr_scene_get(&P, b) && SC(b)->layers.count == 4 && TK(t)->signals.count == 1, "deleting it undone: all of it is back");
+    CHECK(gr_bank_get(&P, bank)->program == c2, "what is on air is never switched by it");
+    CHECK(gr_src_get(&P, cam)->res == 1 && gr_src_get(&P, cam)->w == 1920, "nor what the devices say");
+    CHECK(gr_undo_back(&u, &P) && gr_layer_get(SC(a), lcam, NULL)->x == 0.0f && !gr_undo_back(&u, &P), "and the one before, to the first");
+    CHECK(gr_undo_forward(&u, &P) && gr_undo_forward(&u, &P) && !gr_scene_get(&P, b) && gr_layer_get(SC(a), lcam, NULL)->x == 77.0f && !gr_undo_forward(&u, &P), "made again, both");
+    const GrObjId fresh = gr_scene_add(&P, L"New", 100, 100, (GrRate){ 60, 1 })->id;
+    gr_undo_note(&u, &P);
+    gr_bank_program(&P, gr_bank_get(&P, bank), fresh);
+    CHECK(!gr_undo_back(&u, &P) && gr_scene_get(&P, fresh) && P.error[0], "what would take the scene on air away is refused");
+    gr_bank_program(&P, gr_bank_get(&P, bank), a);
+    CHECK(gr_undo_back(&u, &P) && !gr_scene_get(&P, fresh), "off air, it goes");
+    const GrObjId n2 = gr_scene_add(&P, L"Other", 100, 100, (GrRate){ 60, 1 })->id;
+    CHECK(n2 != fresh && !gr_undo_forward(&u, &P), "a new change: nothing to make again, and ids are never used twice");
+    gr_task_run(&P, t2, NULL, 0, 0);
+    GrRun run; memset(&run, 0, sizeof run); run.task = t2; run.wake = MS(1e6);
+    gr_vec_push(&P.runs, run);
+    gr_undo_back(&u, &P);
+    CHECK(P.runs.count >= 1, "a task running goes on");
+    /* a preparation left untouched is no step, and goes on over an undo */
+    gr_prod_free(&P);
+    gr_prod_init(&P);
+    const GrObjId s = gr_scene_add(&P, L"S", 100, 100, (GrRate){ 60, 1 })->id;
+    const GrObjId r = gr_layer_add_kind(&P, SC(s), GR_LK_RECT, 0, 0, 0, 10, 10)->id;
+    gr_undo_reset(&u, &P);
+    const GrObjId sd = gr_scene_draft(&P, s, true)->id;
+    CHECK(!gr_undo_note(&u, &P), "opening a preparation is no change");
+    gr_prop_set_num(&P, GR_OBJ_LAYER, gr_layer_get(SC(s), r, NULL), gr_prop_find(GR_OBJ_LAYER, "x"), 5.0);
+    gr_undo_back(&u, &P);
+    CHECK(gr_scene_get(&P, sd) && SC(sd)->draft_of == s && gr_layer_get(SC(s), r, NULL)->x == 0.0f, "it goes on, by the same id");
+    /* posed while it is animated: what is kept is what it is */
+    const GrObjId at = gr_task_add(&P, L"A")->id;
+    gr_key_put(&P, at, gr_track_of(&P, at, L"S/Rectangle 1", "x", true), 0, 50);
+    GrAnimator an = { 0 };
+    gr_animate_start(&an, &P, at, s, 0);
+    CHECK(gr_layer_get(SC(s), r, NULL)->x == 50.0f, "posed");
+    const uint32_t ver = P.version;
+    gr_animate_lift(&an, &P);
+    CHECK(gr_layer_get(SC(s), r, NULL)->x == 0.0f, "lifted: as it is");
+    gr_animate_lift(&an, &P);
+    CHECK(gr_layer_get(SC(s), r, NULL)->x == 50.0f && P.version == ver, "and posed again, unnoticed");
+    gr_animate_stop(&an, &P);
+    CHECK(gr_layer_get(SC(s), r, NULL)->x == 0.0f, "ends as it was");
+    gr_undo_free(&u);
+#undef SC
+#undef TK
+    gr_prod_free(&P);
+}
+
+int main(void) {    gr_clock_init();
     expressions();
     design();
     preparation();
@@ -1470,6 +1602,7 @@ int main(void) {
     hdr_math();
     timelines();
     layouts();
+    editing();
     taskedits();
     studio();
     grading();

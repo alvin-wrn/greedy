@@ -269,9 +269,16 @@ void gr_prop_get(const void* obj, const GrProp* p, wchar_t* out, int cap) {
 static GrObjId id_by_name(GrProduction* P, const wchar_t* s);
 static void stale(GrProduction* P);
 static bool parent_ok(GrProduction* P, const GrLayer* l, GrObjId parent);
+static GrScene* draft_of(GrProduction* P, GrObjId scene);
+static void copy_name(wchar_t* dst, size_t cap, const wchar_t* src);
 
 bool gr_prop_set(GrProduction* P, GrObjType t, void* obj, const GrProp* p, const wchar_t* text) {
     while (*text == L' ') text++;
+    /* a draft is called what its scene is */
+    if (t == GR_OBJ_SCENE && p->off == offsetof(GrScene, name) && ((const GrScene*)obj)->draft_of && !P->loading) {
+        GrScene* live = gr_scene_get(P, ((const GrScene*)obj)->draft_of);
+        if (live) return gr_prop_set(P, t, live, p, text);
+    }
     char* base = (char*)obj + p->off;
     /* Relative: "+=n", "-=n" on numbers */
     if ((text[0] == L'+' || text[0] == L'-') && text[1] == L'=' && p->type != GR_P_TEXT && p->type != GR_P_STR) {
@@ -288,6 +295,18 @@ bool gr_prop_set(GrProduction* P, GrObjType t, void* obj, const GrProp* p, const
                 text = tidy;
             }
             const size_t cap = p->size / sizeof(wchar_t);
+            if (!strcmp(p->name, "name")) {
+                /* what is called so in tasks follows; a scene's draft too */
+                wchar_t old[64];
+                copy_name(old, 64, (const wchar_t*)base);
+                copy_name((wchar_t*)base, cap, text);
+                if (wcscmp(old, (const wchar_t*)base)) {
+                    GrScene* d = t == GR_OBJ_SCENE && !P->loading ? draft_of(P, *(const GrObjId*)obj) : NULL;
+                    if (d) copy_name(d->name, GR_COUNT(d->name), (const wchar_t*)base);
+                    if (!P->loading) gr_name_follow(P, t, *(const GrObjId*)obj, old);
+                }
+                break;
+            }
             wcsncpy((wchar_t*)base, text, cap - 1);
             ((wchar_t*)base)[cap - 1] = 0;
             break;
@@ -728,12 +747,191 @@ static void copy_layers(GrProduction* P, GrScene* dst, const GrScene* src, bool 
     remap_parents(dst->layers.items + base, src->layers.items, n);
 }
 
+static size_t mark_subtree(const GrScene* sc, GrObjId id, uint8_t* mark);
+static bool contains(GrProduction* P, GrObjId outer, GrObjId inner, int depth);
+
+/* ---- Copies, order, the clipboard ------------------------------------------------------------------ */
+
+typedef bool (*NameTaken)(void* ctx, const wchar_t* name);
+/* "Scene 1" copied: "Scene 1 copy", then "Scene 1 copy 2"...; a copy of a copy counts on from it */
+static void copy_label(const wchar_t* from, NameTaken taken, void* ctx, wchar_t out[64]) {
+    wchar_t base[64];
+    copy_name(base, 64, from);
+    size_t n = wcslen(base), d = n;
+    while (d && iswdigit(base[d - 1])) d--;
+    if (d < n && d > 5 && !wcsncmp(base + d - 6, L" copy ", 6)) base[d - 6] = 0;
+    else if (n > 5 && !wcscmp(base + n - 5, L" copy")) base[n - 5] = 0;
+    for (int k = 1; k < 100000; ++k) {
+        wchar_t tail[16];
+        if (k == 1) wcscpy(tail, L" copy"); else swprintf(tail, 16, L" copy %d", k);
+        const size_t room = 63 - wcslen(tail);
+        wchar_t cut[64];
+        copy_name(cut, GR_MIN(room + 1, (size_t)64), base);
+        swprintf(out, 64, L"%ls%ls", cut, tail);
+        if (!taken(ctx, out)) return;
+    }
+}
+static bool scene_taken(void* P, const wchar_t* n) { return gr_scene_find((GrProduction*)P, n) != NULL; }
+static bool task_taken(void* P, const wchar_t* n) { return gr_task_find((GrProduction*)P, n) != NULL; }
+static bool layer_taken(void* sc, const wchar_t* n) {
+    const GrScene* s = (const GrScene*)sc;
+    for (size_t i = 0; i < s->layers.count; ++i) if (!wcscmp(s->layers.items[i].name, n)) return true;
+    return false;
+}
+
+void gr_scene_place(GrProduction* P, GrObjId id, GrObjId before) {
+    size_t i = 0, t = P->scenes.count;
+    while (i < P->scenes.count && P->scenes.items[i].id != id) i++;
+    if (i == P->scenes.count || id == before) return;
+    for (size_t k = 0; before && k < P->scenes.count; ++k) if (P->scenes.items[k].id == before) t = k;
+    if (t > i) t--;
+    if (t == i) return;
+    const GrScene s = P->scenes.items[i];
+    if (t > i) memmove(&P->scenes.items[i], &P->scenes.items[i + 1], (t - i) * sizeof s);
+    else memmove(&P->scenes.items[t + 1], &P->scenes.items[t], (i - t) * sizeof s);
+    P->scenes.items[t] = s;
+    stale(P);
+    touch(P, GR_OBJ_SCENE, id);
+}
+
+void gr_task_place(GrProduction* P, GrObjId id, GrObjId before) {
+    size_t i = 0, t = P->tasks.count;
+    while (i < P->tasks.count && P->tasks.items[i].id != id) i++;
+    if (i == P->tasks.count || id == before) return;
+    for (size_t k = 0; before && k < P->tasks.count; ++k) if (P->tasks.items[k].id == before) t = k;
+    if (t > i) t--;
+    if (t == i) return;
+    const GrTask s = P->tasks.items[i];
+    if (t > i) memmove(&P->tasks.items[i], &P->tasks.items[i + 1], (t - i) * sizeof s);
+    else memmove(&P->tasks.items[t + 1], &P->tasks.items[t], (i - t) * sizeof s);
+    P->tasks.items[t] = s;
+    stale(P);
+    touch(P, GR_OBJ_TASK, id);
+}
+
+bool gr_scene_on_air(const GrProduction* P, GrObjId id) {
+    for (size_t i = 0; id && i < P->banks.count; ++i) {
+        const GrBank* b = &P->banks.items[i];
+        if (b->program == id || (b->running && (b->from == id || b->to == id))) return true;
+    }
+    return false;
+}
+
+GrTask* gr_task_dup(GrProduction* P, GrObjId id) {
+    const GrTask* src = gr_task_get(P, id);
+    if (!src) return NULL;
+    wchar_t name[64];
+    copy_label(src->name, task_taken, P, name);
+    const size_t at = (size_t)(src - P->tasks.items);
+    const GrObjId after = at + 1 < P->tasks.count ? P->tasks.items[at + 1].id : 0;
+    GrTask* d = gr_task_add(P, name);
+    if (!d) return NULL;
+    src = &P->tasks.items[at];
+    bool ok = true;
+    d->scene = src->scene;
+    d->loop = src->loop;
+    VEC_COPY(&d->params, &src->params);
+    VEC_COPY(&d->steps, &src->steps);
+    VEC_COPY(&d->tracks, &src->tracks);
+    for (size_t i = 0; i < d->tracks.count; ++i) VEC_COPY(&d->tracks.items[i].keys, &src->tracks.items[i].keys);
+    /* what sets the original off doesn't set the copy off too: the same key would run both */
+    const GrObjId nid = d->id;
+    if (!ok) { gr_task_remove(P, nid); swprintf(P->error, 160, L"Out of memory"); return NULL; }
+    if (after) gr_task_place(P, nid, after);
+    touch(P, GR_OBJ_TASK, nid);
+    return gr_task_get(P, nid);
+}
+
+void gr_layerclip_free(GrLayerClip* c) {
+    for (size_t i = 0; i < c->layers.count; ++i) layer_free(&c->layers.items[i]);
+    gr_vec_free(&c->layers);
+    c->scene = 0;
+}
+
+size_t gr_layers_copy(GrScene* sc, const GrObjId* ids, size_t n, GrLayerClip* out) {
+    gr_layerclip_free(out);
+    if (!sc || !sc->layers.count) return 0;
+    uint8_t* mark = (uint8_t*)calloc(sc->layers.count, 1);
+    if (!mark) return 0;
+    for (size_t k = 0; k < n; ++k) mark_subtree(sc, ids[k], mark);
+    out->scene = sc->draft_of ? sc->draft_of : sc->id;
+    for (size_t i = 0; i < sc->layers.count; ++i) {
+        if (!mark[i]) continue;
+        GrLayer l;
+        layer_clone(&l, &sc->layers.items[i]);
+        /* one whose group isn't copied too stands on the canvas, where it is seen */
+        size_t pi;
+        if (l.parent && gr_layer_get(sc, l.parent, &pi) && !mark[pi]) {
+            for (const GrLayer* g = &sc->layers.items[pi]; g; g = g->parent ? gr_layer_get(sc, g->parent, NULL) : NULL) { l.x += g->x; l.y += g->y; }
+        }
+        if (!gr_vec_push(&out->layers, l)) layer_free(&l);
+    }
+    free(mark);
+    return out->layers.count;
+}
+
+size_t gr_layers_paste(GrProduction* P, GrScene* sc, const GrLayerClip* c, GrObjId above, GrObjId* roots, size_t cap) {
+    if (!sc || !c->layers.count) return 0;
+    const bool home = (sc->draft_of ? sc->draft_of : sc->id) == c->scene;
+    const size_t n = c->layers.count;
+    GrLayer* copies = (GrLayer*)malloc(n * sizeof *copies), *orig = (GrLayer*)malloc(n * sizeof *orig);
+    size_t m = 0, made = 0;
+    if (!copies || !orig || !gr_vec_reserve(&sc->layers, sc->layers.count + n)) { free(copies); free(orig); swprintf(P->error, 160, L"Out of memory"); return 0; }
+    for (size_t i = 0; i < n; ++i) {
+        const GrLayer* l = &c->layers.items[i];
+        if (l->kind == GR_LK_SOURCE) {
+            const GrSource* s = gr_src_get(P, l->source);
+            if (!s) { swprintf(P->error, 160, L"\"%ls\" shows a source that is gone", l->name); continue; }
+            if (s->kind == GR_SRC_SCENE && (contains(P, s->scene, sc->id, 0) || (sc->draft_of && contains(P, s->scene, sc->draft_of, 0)))) {
+                swprintf(P->error, 160, L"\"%ls\" shows this scene: it cannot go inside it", s->name);
+                continue;
+            }
+        }
+        orig[m] = *l;
+        layer_clone(&copies[m], l);
+        copies[m].id = new_id(P);
+        copies[m].origin = 0;
+        copies[m].tag[0] = 0;
+        m++;
+    }
+    remap_parents(copies, orig, m);
+    /* its place among the layers: above `above`, inside the group that one is in */
+    size_t ai = 0;
+    const GrLayer* al = above ? gr_layer_get(sc, above, &ai) : NULL;
+    const GrObjId parent = al ? al->parent : 0;
+    float ox = 0.0f, oy = 0.0f;
+    for (const GrLayer* g = parent ? gr_layer_get(sc, parent, NULL) : NULL; g; g = g->parent ? gr_layer_get(sc, g->parent, NULL) : NULL) { ox += g->x; oy += g->y; }
+    size_t at = al ? ai + 1 : sc->layers.count;
+    for (size_t i = 0; i < m; ++i) {
+        GrLayer* l = &copies[i];
+        if (!l->parent) {
+            l->parent = parent;
+            l->x -= ox;
+            l->y -= oy;
+            if (home) { l->x += 20.0f; l->y += 20.0f; }        /* where it can be told from the original */
+            if (layer_taken(sc, l->name)) { wchar_t name[64]; copy_label(l->name, layer_taken, sc, name); copy_name(l->name, GR_COUNT(l->name), name); }
+            if (made < cap) roots[made] = l->id;
+            made++;
+        }
+        memmove(&sc->layers.items[at + 1], &sc->layers.items[at], (sc->layers.count - at) * sizeof(GrLayer));
+        sc->layers.items[at++] = *l;
+        sc->layers.count++;
+    }
+    free(copies);
+    free(orig);
+    if (m) { stale(P); touch(P, GR_OBJ_SCENE, sc->id); }
+    return GR_MIN(made, cap);
+}
+
 GrScene* gr_scene_dup(GrProduction* P, GrObjId id) {
     GrScene* src = gr_scene_get(P, id);
     if (!src) return NULL;
     wchar_t name[64];
-    swprintf(name, 64, L"%ls copy", src->name);
+    copy_label(src->name, scene_taken, P, name);
     const size_t at = (size_t)(src - P->scenes.items);
+    const GrObjId self = src->draft_of ? src->draft_of : id;
+    GrObjId after = 0;                                  /* it goes right after the original */
+    for (size_t i = 0; i + 1 < P->scenes.count; ++i) if (P->scenes.items[i].id == self) after = P->scenes.items[i + 1].id;
     GrScene* d = gr_scene_add(P, name, src->w, src->h, src->fps);
     if (!d) return NULL;
     src = &P->scenes.items[at];                         /* the array may have moved */
@@ -742,9 +940,11 @@ GrScene* gr_scene_dup(GrProduction* P, GrObjId id) {
     copy_layers(P, d, src, false);
     for (size_t i = 0; i < src->guides.count; ++i) gr_vec_push(&d->guides, src->guides.items[i]);
     for (size_t i = 0; i < src->params.count; ++i) gr_vec_push(&d->params, src->params.items[i]);
+    const GrObjId nid = d->id;
     stale(P);
-    touch(P, GR_OBJ_SCENE, d->id);
-    return d;
+    if (after) gr_scene_place(P, nid, after);
+    touch(P, GR_OBJ_SCENE, nid);
+    return gr_scene_get(P, nid);
 }
 
 void gr_scene_remove(GrProduction* P, GrObjId id) {
@@ -764,6 +964,12 @@ void gr_scene_remove(GrProduction* P, GrObjId id) {
             P->scenes.count--;
             break;
         }
+    /* tasks made for it are for none in particular now; those it set off by coming on air, not any more */
+    for (size_t i = 0; i < P->tasks.count; ++i) {
+        GrTask* t = &P->tasks.items[i];
+        if (t->scene == id) t->scene = 0;
+        for (size_t k = t->signals.count; k-- > 0;) if (t->signals.items[k].kind == GR_SIG_AIR && t->signals.items[k].a == id) gr_vec_remove(&t->signals, k);
+    }
     stale(P);
     touch(P, GR_OBJ_SCENE, id);
 }
@@ -1096,7 +1302,7 @@ GrLayer* gr_layer_duplicate(GrProduction* P, GrScene* sc, GrObjId id) {
     remap_parents(copies, orig, n);
     copies[0].parent = keep;
     wchar_t name[64];
-    swprintf(name, 64, L"%ls copy", orig[0].name);
+    copy_label(orig[0].name, layer_taken, sc, name);
     copy_name(copies[0].name, GR_COUNT(copies[0].name), name);
     memmove(&sc->layers.items[ri + 2], &sc->layers.items[ri + 1], (count - ri - 1) * sizeof(GrLayer));
     sc->layers.items[ri + 1] = copies[0];
@@ -1229,6 +1435,16 @@ bool gr_scene_send(GrProduction* P, GrObjId scene) {
     }
     /* groups: from the draft's ids to the live ones */
     remap_parents(nl, d->layers.items, d->layers.count);
+    /* those renamed in it: the tasks that name them follow, once they are live */
+    typedef struct Was { GrObjId id; wchar_t name[64]; } Was;
+    GR_VEC(Was) was = { 0 };
+    for (size_t i = 0; i < d->layers.count; ++i) {
+        const GrLayer* b = gr_layer_get(live, nl[i].id, NULL);
+        if (!b || !wcscmp(b->name, nl[i].name)) continue;
+        Was w = { b->id, L"" };
+        copy_name(w.name, 64, b->name);
+        gr_vec_push(&was, w);
+    }
     free_layers(live);
     live->layers.items = nl;
     live->layers.count = live->layers.cap = d->layers.count;
@@ -1238,6 +1454,8 @@ bool gr_scene_send(GrProduction* P, GrObjId scene) {
     live->params.count = 0;
     for (size_t i = 0; i < d->params.count; ++i) gr_vec_push(&live->params, d->params.items[i]);
     stale(P);
+    for (size_t i = 0; i < was.count; ++i) gr_name_follow(P, GR_OBJ_LAYER, was.items[i].id, was.items[i].name);
+    gr_vec_free(&was);
     touch(P, GR_OBJ_SCENE, scene);
     return true;
 }
@@ -2011,7 +2229,7 @@ void gr_prod_resolve(GrProduction* P) {
        picture jump back and forth: going back is the operator's call) */
     for (size_t i = 0; i < P->sources.count; ++i) {
         GrSource* s = &P->sources.items[i];
-        if (!s->auto_spare || present(P, s)) continue;
+        if (!s->auto_spare || P->starting || present(P, s)) continue;
         const GrSource* cur = s->using_spare ? gr_src_get(P, s->using_spare) : NULL;
         if (cur && present(P, cur)) continue;
         GrObjId next = 0;
@@ -2676,7 +2894,8 @@ static void out_head(Out* o, const char* indent, const char* what, GrObjId id) {
     out_str(o, indent); out_str(o, what); out_chr(o, ' '); out_u64(o, id); out_chr(o, '\n');
 }
 
-char* gr_prod_text(GrProduction* P, size_t* len) {
+/* plain: without the drafts that hold nothing of their own */
+static char* prod_text(GrProduction* P, size_t* len, bool plain) {
     Out o = { 0 };
     out_str(&o, "greedy production 1\n");
     for (size_t i = 0; i < P->sources.count; ++i) {
@@ -2698,6 +2917,7 @@ char* gr_prod_text(GrProduction* P, size_t* len) {
     }
     for (size_t i = 0; i < P->scenes.count; ++i) {
         const GrScene* sc = &P->scenes.items[i];
+        if (plain && sc->draft_of && !gr_scene_pending(P, sc->draft_of)) continue;
         out_head(&o, "", "scene", sc->id);
         out_props(&o, "  ", GR_OBJ_SCENE, sc);
         for (size_t k = 0; k < sc->guides.count; ++k) { char g[48]; snprintf(g, sizeof g, "  guide = %c %g\n", sc->guides.items[k].vertical ? 'v' : 'h', sc->guides.items[k].at); out_str(&o, g); }
@@ -2775,6 +2995,8 @@ char* gr_prod_text(GrProduction* P, size_t* len) {
     *len = o.n;
     return o.p;
 }
+
+char* gr_prod_text(GrProduction* P, size_t* len) { return prod_text(P, len, false); }
 
 bool gr_prod_save(GrProduction* P, const wchar_t* path) {
     Out o = { 0 };
@@ -2906,6 +3128,8 @@ static bool head(const char* s, const char* word, size_t n, unsigned* id) {
 
 typedef enum Loaded { LOAD_OK, LOAD_CUT, LOAD_BAD, LOAD_UNREAD, LOAD_NOMEM } Loaded;
 
+static Loaded parse(GrProduction* P, char* text, size_t got, const wchar_t* path);
+
 static Loaded load_file(GrProduction* P, const wchar_t* path) {
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (h == INVALID_HANDLE_VALUE) { swprintf(P->error, 160, L"Cannot open %ls", path); return LOAD_UNREAD; }
@@ -2918,7 +3142,15 @@ static Loaded load_file(GrProduction* P, const wchar_t* path) {
     if (!read) { free(text); swprintf(P->error, 160, L"Cannot read %ls", path); return LOAD_UNREAD; }
     text[got] = 0;
     if (strncmp(text, "greedy production", 17)) { free(text); swprintf(P->error, 160, L"Not a Greedy production"); return LOAD_BAD; }
+    const Loaded r = parse(P, text, got, path);
+    free(text);
+    return r;
+}
+
+/* What P holds replaced with what the text says (the text is written on) */
+static Loaded parse(GrProduction* P, char* text, size_t got, const wchar_t* path) {
     gr_prod_free(P);
+    P->loading = true;
     GrObjType cur = GR_OBJ_TYPES;
     size_t ci = 0;                  /* index of the object being read */
     bool in_layer = false, ok = true;
@@ -3093,7 +3325,7 @@ static Loaded load_file(GrProduction* P, const wchar_t* path) {
     }
     /* ended inside something, or with more after a nought: not as it was written */
     const bool cut = cur != GR_OBJ_TYPES || in_layer || (size_t)(line - text) < got;
-    free(text);
+    P->loading = false;
     for (size_t i = 0; i < P->tasks.count; ++i) gr_task_sort(&P->tasks.items[i]);
     stale(P);                                   /* ids and names were set as read */
     P->next_id = maxid + 1;
@@ -3101,6 +3333,107 @@ static Loaded load_file(GrProduction* P, const wchar_t* path) {
     touch(P, GR_OBJ_TYPES, 0);
     P->dirty = false;
     return !ok ? LOAD_NOMEM : cut ? LOAD_CUT : LOAD_OK;
+}
+
+/* ---- As it was: snapshots (scene/gr_undo) ----------------------------------------------------------- */
+
+/* What is happening rather than what was made: not part of a snapshot, and kept when one is restored */
+typedef struct LiveSrc { GrObjId id, spare; GrResId res; int res_kind, w, h, mark; wchar_t key[200]; wchar_t path[MAX_PATH]; GrRate fps; uint32_t fourcc, channels, rate; GrTime latency; } LiveSrc;
+
+char* gr_prod_snapshot(GrProduction* P, size_t* len) {
+    const size_t ns = P->sources.count, nb = P->banks.count;
+    GrSource* s0 = (GrSource*)malloc((ns ? ns : 1) * sizeof *s0);
+    GrBank* b0 = (GrBank*)malloc((nb ? nb : 1) * sizeof *b0);
+    char* text = NULL;
+    if (s0 && b0) {
+        if (ns) memcpy(s0, P->sources.items, ns * sizeof *s0);
+        if (nb) memcpy(b0, P->banks.items, nb * sizeof *b0);
+        for (size_t i = 0; i < ns; ++i) {
+            GrSource* s = &P->sources.items[i];
+            s->play_mark = -1;
+            if (s->kind != GR_SRC_DEVICE && s->kind != GR_SRC_FILE) continue;
+            s->w = s->h = 0; s->fps = (GrRate){ 0, 1 }; s->fourcc = s->channels = s->rate = 0; s->latency = 0; s->using_spare = 0;
+        }
+        for (size_t i = 0; i < nb; ++i) P->banks.items[i].program = P->banks.items[i].preview = 0;
+        text = prod_text(P, len, true);
+        if (ns) memcpy(P->sources.items, s0, ns * sizeof *s0);
+        if (nb) memcpy(P->banks.items, b0, nb * sizeof *b0);
+    }
+    free(s0);
+    free(b0);
+    return text;
+}
+
+bool gr_prod_restore(GrProduction* P, const char* text, size_t len) {
+    if (len < 17 || strncmp(text, "greedy production", 17)) return false;
+    const size_t ns = P->sources.count, nb = P->banks.count;
+    size_t nd = 0;
+    typedef struct Draft { GrObjId id, of; } Draft;
+    LiveSrc* ls = (LiveSrc*)malloc((ns ? ns : 1) * sizeof *ls);
+    GrBank* lb = (GrBank*)malloc((nb ? nb : 1) * sizeof *lb);
+    Draft* dr = (Draft*)malloc((P->scenes.count ? P->scenes.count : 1) * sizeof *dr);
+    char* copy = (char*)malloc(len + 1);
+    if (!ls || !lb || !dr || !copy) { free(ls); free(lb); free(dr); free(copy); swprintf(P->error, 160, L"Out of memory"); return false; }
+    memcpy(copy, text, len);
+    copy[len] = 0;
+    for (size_t i = 0; i < ns; ++i) {
+        const GrSource* s = &P->sources.items[i];
+        LiveSrc* q = &ls[i];
+        *q = (LiveSrc){ .id = s->id, .spare = s->using_spare, .res = s->res, .res_kind = s->res_kind, .w = s->w, .h = s->h, .mark = s->play_mark, .fps = s->fps,
+                        .fourcc = s->fourcc, .channels = s->channels, .rate = s->rate, .latency = s->latency };
+        wcscpy(q->key, s->key);
+        wcscpy(q->path, s->path);
+    }
+    if (nb) memcpy(lb, P->banks.items, nb * sizeof *lb);
+    for (size_t i = 0; i < P->scenes.count; ++i) if (P->scenes.items[i].draft_of) dr[nd++] = (Draft){ P->scenes.items[i].id, P->scenes.items[i].draft_of };
+    /* what runs goes on running: the runs and the moves are kept aside, with what isn't saved */
+    void (*cb)(void*, GrObjType, GrObjId) = P->changed;
+    const GrObjId next = P->next_id;
+    const uint32_t version = P->version;
+    const bool starting = P->starting;
+    GrProduction keep;
+    gr_prod_init(&keep);
+    memcpy(&keep.runs, &P->runs, sizeof keep.runs);
+    memcpy(&keep.anims, &P->anims, sizeof keep.anims);
+    memset(&P->runs, 0, sizeof P->runs);
+    memset(&P->anims, 0, sizeof P->anims);
+    P->changed = NULL;
+    const Loaded r = parse(P, copy, len, L"a snapshot");
+    free(copy);
+    memcpy(&P->runs, &keep.runs, sizeof P->runs);
+    memcpy(&P->anims, &keep.anims, sizeof P->anims);
+    for (size_t i = P->runs.count; i-- > 0;) if (!gr_task_get(P, P->runs.items[i].task)) gr_vec_remove(&P->runs, i);
+    for (size_t i = 0; i < ns; ++i) {
+        GrSource* s = gr_src_get(P, ls[i].id);
+        if (!s) continue;
+        s->play_mark = ls[i].mark;
+        if (s->kind != GR_SRC_DEVICE && s->kind != GR_SRC_FILE) continue;
+        if (ls[i].spare && gr_src_get(P, ls[i].spare)) s->using_spare = ls[i].spare;
+        if (s->res_kind != ls[i].res_kind || wcscmp(s->key, ls[i].key) || wcscmp(s->path, ls[i].path)) continue;
+        s->res = ls[i].res; s->w = ls[i].w; s->h = ls[i].h; s->fps = ls[i].fps; s->fourcc = ls[i].fourcc;
+        s->channels = ls[i].channels; s->rate = ls[i].rate; s->latency = ls[i].latency;
+    }
+    for (size_t i = 0; i < nb; ++i) {
+        GrBank* b = gr_bank_get(P, lb[i].id);
+        if (!b) continue;
+        b->program = gr_scene_get(P, lb[i].program) ? lb[i].program : 0;
+        b->preview = gr_scene_get(P, lb[i].preview) ? lb[i].preview : 0;
+        b->seen = lb[i].seen;
+        if (lb[i].running && gr_scene_get(P, lb[i].to)) { b->running = true; b->manual = lb[i].manual; b->t0 = lb[i].t0; b->pos = lb[i].pos; b->from = lb[i].from; b->to = lb[i].to; }
+    }
+    P->next_id = GR_MAX(P->next_id, next);
+    /* a preparation that held nothing yet isn't in a snapshot: it goes on, by the same id */
+    for (size_t i = 0; i < nd; ++i) {
+        if (gr_scene_get(P, dr[i].id) || draft_of(P, dr[i].of)) continue;
+        GrScene* d = gr_scene_draft(P, dr[i].of, true);
+        if (d) { d->id = dr[i].id; stale(P); }
+    }
+    P->starting = starting;
+    P->changed = cb;
+    P->version = version;                       /* whatever was kept for the version before is of another one */
+    touch(P, GR_OBJ_TYPES, 0);
+    free(ls); free(lb); free(dr);
+    return r == LOAD_OK;
 }
 
 bool gr_prod_load(GrProduction* P, const wchar_t* path) {
