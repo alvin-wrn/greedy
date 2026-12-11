@@ -4,6 +4,7 @@
 #include "gfx/gr_textpath.h"
 #include "base/gr_jobs.h"
 #include "base/gr_map.h"
+#include "scene/gr_proc.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -210,10 +211,65 @@ static const char kHlsl[] =
 "    if (a0.w < 0.5) return s;\n"
 "    return blend(t2.Load(int3(px, 0)), s, (int)a0.x, a0.z > 0.5);\n"
 "}\n"
+/* A processing step (scene/gr_proc): t0 what came before, t1 its blurred part (a9: its reduction, its texel;
+   glow, sharpen), both read at px. a0 what, canvas pixels to screen, seed; a1 a2 its values; a3 a4 its colours;
+   a5 a6 the screen-to-local matrix and the layer's box; a7 a8 the way back, and t0's texel (a8.zw) */
+"float2 to_local(float2 px) { return float2(a5.x * px.x + a5.z * px.y + a6.x, a5.y * px.x + a5.w * px.y + a6.y); }\n"
+"float2 to_px(float2 l) { return float2(a7.x * l.x + a7.z * l.y + a8.x, a7.y * l.x + a7.w * l.y + a8.y); }\n"
+"float4 at(float2 px) { return t0.SampleLevel(lin, px * a8.zw, 0); }\n"
+"static const float3 LW = float3(0.2126, 0.7152, 0.0722);\n"
+"float hash(float2 p, float s) { float3 q = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973) + s); q += dot(q, q.yzx + 33.33); return frac((q.x + q.y) * q.z); }\n"
+"float4 ps_proc(VO i) : SV_Target {\n"
+"    float2 px = i.pos.xy; int what = (int)a0.x; float k = a0.y; float4 c = t0.Load(int3(px, 0));\n"
+"    if (what == 4) {\n"                                         /* motion blur: what lies along a line */
+"        float2 d = float2(cos(a1.y), sin(a1.y)) * a1.x * k; int n = (int)clamp(ceil(length(d)), 1.0, 96.0); float4 s = 0.0;\n"
+"        for (int j = 0; j < n; ++j) s += at(px + d * ((j + 0.5) / n - 0.5));\n"
+"        return s / n;\n"
+"    }\n"
+"    if (what == 11) {\n"                                        /* pixelate: the average of its square */
+"        float2 l = to_local(px), q = floor(l / a1.x) * a1.x; float4 s = 0.0;\n"
+"        for (int y = 0; y < 6; ++y) for (int x = 0; x < 6; ++x) s += at(to_px(q + (float2(x, y) + 0.5) / 6.0 * a1.x));\n"
+"        return s / 36.0;\n"
+"    }\n"
+"    if (what == 13) {\n"                                        /* RGB split */
+"        float2 d = float2(cos(a1.y), sin(a1.y)) * a1.x * k; float4 r = at(px - d), b = at(px + d);\n"
+"        return float4(r.r, c.g, b.b, max(c.a, max(r.a, b.a)));\n"
+"    }\n"
+"    if (what == 14) { float2 l = to_local(px); if (a1.x > 0.5) l.x = a6.z - l.x; if (a1.y > 0.5) l.y = a6.w - l.y; return at(to_px(l)); }\n"
+"    if (what == 5) { float4 b = t1.SampleLevel(lin, px / a9.x * a9.yz, 0); c.rgb = max(c.rgb + (c.rgb - b.rgb) * a1.x, 0.0); return c; }\n"
+"    if (what == 6) {\n"                                         /* glow: light added, over nothing too */
+"        float3 g = t1.SampleLevel(lin, px / a9.x * a9.yz, 0).rgb * a3.rgb * a1.z;\n"
+"        return float4(c.rgb + g, max(c.a, saturate(max(g.r, max(g.g, g.b)))));\n"
+"    }\n"
+"    if (c.a <= 0.0) return 0.0;\n"
+"    float3 v = c.rgb / c.a; float a = c.a;\n"
+"    if (what == 100) return float4(v * smoothstep(a1.x - 0.1, a1.x + 0.1, dot(v, LW)) * a, a);\n"   /* a glow's bright parts */
+"    if (what == 1) {\n"                                         /* colour: the light's, then the picture's */
+"        float3 li = pow(max(v, 0.0), 2.2) * exp2(a1.x) * float3(1.0 + 0.35 * a1.w + 0.1 * a2.x, 1.0 - 0.2 * a2.x, 1.0 - 0.35 * a1.w + 0.1 * a2.x);\n"
+"        v = pow(max(li, 0.0), 1.0 / 2.2);\n"
+"        v = (v - 0.5) * (a1.y >= 0.0 ? 1.0 + a1.y * 2.0 : 1.0 + a1.y) + 0.5;\n"
+"        float y = dot(v, LW), ch = cos(a2.y), sh = sin(a2.y); float2 cc = float2((v.b - y) / 1.8556, (v.r - y) / 1.5748) * a1.z;\n"
+"        cc = float2(cc.x * ch - cc.y * sh, cc.x * sh + cc.y * ch);\n"
+"        v = max(float3(y + 1.5748 * cc.y, y - 0.187324 * cc.x - 0.468124 * cc.y, y + 1.8556 * cc.x), 0.0);\n"
+"    }\n"
+"    else if (what == 2) v = lerp(a1.w, a2.x, pow(max((v - a1.x) / max(a1.y - a1.x, 1e-3), 0.0), 1.0 / max(a1.z, 0.01)));\n"
+"    else if (what == 7) {\n"                                    /* chroma key, and what spills of it taken out */
+"        const float3 Y = float3(0.299, 0.587, 0.114); float y = dot(v, Y), yk = dot(a3.rgb, Y);\n"
+"        float2 cs = float2(v.b - y, v.r - y), ck = float2(a3.b - yk, a3.r - yk); float d = length(cs - ck), n = max(length(ck), 1e-4);\n"
+"        cs -= ck / n * max(dot(cs, ck) / n, 0.0) * (1.0 - smoothstep(0.0, a1.x * 2.0 + a1.y * 2.0, d)) * a1.z;\n"
+"        v = max(float3(y + cs.y, y - cs.x * 0.194 - cs.y * 0.509, y + cs.x), 0.0); a *= smoothstep(a1.x, a1.x + a1.y, d);\n"
+"    }\n"
+"    else if (what == 8) { float s = smoothstep(a1.x, a1.x + a1.y, dot(v, LW)); a *= a1.z > 0.5 ? 1.0 - s : s; }\n"
+"    else if (what == 9) { float2 u = to_local(px) / a6.zw - 0.5; v = lerp(v, a3.rgb, smoothstep(a1.y, a1.y + a1.z, length(u) / 0.70710678) * a1.x); }\n"
+"    else if (what == 10) v = lerp(v, lerp(a3.rgb, a4.rgb, saturate(dot(v, LW))), a1.x);\n"
+"    else if (what == 12) v = max(v + (hash(floor(px / max(a1.y * k, 1.0)), a0.z) - 0.5) * a1.x, 0.0);\n"
+"    else if (what == 15) v = lerp(v, max(1.0 - v, 0.0), a1.x);\n"
+"    return float4(v * a, a);\n"
+"}\n"
 "float4 ps_final(VO i) : SV_Target { float4 c = t0.Load(int3(i.pos.xy, 0)); c.a = saturate(c.a); c.rgb = clamp(c.rgb, 0.0, c.a); return c; }\n";
 
-enum { PS_ITEM, PS_COMPOSE, PS_DOWN, PS_BLUR, PS_EFFECT, PS_FINAL, PS_PICTURE, NPS };
-static const char* const kEntries[NPS] = { "ps_item", "ps_compose", "ps_down", "ps_blur", "ps_effect", "ps_final", "ps_picture" };
+enum { PS_ITEM, PS_COMPOSE, PS_DOWN, PS_BLUR, PS_EFFECT, PS_FINAL, PS_PICTURE, PS_PROC, NPS };
+static const char* const kEntries[NPS] = { "ps_item", "ps_compose", "ps_down", "ps_blur", "ps_effect", "ps_final", "ps_picture", "ps_proc" };
 
 static GrBytecode    s_vs, s_vsi, s_ps[NPS];
 static volatile LONG s_state;          /* 0 not started, 1 compiling, 2 ready, 3 failed */
@@ -262,6 +318,7 @@ struct GrDesign {
     ID3D11BlendState* over, *atop, *add;
     ID3D11RasterizerState* rs;
     Tex layer[MAXD + 1];               /* [0] the picture being made; the rest groups and sets drawn apart */
+    Tex P1, P2;                         /* a layer being processed, one step in each in turn */
     Tex S, D, F, T1, T2;                /* an item drawn apart; a copy of what is below; a layer with its inner styles; blurs */
     Tex out[SLOTS];
     uint32_t out_used[SLOTS];           /* the frame each slot was last taken in */
@@ -328,7 +385,7 @@ GrDesign* gr_design_create(void) {
 
 static void free_sized(GrDesign* g) {
     for (int i = 0; i <= MAXD; ++i) tex_free(&g->layer[i]);
-    tex_free(&g->S); tex_free(&g->D); tex_free(&g->F); tex_free(&g->T1); tex_free(&g->T2);
+    tex_free(&g->S); tex_free(&g->D); tex_free(&g->F); tex_free(&g->T1); tex_free(&g->T2); tex_free(&g->P1); tex_free(&g->P2);
     g->vw = g->vh = 0;
     g->cw = g->ch = 0;
 }
@@ -780,7 +837,7 @@ static Box local_box(const float* s, float x0, float y0, float x1, float y1) {
 
 static bool has_styles(const GrLayer* l) {
     if (!l) return false;
-    if (l->blur > 0.0f) return true;
+    if (l->blur > 0.0f || gr_proc_active(l)) return true;
     for (int i = 0; i < GR_FX_KINDS; ++i) if (l->fx[i].on && l->fx[i].opacity > 0.0f) return true;
     return false;
 }
@@ -1025,14 +1082,89 @@ static void style(GrDesign* g, const GrEffect* e, bool inner, Tex* lay, Box area
     pass(g, PS_EFFECT, to->rtv, to->w, to->h, out, srv, 3, bs, k, out);
 }
 
-/* Layer `lay` (drawn apart, its content over `area`) composed into `to`: its styles from its raw coverage,
+/* A layer's processing (scene/gr_proc): its content, in `lay` over *area, through each effect in turn, each
+   from the one before as it came out, in floating point. Returns where the last one left it, and *area grown to it.
+   it: the layer, for effects that know where its box is */
+static Tex* process(GrDesign* g, const GrDrawItem* it, Tex* lay, Box* area) {
+    const GrLayer* l = it->look;
+    float s[6], inv[6];
+    screen_mat(g, it, s);
+    if (!mat_inv(s, inv)) return lay;
+    /* (what lies just off the edges of the picture being made is wanted too, for what reaches inward: there is
+       no more of it than was drawn) */
+    const float kk = g->v.k;
+    int tail = 34;
+    for (int i = 0; i < GR_PROCS && l->proc[i].kind; ++i) tail += (int)ceilf(gr_proc_reach(&l->proc[i]) * kk);
+    Tex* src = lay;
+    for (int i = 0; i < GR_PROCS && l->proc[i].kind; ++i) {
+        const GrProc* p = &l->proc[i];
+        if (!p->on || (p->kind == GR_PROC_BLUR && p->v[0] * kk < 0.2f)) continue;
+        Tex* dst = work(g, src == &g->P1 ? &g->P2 : &g->P1);
+        if (!dst) return src;
+        Box out = box_grow(*area, (int)ceilf(gr_proc_reach(p) * kk));
+        if (p->kind == GR_PROC_MIRROR) out = box_or(out, local_box(s, 0.0f, 0.0f, it->lw, it->lh));
+        out = box_and(out, (Box){ 0, 0, dst->w, dst->h });
+        if (box_empty(out)) return src;
+        /* all of `out` will be drawn over: only around it is cleared */
+        const Box far_out = box_grow(out, tail);
+        clear(g, dst, (Box){ far_out.x0, far_out.y0, far_out.x1, out.y0 });
+        clear(g, dst, (Box){ far_out.x0, out.y1, far_out.x1, far_out.y1 });
+        clear(g, dst, (Box){ far_out.x0, out.y0, out.x0, out.y1 });
+        clear(g, dst, (Box){ out.x1, out.y0, far_out.x1, out.y1 });
+        float k[56];
+        if (p->kind == GR_PROC_BLUR) {
+            int f = 1;
+            Tex* b = blur(g, src, out, fmaxf(p->v[0], 0.0f) * 0.5f * kk, 0, 0.0f, &f);
+            if (!b) return src;
+            memset(k, 0, sizeof k);
+            k[1] = 1.0f; k[4] = (float)f; k[5] = 1.0f / (float)b->w; k[6] = 1.0f / (float)b->h;
+            pass(g, PS_COMPOSE, dst->rtv, dst->w, dst->h, out, &b->srv, 1, NULL, k, out);
+        } else {
+            memset(k, 0, sizeof k);
+            k[0] = (float)p->kind; k[1] = kk; k[2] = (float)(GetTickCount() / 40u % 1000u) * 0.001f;
+            for (int j = 0; j < GR_PROC_VALUES; ++j) k[4 + j] = p->v[j];
+            const float rad = 3.14159265f / 180.0f;
+            if (p->kind == GR_PROC_MOTION || p->kind == GR_PROC_SPLIT) k[5] *= rad;
+            if (p->kind == GR_PROC_COLOR) k[9] *= rad;
+            if (p->kind == GR_PROC_PIXELATE) k[4] = fmaxf(k[4], 1.0f);
+            color4(p->c[0] | 0xFF000000u, 1.0f, k + 12);
+            color4(p->c[1] | 0xFF000000u, 1.0f, k + 16);
+            memcpy(k + 20, inv, sizeof inv);
+            k[26] = fmaxf(it->lw, 1e-3f); k[27] = fmaxf(it->lh, 1e-3f);
+            memcpy(k + 28, s, sizeof s);
+            k[34] = 1.0f / (float)src->w; k[35] = 1.0f / (float)src->h;
+            ID3D11ShaderResourceView* in[2] = { src->srv, NULL };
+            if (p->kind == GR_PROC_SHARPEN || p->kind == GR_PROC_GLOW) {
+                const float sigma = fmaxf(p->v[1], 0.5f) * 0.5f * kk;
+                Tex* from = src;
+                if (p->kind == GR_PROC_GLOW) {              /* its bright parts first, drawn over by the end */
+                    k[0] = 100.0f;
+                    pass(g, PS_PROC, dst->rtv, dst->w, dst->h, out, in, 1, NULL, k, out);
+                    k[0] = (float)p->kind;
+                    from = dst;
+                }
+                int f = 1;
+                Tex* b = blur(g, from, out, sigma, 0, 0.0f, &f);
+                if (!b) return src;
+                in[1] = b->srv;
+                k[36] = (float)f; k[37] = 1.0f / (float)b->w; k[38] = 1.0f / (float)b->h;
+            }
+            pass(g, PS_PROC, dst->rtv, dst->w, dst->h, out, in, 2, NULL, k, out);
+        }
+        src = dst;
+        *area = out;
+    }
+    return src;
+}
+
+/* Layer `lay` (drawn apart, its content over `area`) composed into `to`: its processing first, then its styles from its raw coverage,
    its blur, then itself with opacity and blend (atop: only where `to` has coverage); frame: a group's frame
    clipping its content */
-static void compose(GrDesign* g, Tex* lay, Box area, Tex* to, const GrLayer* look, bool styles, float opacity, int blend, bool atop,
+static void compose(GrDesign* g, Tex* lay, Box area, Tex* to, const GrDrawItem* self, bool styles, float opacity, int blend, bool atop,
                     const GrDrawItem* frame, Box* to_dirty) {
     if (box_empty(area)) return;
-    const float ks = frame ? 0.0f : 0.0f;
-    (void)ks;
+    const GrLayer* look = self->look;
+    if (styles && look && gr_proc_active(look)) lay = process(g, self, lay, &area);
     float k_scale = g->v.k;
     Box reach = area;
     if (styles && look) {
@@ -1102,7 +1234,7 @@ static bool sized(GrDesign* g, int w, int h) {
     if (w <= g->cw && h <= g->ch) {
         /* what an earlier, larger picture left past this one's edges is cleared: blurs read up to them */
         g->vw = w; g->vh = h;
-        Tex* all[] = { &g->S, &g->D, &g->F, &g->T1, &g->T2 };
+        Tex* all[] = { &g->S, &g->D, &g->F, &g->T1, &g->T2, &g->P1, &g->P2 };
         for (size_t i = 0; i < GR_COUNT(all); ++i)
             if (all[i]->rtv) g->cx->lpVtbl->ClearRenderTargetView(g->cx, all[i]->rtv, (const float[4]){ 0, 0, 0, 0 });
         return true;
@@ -1135,10 +1267,13 @@ static void draw_item(GrDesign* g, const GrDrawItem* it, int depth) {
         for (int i = 0; i < GR_FX_KINDS; ++i)
             if (l->fx[i].on) margin = GR_MAX(margin, (int)ceilf(3.0f * fmaxf(0.3f, l->fx[i].size * 0.5f * g->v.k) + l->fx[i].distance * g->v.k) + 34);
         if (l->blur > 0.0f) margin = GR_MAX(margin, (int)ceilf(3.0f * l->blur * 0.5f * g->v.k) + 34);
+        float grow = 0.0f;
+        for (int i = 0; i < GR_PROCS && l->proc[i].kind; ++i) grow += gr_proc_reach(&l->proc[i]);
+        if (grow > 0.0f) margin += (int)ceilf(grow * g->v.k) + 34;
     }
     const Box a = draw_element(g, it, S, g->over, 1.0f, margin);
     if (box_empty(a)) return;
-    compose(g, S, a, to, l, styles, it->opacity, blend, clipped, NULL, clipped ? NULL : &g->dirty[depth]);
+    compose(g, S, a, to, it, styles, it->opacity, blend, clipped, NULL, clipped ? NULL : &g->dirty[depth]);
     /* S is drawn on again by the next item: what was used of it is cleared then */
 }
 
@@ -1253,7 +1388,7 @@ ID3D11ShaderResourceView* gr_design_draw(GrDesign* g, GrDevice* d, const GrDrawL
             const bool styles = !base && has_styles(mk->look);
             const GrDrawItem* frame = (!set && mk->look && mk->look->clip_content) ? mk : NULL;
             depth--;
-            compose(g, &g->layer[depth + 1], g->dirty[depth + 1], &g->layer[depth], mk->look, styles,
+            compose(g, &g->layer[depth + 1], g->dirty[depth + 1], &g->layer[depth], mk, styles,
                     base ? 1.0f : mk->opacity, base ? GR_BLEND_NORMAL : mk->blend, clipped, frame, clipped ? NULL : &g->dirty[depth]);
             continue;
         }
@@ -1264,7 +1399,7 @@ ID3D11ShaderResourceView* gr_design_draw(GrDesign* g, GrDevice* d, const GrDrawL
     while (depth > 0) {
         const GrDrawItem* mk = g->mark[depth];
         depth--;
-        compose(g, &g->layer[depth + 1], g->dirty[depth + 1], &g->layer[depth], mk->look, has_styles(mk->look), mk->opacity, mk->blend,
+        compose(g, &g->layer[depth + 1], g->dirty[depth + 1], &g->layer[depth], mk, has_styles(mk->look), mk->opacity, mk->blend,
                 false, NULL, &g->dirty[depth]);
     }
     /* The one conversion: into 8 bits for the screen */

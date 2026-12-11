@@ -45,6 +45,8 @@ struct GrPanel {
     /* Something dragged from another panel (ui/gr_dnd) is over it, has left, or is let go (GrDropPhase): true if it
        takes it there */
     bool  (*drop)(GrPanel* p, const struct GrDragItem* item, int phase, float x, float y);
+    /* The right button let go over the body (id: the control under it): a menu of its own */
+    void  (*context)(GrPanel* p, uint32_t id, float x, float y);
     /* Set by the workspace */
     int            comp;                /* its component: a crash in it stops only it (see gr_fault) */
     void*          host;
@@ -87,6 +89,7 @@ void     gr_panel_mouse_leave(GrPanel* p);
 bool     gr_panel_wheel(GrPanel* p, float x, float y, float dy);
 bool     gr_panel_key(GrPanel* p, UINT vk, bool ctrl, bool shift);
 bool     gr_panel_char(GrPanel* p, wchar_t c);
+void     gr_panel_context(GrPanel* p, float x, float y);
 bool     gr_panel_drop(GrPanel* p, const struct GrDragItem* item, int phase, float x, float y);
 GrCursor gr_panel_cursor(const GrPanel* p, float x, float y);
 void     gr_panel_set_visible(GrPanel* p, bool on);

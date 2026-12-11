@@ -56,7 +56,7 @@ size_t gr_arrange_rows(const GrScene* sc, const GrObjId* closed, size_t nclosed,
         const bool kids = start[i + 1] > start[i];
         bool open = true;
         for (size_t c = 0; c < nclosed && open; ++c) if (closed[c] == l->id) open = false;
-        if (rows < cap) out[rows] = (GrLayerRow){ i, d, group, open, kids };
+        if (rows < cap) out[rows] = (GrLayerRow){ i, d, group, open, kids, -1 };
         rows++;
         if (group && open && d < 60000)
             for (uint32_t k = start[i]; k < start[i + 1] && sp <= n; ++k) { stack[sp] = list[k]; depth[sp] = (uint16_t)(d + 1); sp++; }

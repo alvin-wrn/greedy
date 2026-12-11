@@ -1,6 +1,7 @@
 /* gr_designtest: design elements drawn on the card (gfx/gr_design), read back and checked pixel by pixel
    against what each feature must give; then timed with a thousand elements. */
 #include "gfx/gr_design.h"
+#include "scene/gr_proc.h"
 #include "base/gr_jobs.h"
 #include "base/gr_clock.h"
 #include <math.h>
@@ -403,6 +404,95 @@ static void bench(void) {
     CHECK(warm < 8.0 && gpu < 8.0, "a frame's worth, on both sides");
 }
 
+static void processing(void) {
+    printf("Processing:\n");
+    /* Raw from step to step: three stops up and three down give the grey that went in, though what is between
+       them is far over white */
+    fresh();
+    GrLayer* r = add(GR_LK_RECT, 0, 100, 100, 200, 100, 0xFFB0A080u);
+    gr_proc_add(&P, r, GR_PROC_COLOR); gr_proc_add(&P, r, GR_PROC_COLOR);
+    r->proc[0].v[0] = 3.0f; r->proc[1].v[0] = -3.0f;
+    draw(0);
+    printf("    up and down 3 stops: %.3f %.3f %.3f, was %.3f %.3f %.3f\n", R(200, 150), Gc(200, 150), B(200, 150), 0xB0 / 255.0f, 0xA0 / 255.0f, 0x80 / 255.0f);
+    CHECK(close_to(R(200, 150), 0xB0 / 255.0f, 0.01f) && close_to(Gc(200, 150), 0xA0 / 255.0f, 0.01f) && close_to(B(200, 150), 0x80 / 255.0f, 0.01f), "each step on the raw output of the one before");
+    r->proc[1].on = false;
+    draw(0);
+    CHECK(R(200, 150) == 1.0f, "a step hidden does nothing");
+    r->proc[1].on = true;
+    /* Order counts */
+    fresh();
+    r = add(GR_LK_RECT, 0, 100, 100, 200, 100, 0xFFFFFFFFu);
+    gr_proc_add(&P, r, GR_PROC_INVERT); gr_proc_add(&P, r, GR_PROC_DUOTONE);
+    r->proc[1].c[0] = 0xFFFF0000u; r->proc[1].c[1] = 0xFF0000FFu;
+    draw(0);
+    CHECK(R(200, 150) == 1.0f && B(200, 150) == 0.0f, "inverted, then its darks red");
+    gr_proc_move(&P, r, 1, 0);
+    draw(0);
+    CHECK(close_to(R(200, 150), 1.0f, 0.01f) && close_to(Gc(200, 150), 1.0f, 0.01f) && B(200, 150) == 0.0f, "the other way round: blue, then inverted");
+    /* Blur: as much light as before, past its edges */
+    fresh();
+    r = add(GR_LK_RECT, 0, 150, 100, 100, 100, 0xFFFFFFFFu);
+    gr_proc_add(&P, r, GR_PROC_BLUR);
+    draw(0);
+    printf("    blurred: %.1f of 10000, edge %.3f\n", alpha_sum(), A(150, 150));
+    CHECK(fabs(alpha_sum() - 10000.0) < 60.0 && close_to(A(150, 150), 0.5f, 0.04f) && A(140, 150) > 0.02f, "a blur keeps all its light and reaches past its edges");
+    gr_proc_remove(&P, r, 0);
+    gr_proc_add(&P, r, GR_PROC_MOTION);
+    draw(0);
+    CHECK(fabs(alpha_sum() - 10000.0) < 100.0 && close_to(A(150, 150), 0.5f, 0.04f) && A(200, 95) == 0.0f, "motion blur, along its direction only");
+    /* Keys: what is keyed out takes its shadow with it */
+    fresh();
+    r = add(GR_LK_RECT, 0, 100, 100, 200, 100, 0xFF00B140u);
+    gr_proc_add(&P, r, GR_PROC_CHROMA);
+    r->fx[GR_FX_SHADOW].on = true;
+    draw(0);
+    CHECK(alpha_sum() < 1.0, "a green rectangle keyed out, and its shadow");
+    r->fill.color = 0xFFC83030u;
+    draw(0);
+    CHECK(A(200, 150) == 1.0f && close_to(R(200, 150), 0xC8 / 255.0f, 0.02f) && A(200, 205) > 0.1f, "a red one stays, with its shadow");
+    /* Mirror */
+    fresh();
+    r = add(GR_LK_RECT, 0, 100, 100, 200, 100, 0xFFFFFFFFu);
+    r->fill.kind = GR_PAINT_LINEAR; r->fill.angle = 0.0f; r->fill.stop[0].color = 0xFF000000u; r->fill.stop[1].color = 0xFFFFFFFFu;
+    gr_proc_add(&P, r, GR_PROC_MIRROR);
+    draw(0);
+    printf("    mirrored: %.3f .. %.3f\n", R(105, 150), R(295, 150));
+    CHECK(R(105, 150) > 0.95f && R(295, 150) < 0.05f && A(99, 150) < 0.01f, "mirrored in its own box");
+    /* A whole group, and a nested one's pieces as one picture */
+    fresh();
+    GrLayer* g = gr_layer_add_kind(&P, sc(), GR_LK_GROUP, 0, 0, 0, W, H);
+    const GrObjId gid = g->id;
+    add(GR_LK_RECT, gid, 100, 100, 50, 50, 0xFFFFFFFFu);
+    add(GR_LK_RECT, gid, 200, 100, 50, 50, 0xFF000000u);
+    g = gr_layer_get(sc(), gid, NULL);
+    g->fill.kind = GR_PAINT_NONE;
+    gr_proc_add(&P, g, GR_PROC_INVERT);
+    draw(0);
+    CHECK(R(125, 125) == 0.0f && A(125, 125) == 1.0f && R(225, 125) == 1.0f && A(20, 20) == 0.0f, "a group's processing, over all it holds");
+    /* The others: they draw something, and nothing breaks */
+    for (int k = GR_PROC_NONE + 1; k < GR_PROC_KINDS; ++k) {
+        fresh();
+        r = add(GR_LK_ELLIPSE, 0, 100, 60, 200, 180, 0xFFE08040u);
+        r->rot = 20.0f;
+        gr_proc_add(&P, r, (GrProcKind)k);
+        draw(0xFF202020u);
+        char what[64];
+        snprintf(what, sizeof what, "%s", gr_proc_names[k]);
+        CHECK(A(200, 150) == 1.0f && close_to(R(8, 8), 0x20 / 255.0f, 0.01f), what);
+    }
+    /* The cost of a cascade at HD */
+    fresh();
+    P.scenes.items[0].w = 1920; P.scenes.items[0].h = 1080;
+    r = add(GR_LK_RECT, 0, 0, 0, 1920, 1080, 0xFF8060C0u);
+    static const GrProcKind cascade[] = { GR_PROC_COLOR, GR_PROC_BLUR, GR_PROC_SHARPEN, GR_PROC_VIGNETTE, GR_PROC_GRAIN };
+    for (size_t k = 0; k <= GR_COUNT(cascade); ++k) {
+        gr_scene_flatten(&P, SC, &L);
+        bench_draw();
+        printf("    1920 x 1080, %zu steps: %.2f ms on the card\n", k, gpu_ms(bench_draw, 10));
+        if (k < GR_COUNT(cascade)) gr_proc_add(&P, gr_layer_get(sc(), sc()->layers.items[0].id, NULL), cascade[k]);
+    }
+}
+
 int main(void) {
     gr_clock_init();
     if (!gr_device_create(&D, NULL)) { printf("no Direct3D device\n"); return 1; }
@@ -418,6 +508,8 @@ int main(void) {
     clipping();
     styles();
     text();
+    processing();
+    if (getenv("QUICK")) { printf("%d checks, %d failed\n", checks, failures); return failures != 0; }
     bench();
     gr_drawlist_free(&L);
     gr_prod_free(&P);

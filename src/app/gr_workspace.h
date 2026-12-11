@@ -103,6 +103,8 @@ void     gr_ws_init(GrWorkspace* ws, const GrWsHost* host);
 void     gr_ws_free(GrWorkspace* ws);
 void     gr_ws_add(GrWorkspace* ws, GrPanel* p, GrPlace place);    /* known, not open */
 void     gr_ws_open(GrWorkspace* ws, GrPanel* p, bool open);
+/* In a small window of its own by the mouse, this tall (device-independent pixels); already open: as it is */
+void     gr_ws_open_small(GrWorkspace* ws, GrPanel* p, float h_dip);
 bool     gr_ws_is_open(const GrWorkspace* ws, const GrPanel* p);
 void     gr_ws_restore(GrWorkspace* ws);         /* from the settings */
 void     gr_ws_save(GrWorkspace* ws);            /* into the settings */
@@ -115,6 +117,7 @@ void     gr_ws_draw(GrWorkspace* ws, GrUi* ui);
 bool     gr_ws_mouse_move(GrWorkspace* ws, float x, float y);
 bool     gr_ws_mouse_down(GrWorkspace* ws, float x, float y, int clicks);
 bool     gr_ws_mouse_up(GrWorkspace* ws, float x, float y);
+bool     gr_ws_context(GrWorkspace* ws, float x, float y);      /* the right button let go */
 void     gr_ws_mouse_leave(GrWorkspace* ws);
 bool     gr_ws_wheel(GrWorkspace* ws, float x, float y, float dy);
 bool     gr_ws_key(GrWorkspace* ws, UINT vk, bool ctrl, bool shift);

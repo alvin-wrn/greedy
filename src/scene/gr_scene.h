@@ -119,6 +119,16 @@ typedef struct GrStroke { GrPaint paint; float width; int32_t align, join, cap; 
 /* Layer styles, each from the layer's own coverage (the raw chain): drop shadow, inner shadow, outer and inner glow */
 typedef enum GrFxKind { GR_FX_SHADOW, GR_FX_INNER_SHADOW, GR_FX_GLOW, GR_FX_INNER_GLOW, GR_FX_KINDS } GrFxKind;
 typedef struct GrEffect { bool on; GrColor color; float opacity; int32_t blend; float angle, distance, size, spread; } GrEffect;
+/* Processing (scene/gr_proc): a cascade of effects on what a layer shows, each on the raw output of the one
+   before it. Properties proc1.kind, proc1.on, proc1.a .. proc1.h (what each is, the kind says), proc1.color,
+   proc1.color2. The ones in use come first. */
+enum { GR_PROCS = 8, GR_PROC_VALUES = 8 };
+typedef enum GrProcKind {
+    GR_PROC_NONE, GR_PROC_COLOR, GR_PROC_LEVELS, GR_PROC_BLUR, GR_PROC_MOTION, GR_PROC_SHARPEN, GR_PROC_GLOW, GR_PROC_CHROMA, GR_PROC_LUMA,
+    GR_PROC_VIGNETTE, GR_PROC_DUOTONE, GR_PROC_PIXELATE, GR_PROC_GRAIN, GR_PROC_SPLIT, GR_PROC_MIRROR, GR_PROC_INVERT, GR_PROC_KINDS
+} GrProcKind;
+typedef struct GrProc { int32_t kind; bool on; float v[GR_PROC_VALUES]; GrColor c[2]; } GrProc;
+extern const char* const gr_proc_names[GR_PROC_KINDS];      /* as saved */
 /* A path's point: where it is (0..1 of the box) and its handles, relative to it */
 typedef struct GrPathPt { float x, y, ix, iy, ox, oy; uint32_t flags; } GrPathPt;
 enum { GR_PT_MOVE = 1, GR_PT_CLOSE = 2, GR_PT_SMOOTH = 4 };    /* starts a figure; closes it after this point; handles kept in line */
@@ -173,6 +183,7 @@ typedef struct GrLayer {
     bool     clip_content;
     int32_t  repeat;                            /* the content drawn this many times ... */
     float    repeat_dx, repeat_dy;              /* ... each copy moved this much in the group's space */
+    GrProc   proc[GR_PROCS];                    /* its processing, first to last */
 } GrLayer;
 
 typedef struct GrGuide { bool vertical; float at; } GrGuide;   /* a guide line across a scene's canvas, in its pixels */

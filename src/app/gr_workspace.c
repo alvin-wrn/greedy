@@ -891,6 +891,24 @@ static void open_one(GrWorkspace* ws, GrWsPanel* rp, bool show) {
     layout_changed(ws);
 }
 
+void gr_ws_open_small(GrWorkspace* ws, GrPanel* p, float h_dip) {
+    GrWsPanel* rp = rec_of(ws, p);
+    if (rp && !gr_ws_is_open(ws, p)) {
+        GrUi ui = ui_of(ws);
+        POINT c;
+        GetCursorPos(&c);
+        MONITORINFO mi = { sizeof mi, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0 };
+        GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST), &mi);
+        const LONG w = (LONG)(GR_PANEL_MIN_W * ui.scale) + 24, h = (LONG)(h_dip * ui.scale);
+        const LONG x = GR_CLAMP(c.x - w - (LONG)(24 * ui.scale), mi.rcWork.left, GR_MAX(mi.rcWork.left, mi.rcWork.right - w));
+        const LONG y = GR_CLAMP(c.y - (LONG)(40 * ui.scale), mi.rcWork.top, GR_MAX(mi.rcWork.top, mi.rcWork.bottom - h));
+        rp->place = GR_PLACE_FLOAT;
+        rp->key = 0;
+        rp->float_rect = (RECT){ x, y, x + w, y + h };
+    }
+    gr_ws_open(ws, p, true);
+}
+
 void gr_ws_open(GrWorkspace* ws, GrPanel* p, bool open) {
     GrWsPanel* rp = rec_of(ws, p);
     if (!rp || open == gr_ws_is_open(ws, p)) {
@@ -1244,6 +1262,15 @@ bool gr_ws_mouse_up(GrWorkspace* ws, float x, float y) {
         return true;
     }
     return false;
+}
+
+bool gr_ws_context(GrWorkspace* ws, float x, float y) {
+    GrDockHit h;
+    GrWsGroup* G = ws->body ? NULL : docked_at(ws, x, y, &h, NULL);
+    GrPanel* p = G && h == GR_DOCK_BODY ? gr_group_panel(&G->g) : NULL;
+    if (!p) return false;
+    gr_panel_context(p, x, y);
+    return true;
 }
 
 void gr_ws_mouse_leave(GrWorkspace* ws) {

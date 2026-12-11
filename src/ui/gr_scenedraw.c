@@ -158,6 +158,7 @@ static void draw_run(GrUi* ui, GrProduction* P, const GrDrawList* L, size_t a, s
                     memcpy(r->fx, it.look->fx, sizeof r->fx);
                     memcpy(r->radius, it.look->radius, sizeof r->radius);
                     r->blur = it.look->blur;
+                    memcpy(r->proc, it.look->proc, sizeof r->proc);
                     r->key_color = it.look->key_color;
                     r->key_tol = it.look->key_tol;
                 }

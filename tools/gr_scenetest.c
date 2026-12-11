@@ -7,6 +7,7 @@
 #include "scene/gr_expr.h"
 #include "scene/gr_arrange.h"
 #include "scene/gr_paint.h"
+#include "scene/gr_proc.h"
 #include "scene/gr_layout.h"
 #include "scene/gr_taskedit.h"
 #include "media/gr_colorscope.h"
@@ -929,6 +930,12 @@ static void design(void) {
     star->fill.stop[1] = (GrStop){ 0.25f, 0xFF102030u };
     star->stroke.paint.kind = GR_PAINT_SOLID;
     star->fx[GR_FX_SHADOW].on = true;
+    CHECK(gr_proc_add(&P, star, GR_PROC_BLUR) == 0 && gr_proc_add(&P, star, GR_PROC_CHROMA) == 1 && gr_proc_add(&P, star, GR_PROC_COLOR) == 2, "processing put in cascade");
+    star->proc[0].v[0] = 33.0f;
+    star->proc[1].on = false;
+    star->proc[1].c[0] = 0xFF10C020u;
+    gr_proc_move(&P, star, 2, 0);
+    CHECK(star->proc[0].kind == GR_PROC_COLOR && star->proc[1].kind == GR_PROC_BLUR && star->proc[1].v[0] == 33.0f && star->proc[2].kind == GR_PROC_CHROMA, "and put in another order");
     gr_layer_set_text(&P, gr_layer_get(sc, txt, NULL), L"Line one\nLine two, longer than any fixed field would ever have held it, and then some more to be sure of it");
     wchar_t path[MAX_PATH];
     GetTempPathW(MAX_PATH, path);
@@ -945,6 +952,17 @@ static void design(void) {
     const GrLayer* qstar = gr_layer_get(qs, starid, NULL);
     CHECK(qstar && qstar->pts.count == 3 && qstar->pts.items[1].ix == -0.1f && qstar->fill.stop[1].color == 0xFF102030u && qstar->fx[GR_FX_SHADOW].on,
           "a path's points, a gradient's stops and a shadow kept");
+    CHECK(qstar && gr_proc_count(qstar) == 3 && qstar->proc[0].kind == GR_PROC_COLOR && qstar->proc[1].v[0] == 33.0f && qstar->proc[1].on && !qstar->proc[2].on && qstar->proc[2].c[0] == 0xFF10C020u,
+          "its processing kept: the order, the values, what is off");
+    GrLayer* ql = gr_layer_get(qs, starid, NULL);
+    if (ql) {
+        gr_proc_remove(&Q, ql, 0);
+        CHECK(gr_proc_count(ql) == 2 && ql->proc[0].kind == GR_PROC_BLUR && ql->proc[2].kind == GR_PROC_NONE, "one taken away: the rest close up");
+        while (gr_proc_add(&Q, ql, GR_PROC_INVERT) >= 0) {}
+        CHECK(gr_proc_count(ql) == GR_PROCS, "no more than it can hold");
+        GrLayer* dup = gr_layer_duplicate(&Q, qs, starid);
+        CHECK(dup && gr_proc_count(dup) == GR_PROCS && dup->proc[0].v[0] == 33.0f, "a copy of the layer has them too");
+    }
     free(t1); free(t2);
     DeleteFileW(path);
     gr_prod_free(&Q);

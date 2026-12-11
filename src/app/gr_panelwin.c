@@ -368,6 +368,11 @@ static LRESULT proc_body(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_RBUTTONUP: {
+            GrPanel* panel = gr_group_panel(p->group);
+            if (panel && !p->dragging && !p->body_down && gr_dock_hit(dk, mx, my, NULL) == GR_DOCK_BODY) gr_panel_context(panel, mx, my);
+            return 0;
+        }
         case WM_LBUTTONUP: {
             if (p->dragging) { drag_end(p, false); return 0; }               /* may close it */
             if (p->body_down) {

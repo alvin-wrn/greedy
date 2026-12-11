@@ -14,6 +14,7 @@ typedef struct GrLayerRow {
     uint32_t index;                 /* in the scene's layers */
     uint16_t depth;                 /* 0: at the top level */
     bool     group, open, kids;     /* a group; shown open; holding anything */
+    int8_t   proc;                  /* for a list that shows processing too: its place in the layer's (-1: the layer itself) */
 } GrLayerRow;
 /* Rows of the layers that can be seen (inside closed groups, not); closed: ids of groups shown closed (NULL:
    all open). Returns how many; out may hold fewer (cap), the count is all of them. */

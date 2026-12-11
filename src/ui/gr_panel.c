@@ -5,7 +5,7 @@
 
 /* Every call into a panel runs inside its component's guard: a panel that crashes is stopped and
    shows that it stopped; the window and the other panels go on */
-typedef enum { C_DRAW, C_PRESS, C_DRAG, C_RELEASE, C_WHEEL, C_KEY, C_CHAR, C_VISIBLE, C_HOVER, C_MOVE, C_DROP } CallKind;
+typedef enum { C_DRAW, C_PRESS, C_DRAG, C_RELEASE, C_WHEEL, C_KEY, C_CHAR, C_VISIBLE, C_HOVER, C_MOVE, C_DROP, C_CONTEXT } CallKind;
 typedef struct Call {
     GrPanel* p; CallKind kind; uint32_t id, id2; float x, y; int clicks; bool shift, ctrl, flag; UINT vk; wchar_t c;
     GrUi* ui; GrRectF body; bool result; const struct GrDragItem* item;
@@ -25,6 +25,7 @@ static void run_call(void* arg) {
         case C_VISIBLE: p->visible(p, c->flag); break;
         case C_HOVER:   p->hover(p, c->id, c->id2); break;
         case C_MOVE:    p->move(p, c->x, c->y, c->flag); break;
+        case C_CONTEXT: p->context(p, c->id, c->x, c->y); break;
         case C_DROP:    c->result = p->drop(p, c->item, c->clicks, c->x, c->y); break;
     }
 }
@@ -174,6 +175,12 @@ bool gr_panel_key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
 bool gr_panel_char(GrPanel* p, wchar_t ch) {
     Call c = { .p = p, .kind = C_CHAR, .c = ch };
     return p->chr && call(&c) && c.result;
+}
+
+void gr_panel_context(GrPanel* p, float x, float y) {
+    if (!p->context || p->active != GR_HIT_NONE) return;
+    Call c = { .p = p, .kind = C_CONTEXT, .id = gr_hit_at(p, x, y, NULL), .x = x, .y = y };
+    call(&c);
 }
 
 bool gr_panel_drop(GrPanel* p, const struct GrDragItem* item, int phase, float x, float y) {

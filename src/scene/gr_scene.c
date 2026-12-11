@@ -2,6 +2,7 @@
 #include "engine/gr_latency.h"
 #include "base/gr_fexist.h"
 #include "scene/gr_expr.h"
+#include "scene/gr_proc.h"
 #include <stdint.h>
 #include <wctype.h>
 #include <math.h>
@@ -32,6 +33,8 @@ const char* const gr_blend_names[GR_BLEND_KINDS] = { "normal", "add", "multiply"
 #define kBlendNames gr_blend_names
 const char* const gr_layer_kind_names[GR_LK_KINDS] = { "source", "rect", "ellipse", "polygon", "star", "path", "text", "group" };
 const wchar_t* const gr_layer_kind_labels[GR_LK_KINDS] = { L"Source", L"Rectangle", L"Ellipse", L"Polygon", L"Star", L"Path", L"Text", L"Group" };
+const char* const gr_proc_names[GR_PROC_KINDS] = { "none", "color", "levels", "blur", "motion blur", "sharpen", "glow", "chroma key", "luma key",
+    "vignette", "duotone", "pixelate", "grain", "rgb split", "mirror", "invert" };
 static const char* const kPaintNames[GR_PAINT_KINDS] = { "none", "solid", "linear", "radial", "angular", "diamond" };
 static const char* const kStrokeAlignNames[GR_STROKE_ALIGNS] = { "inside", "center", "outside" };
 static const char* const kJoinNames[GR_JOINS] = { "miter", "round", "bevel" };
@@ -55,6 +58,14 @@ static const char* const kFitNames[GR_FITS] = { "none", "shrink" };
     PN(GrLayer, pre ".scale", F.scale, GR_P_FLOAT, 0.01f, 100), PN(GrLayer, pre ".stops", F.stops, GR_P_INT, 2, GR_STOPS), \
     STOP_PROPS(pre, F, 1, 0), STOP_PROPS(pre, F, 2, 1), STOP_PROPS(pre, F, 3, 2), STOP_PROPS(pre, F, 4, 3), \
     STOP_PROPS(pre, F, 5, 4), STOP_PROPS(pre, F, 6, 5), STOP_PROPS(pre, F, 7, 6), STOP_PROPS(pre, F, 8, 7)
+/* A processing step's: proc1.kind ... proc1.color2 */
+#define PROC_PROPS(n, i) \
+    PNE(GrLayer, "proc" #n ".kind", proc[i].kind, gr_proc_names, GR_PROC_KINDS), PN(GrLayer, "proc" #n ".on", proc[i].on, GR_P_BOOL, 0, 0), \
+    PN(GrLayer, "proc" #n ".a", proc[i].v[0], GR_P_FLOAT, 0, 0), PN(GrLayer, "proc" #n ".b", proc[i].v[1], GR_P_FLOAT, 0, 0), \
+    PN(GrLayer, "proc" #n ".c", proc[i].v[2], GR_P_FLOAT, 0, 0), PN(GrLayer, "proc" #n ".d", proc[i].v[3], GR_P_FLOAT, 0, 0), \
+    PN(GrLayer, "proc" #n ".e", proc[i].v[4], GR_P_FLOAT, 0, 0), PN(GrLayer, "proc" #n ".f", proc[i].v[5], GR_P_FLOAT, 0, 0), \
+    PN(GrLayer, "proc" #n ".g", proc[i].v[6], GR_P_FLOAT, 0, 0), PN(GrLayer, "proc" #n ".h", proc[i].v[7], GR_P_FLOAT, 0, 0), \
+    PN(GrLayer, "proc" #n ".color", proc[i].c[0], GR_P_COLOR, 0, 0), PN(GrLayer, "proc" #n ".color2", proc[i].c[1], GR_P_COLOR, 0, 0)
 /* A layer style's: shadow.on ... shadow.spread */
 #define FX_PROPS(pre, i) \
     PN(GrLayer, pre ".on", fx[i].on, GR_P_BOOL, 0, 0), PN(GrLayer, pre ".color", fx[i].color, GR_P_COLOR, 0, 0), \
@@ -154,6 +165,7 @@ static const GrProp kLayerProps[] = {
     PNE(GrLayer, "text.fit", fit, kFitNames, GR_FITS), PN(GrLayer, "text.line", line, GR_P_FLOAT, 0.5f, 4), PN(GrLayer, "text.tracking", tracking, GR_P_FLOAT, -500, 2000),
     PN(GrLayer, "clip", clip_content, GR_P_BOOL, 0, 0), P_(GrLayer, repeat, GR_P_INT, 0, 1000),
     PN(GrLayer, "repeat.dx", repeat_dx, GR_P_FLOAT, 0, 0), PN(GrLayer, "repeat.dy", repeat_dy, GR_P_FLOAT, 0, 0),
+    PROC_PROPS(1, 0), PROC_PROPS(2, 1), PROC_PROPS(3, 2), PROC_PROPS(4, 3), PROC_PROPS(5, 4), PROC_PROPS(6, 5), PROC_PROPS(7, 6), PROC_PROPS(8, 7),
 };
 static const GrProp kBankProps[] = {
     P_(GrBank, name, GR_P_TEXT, 0, 0), P_(GrBank, program, GR_P_ID, 0, 0), P_(GrBank, preview, GR_P_ID, 0, 0),
@@ -1995,6 +2007,7 @@ static float reach(const GrLayer* l) {
         p = l->stroke.width * (l->stroke.align == GR_STROKE_OUTSIDE ? 1.0f : 0.5f) * (l->stroke.join == GR_JOIN_MITER ? l->stroke.miter : 1.0f);
     float e = 0.0f;
     for (int k = 0; k < GR_FX_KINDS; ++k) if (l->fx[k].on && (k == GR_FX_SHADOW || k == GR_FX_GLOW)) e = fmaxf(e, l->fx[k].distance + l->fx[k].size * 1.5f);
+    for (int k = 0; k < GR_PROCS && l->proc[k].kind; ++k) p += gr_proc_reach(&l->proc[k]);
     return p + e + l->blur * 1.5f;
 }
 
@@ -2002,7 +2015,7 @@ static float reach(const GrLayer* l) {
 static bool isolates(const GrLayer* g) {
     if (g->opacity < 1.0f || g->blend != GR_BLEND_NORMAL || g->clip_content || g->blur > 0.0f) return true;
     for (int k = 0; k < GR_FX_KINDS; ++k) if (g->fx[k].on) return true;
-    return false;
+    return gr_proc_active(g);
 }
 
 static void push_item(Flat* f, const GrDrawItem* it, int32_t look) {
@@ -2163,6 +2176,9 @@ static void flatten_layer(Flat* f, const GrScene* sc, const Tree* tr, const GrLa
         c2.opacity = it.opacity;
         c2.state = it.state;
         c2.parent = &it;
+        /* With processing, the nested scene is drawn apart and goes through it as one picture */
+        const bool apart = gr_proc_active(look);
+        if (apart) { c2.opacity = 1.0f; emit_mark(f, GR_OP_END, (uint8_t)(flags & (GR_ITEM_CLIPPED | GR_ITEM_BASE)), &it, li); }
         float clx = it.x, cly = it.y, clw = it.w, clh = it.h;
         if (it.clip_w > 0.0f) {
             const float x0 = fmaxf(clx, it.clip_x), y0 = fmaxf(cly, it.clip_y);
@@ -2175,6 +2191,7 @@ static void flatten_layer(Flat* f, const GrScene* sc, const Tree* tr, const GrLa
         const Scope defaults = { &in->params, scope, 0, 0, false };
         const Scope given = { &l->params, &defaults, 0, 0, false };
         flatten_scene(f, in, &c2, &given, depth + 1, chain);
+        if (apart) emit_mark(f, GR_OP_BEGIN, (uint8_t)(flags & (GR_ITEM_CLIPPED | GR_ITEM_BASE)), &it, li);
         return;
     }
     push_item(f, &it, li);

@@ -42,6 +42,7 @@
 #include "ui/gr_tooltip.h"
 #include "ui/gr_perfmon_panel.h"
 #include "ui/gr_dnd.h"
+#include "ui/gr_proc_panel.h"
 #include "ui/gr_statusbar.h"
 #include "ui/gr_titlebar.h"
 #include "ui/gr_scenedraw.h"
@@ -115,6 +116,7 @@ typedef struct App {
     GrPanel*      videoproc_panel;
     GrPanel*      mixer_panel;
     GrPanel*      audioproc_panel;
+    GrPanel*      proc_panel[GR_PROC_PANELS];
     bool          studio_fast;             /* TIMER_STUDIO at frame rate */
     uint32_t      sel_shown;               /* the last selection that brought Properties up */
     GrRectF       work_r, status_r, dock_area;   /* layout, pixels */
@@ -947,6 +949,12 @@ static void on_component(void* ctx, const GrEvent* e) {
 static bool dnd_to_screen(void* ctx, const GrPanel* p, float x, float y, POINT* out) { return gr_ws_to_screen((GrWorkspace*)ctx, p, x, y, out); }
 static GrPanel* dnd_panel_at(void* ctx, POINT s, float* x, float* y) { return gr_ws_panel_at((GrWorkspace*)ctx, s, x, y); }
 
+static void proc_open(void* ctx, GrPanel* p, bool open, float h_dip) {
+    App* a = (App*)ctx;
+    if (open) gr_ws_open_small(&a->ws, p, h_dip); else gr_ws_open(&a->ws, p, false);
+}
+static bool proc_is_open(void* ctx, GrPanel* p) { return gr_ws_is_open(&((App*)ctx)->ws, p); }
+
 static void save_window(App* a) {
     WINDOWPLACEMENT wp = { sizeof wp, 0, 0, { 0, 0 }, { 0, 0 }, { 0, 0, 0, 0 } };
     if (GetWindowPlacement(a->hwnd, &wp)) {
@@ -1105,6 +1113,11 @@ static LRESULT wndproc_body(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_NCRBUTTONUP:
             if (wp == HTCAPTION || wp == HTSYSMENU) { gr_frame_menu(h, (short)LOWORD(lp), (short)HIWORD(lp)); return 0; }
             break;
+
+        case WM_RBUTTONUP:
+            relayout(a);
+            if (a->menubar.open < 0) gr_ws_context(&a->ws, (float)(short)LOWORD(lp), (float)(short)HIWORD(lp));
+            return 0;
 
         case WM_LBUTTONUP:
             if (a->title.press != GR_TITLE_NONE) { a->title.press = GR_TITLE_NONE; invalidate(a, buttons_rect(a)); }
@@ -1405,6 +1418,12 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     if (a->mixer_panel) gr_ws_add(&a->ws, a->mixer_panel, GR_PLACE_BOTTOM);
     a->audioproc_panel = gr_audioproc_panel_create();
     if (a->audioproc_panel) gr_ws_add(&a->ws, a->audioproc_panel, GR_PLACE_RIGHT);
+    for (int i = 0; i < GR_PROC_PANELS; ++i) {
+        a->proc_panel[i] = gr_proc_panel_create(i);
+        if (a->proc_panel[i]) gr_ws_add(&a->ws, a->proc_panel[i], GR_PLACE_FLOAT);
+    }
+    const GrProcHost effects = { a, proc_open, proc_is_open };
+    gr_proc_panel_host(&effects);
 
     a->dpi = GetDpiForWindow(a->hwnd);
     gr_frame_style(a->hwnd);
@@ -1425,6 +1444,8 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     ShowWindow(a->hwnd, maximized && !minimized ? SW_SHOWMAXIMIZED : show);
     a->shown = true;
     gr_ws_restore(&a->ws);                     /* the panels where this workstation left them */
+    for (int i = 0; i < GR_PROC_PANELS; ++i)   /* effects' windows are opened by hand */
+        if (a->proc_panel[i] && gr_ws_is_open(&a->ws, a->proc_panel[i])) gr_ws_open(&a->ws, a->proc_panel[i], false);
     relayout(a);
     render_now(a);
     gr_frame_set_cloaked(a->hwnd, false);
@@ -1480,6 +1501,7 @@ done:
     gr_videoproc_panel_destroy(a->videoproc_panel);
     gr_audioproc_panel_destroy(a->audioproc_panel);
     gr_mixer_panel_destroy(a->mixer_panel);
+    for (int i = 0; i < GR_PROC_PANELS; ++i) gr_proc_panel_destroy(a->proc_panel[i]);
     gr_sound_stop();
     gr_studio_stop();
     gr_pictures_stop();
