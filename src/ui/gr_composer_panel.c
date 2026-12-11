@@ -843,17 +843,19 @@ static void stage_tools(Comp* v, GrUi* ui, GrRectF r, const GrScene* sc) {
             L"Space horizontally\nThe same gap between each (against the selection: three or more, the outermost stay)",
             L"Space vertically\nThe same gap between each (against the selection: three or more, the outermost stay)",
         };
+        const GrLayer* one = sc && v->nsel == 1 ? gr_layer_get((GrScene*)sc, v->sel[0], NULL) : NULL;
+        const wchar_t* against = one && v->align_to != GR_TO_CANVAS ? (one->parent ? L"its group" : L"the canvas") : gr_align_to_labels[v->align_to];
         for (int a = 0; a < GR_ALIGNS; ++a) {
             gr_icon_button(ui, p, gr_id(KIND_ALIGN, (uint32_t)a), (GrRectF){ g[3].r.x + ib * a, y, ib, h }, kAlignIcon[a], false);
             wchar_t tip[260];
-            swprintf(tip, 260, L"%ls\nAgainst: %ls (the button to the right)%ls", kAlignTip[a], gr_align_to_labels[v->align_to],
+            swprintf(tip, 260, L"%ls\nAgainst: %ls (the button to the right)%ls", kAlignTip[a], against,
                      v->nsel ? L"" : L". Select layers first.");
-            if (wcschr(kAlignTip[a], L'\n')) swprintf(tip, 260, L"%ls. Against: %ls%ls", kAlignTip[a], gr_align_to_labels[v->align_to], v->nsel ? L"" : L". Select layers first.");
+            if (wcschr(kAlignTip[a], L'\n')) swprintf(tip, 260, L"%ls. Against: %ls%ls", kAlignTip[a], against, v->nsel ? L"" : L". Select layers first.");
             gr_hit_tip(p, tip);
         }
         const float tx = g[3].r.x + ib * GR_ALIGNS + gr_px(ui, 4.0f);
         gr_button(ui, p, HIT_ALIGN_TO, (GrRectF){ tx, y, g[3].r.x + g[3].r.w - tx, h }, gr_align_to_labels[v->align_to], GR_ICON_CHEVRON_DOWN, false, true);
-        gr_hit_tip(p, L"Align against\nSelection: the box around them all \x00B7 Container: each one's group (the canvas outside groups) \x00B7 Canvas \x00B7 Key layer: the one clicked last, which stays");
+        gr_hit_tip(p, L"Align against\nSelection: the box around them all (one alone: its group, or the canvas) \x00B7 Container: each one's group (the canvas outside groups) \x00B7 Canvas \x00B7 Key layer: the one clicked last, which stays");
     }
     if (g[4].r.w > 0) { gr_button(ui, p, HIT_LAYOUT, g[4].r, L"Layout", GR_ICON_CHEVRON_DOWN, false, sc != NULL); gr_hit_tip(p, L"Layouts\nArrange this scene's pictures at once: side by side, insets in a corner, a main picture with others, a grid"); }
     if (g[5].r.w > 0) { gr_button(ui, p, HIT_GUIDES, g[5].r, L"Guides", GR_ICON_CHEVRON_DOWN, v->show_guides && sc && sc->guides.count, sc != NULL); gr_hit_tip(p, L"Guides\nShow, snap to, add (centre, thirds) or clear the lines layers line up on. New ones: drag from a ruler."); }
@@ -1233,7 +1235,7 @@ static void open_align_to(Comp* v, GrRectF anchor) {
     gr_popup_open(m, KIND_POP, anchor, POP_ALIGN);
     gr_popup_heading(m, L"ALIGN AGAINST");
     static const wchar_t* const kTip[GR_ALIGN_TOS] = {
-        L"Selection\nThe box around all the selected layers",
+        L"Selection\nThe box around all the selected layers; one alone goes against its group, or the canvas",
         L"Container\nEach layer's group; the canvas for layers in no group",
         L"Canvas\nThe whole picture",
         L"Key layer\nThe layer clicked last, which stays where it is",
@@ -1688,8 +1690,12 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
     if (kind == KIND_ALIGN && sc && idx < GR_ALIGNS) {
         const int moved = gr_arrange_align(P, sc, v->sel, (size_t)v->nsel, (GrAlign)idx, (GrAlignTo)v->align_to, v->layer);
         if (!moved && v->nsel) {
-            if (idx >= GR_DISTRIBUTE_H && (v->align_to == GR_TO_SELECTION || v->align_to == GR_TO_KEY) && v->nsel < 3) swprintf(P->error, 160, L"Spreading against the selection needs three layers or more");
-            else if (!v->nsel) swprintf(P->error, 160, L"Select layers to align first");
+            const GrLayer* l = gr_layer_get(sc, v->sel[0], NULL);
+            const bool spread = idx >= GR_DISTRIBUTE_H, within = v->align_to == GR_TO_SELECTION || v->align_to == GR_TO_KEY;
+            if (spread && v->nsel < 2) swprintf(P->error, 160, L"Spreading takes several layers: select them first (Ctrl+click)");
+            else if (spread && within && v->nsel < 3) swprintf(P->error, 160, L"Spreading against the selection takes three layers or more");
+            else if (v->nsel == 1 && l && l->locked) swprintf(P->error, 160, L"This layer is locked: unlock it to move it");
+            else if (v->nsel == 1) swprintf(P->error, 160, L"It is there already");
         }
         if (!v->nsel) swprintf(P->error, 160, L"Select layers to align first");
         gr_panel_damage_all(p);

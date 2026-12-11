@@ -288,6 +288,8 @@ int gr_arrange_align(GrProduction* P, GrScene* sc, const GrObjId* ids, size_t n,
     GrRectF ref = { 0 };
     const GrLayer* keyl = to == GR_TO_KEY ? gr_layer_get(sc, key, NULL) : NULL;
     if (to == GR_TO_KEY && !keyl) to = GR_TO_SELECTION;
+    /* One on its own has nothing of the selection to go against but itself: what holds it, then */
+    if (m == 1 && (to == GR_TO_SELECTION || it[0].l == keyl)) { to = GR_TO_CONTAINER; keyl = NULL; }
     if (to == GR_TO_SELECTION || (spread && to == GR_TO_KEY)) {
         float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
         for (size_t i = 0; i < m; ++i) {

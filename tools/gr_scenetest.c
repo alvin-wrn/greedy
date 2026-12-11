@@ -1156,6 +1156,19 @@ static void arrange(void) {
     CHECK(gr_layer_get(sc, b, NULL)->x == bx, "a locked layer stays");
     bl = gr_layer_get(sc, b, NULL);
     bl->locked = false;
+    /* one alone, against "the selection": its container */
+    const float ax = gr_layer_get(sc, a, NULL)->x, bx1 = bl->x;
+    gr_arrange_align(&P, sc, &a, 1, GR_ALIGN_HCENTER, GR_TO_SELECTION, a);
+    ra = gr_arrange_bounds(sc, gr_layer_get(sc, a, NULL));
+    CHECK(fabsf(ra.x + ra.w * 0.5f - 960.0f) < 1e-3f, "one layer alone is centred on the canvas");
+    gr_arrange_align(&P, sc, &a, 1, GR_ALIGN_LEFT, GR_TO_KEY, a);
+    CHECK(fabsf(gr_arrange_bounds(sc, gr_layer_get(sc, a, NULL)).x) < 1e-3f, "the same when it is the key layer itself");
+    gr_arrange_align(&P, sc, &b, 1, GR_ALIGN_RIGHT, GR_TO_SELECTION, b);
+    rb = gr_arrange_bounds(sc, gr_layer_get(sc, b, NULL));
+    const GrRectF rg = gr_arrange_bounds(sc, gr_layer_get(sc, grp, NULL));
+    CHECK(fabsf(rb.x + rb.w - rg.x - rg.w) < 1e-3f, "one inside a group, at its group's edge");
+    gr_prop_set_num(&P, GR_OBJ_LAYER, gr_layer_get(sc, a, NULL), gr_prop_find(GR_OBJ_LAYER, "x"), ax);
+    gr_prop_set_num(&P, GR_OBJ_LAYER, gr_layer_get(sc, b, NULL), gr_prop_find(GR_OBJ_LAYER, "x"), bx1);
     /* moves and points through a turned group, and which group a pick lands on */
     g = gr_layer_get(sc, grp, NULL);
     gr_prop_set_num(&P, GR_OBJ_LAYER, g, gr_prop_find(GR_OBJ_LAYER, "rot"), 90.0);

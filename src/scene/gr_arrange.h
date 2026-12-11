@@ -55,10 +55,10 @@ typedef enum GrAlign {
     GR_ALIGNS
 } GrAlign;
 typedef enum GrAlignTo {
-    GR_TO_SELECTION,                        /* the box around all of them */
+    GR_TO_SELECTION,                        /* the box around all of them (one alone: its container) */
     GR_TO_CONTAINER,                        /* each one's group (the canvas at the top level) */
     GR_TO_CANVAS,
-    GR_TO_KEY,                              /* one of them, which stays */
+    GR_TO_KEY,                              /* one of them, which stays (one alone: its container) */
     GR_ALIGN_TOS
 } GrAlignTo;
 extern const wchar_t* const gr_align_labels[GR_ALIGNS];
