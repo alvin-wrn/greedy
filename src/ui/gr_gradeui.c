@@ -34,6 +34,8 @@ static const uint32_t kChanRgb[4] = { 0xE9E9EF, 0xF0645A, 0x5AD27A, 0x5A9AF0 };
 
 struct GrGradeUi {
     int tab, chan, huem, scope;
+    bool told, told_hdr;                        /* gr_gradeui_signal */
+    float told_peak;
     bool split;
     bool docked;                                /* in a panel of its own: the tools beside the picture, never over it */
     GrRectF dock, tabs_r;                       /* docked: the tools' area and the tabs' row */
@@ -111,7 +113,8 @@ ID3D11ShaderResourceView* gr_gradeui_picture(GrGradeUi* g, GrUi* ui, const GrPre
                                              int w, int h, uint64_t frame, float scale) {
     if (memcmp(&g->src, s, sizeof *s)) { g->src = *s; g->pt = -1; g->have_probe = false; g->probe_key = 0; }
     float peak = 0.0f;
-    const bool hdr = gr_preview_hdr(&peak);
+    bool hdr;
+    if (g->told) { hdr = g->told_hdr; peak = g->told_peak; } else hdr = gr_preview_hdr(&peak);
     if (hdr != g->hdr || peak != g->peak) { g->hdr = hdr; g->peak = peak; g->have_grade = false; g->probe_key = 0; g->have_probe = false; }
     GrGrade gr;
     gr_grade_of(gr_studio(), target(g, false), &gr);
@@ -210,6 +213,8 @@ void gr_gradeui_tabs(GrGradeUi* g, GrUi* ui, GrPanel* p, GrRectF r) {
     gr_tabs(ui, p, K_TAB, r, kTabs + first, TABS - first, g->tab - first);
     for (int i = first; i < TABS; ++i) gr_hit_tip_id(p, gr_id(K_TAB, (uint32_t)(i - first)), kTips[i]);
 }
+
+void gr_gradeui_signal(GrGradeUi* g, bool hdr, float peak_nits) { g->told = true; g->told_hdr = hdr; g->told_peak = peak_nits; }
 
 void gr_gradeui_dock(GrGradeUi* g) {
     g->docked = true;
@@ -475,11 +480,14 @@ static void draw_plot(GrGradeUi* g, GrUi* ui, GrPanel* p) {
     const GrCurve* k = &g->grade.curve[id];
     const uint32_t col = hue ? 0xE9E9EF : kChanRgb[g->chan];
     draw_curve(c, r, k, hue, col, fmaxf(1.5f, gr_px(ui, 1.6f)), 0xFF, true);
-    const float ps = gr_px(ui, 9.0f);
     for (int i = 0; i < k->n; ++i) {
         const float sx = roundf(r.x + k->x[i] * r.w), sy = roundf(r.y + (1.0f - k->y[i]) * r.h);
-        const GrColor fill = i == g->pt ? GR_RGB(0xFFFFFF) : hue ? GR_RGB(hue_rgb(k->x[i], 0.16f, 0.6f)) : GR_RGB(col);
-        gr_canvas_frame(c, (GrRectF){ sx - ps * 0.5f, sy - ps * 0.5f, ps, ps }, fill, ps * 0.5f, fmaxf(1.0f, gr_px(ui, 1.5f)), GR_RGBA(0x000000, 0xC0));
+        /* Its own colour always, so it can be told which one it is; the one selected is larger, with a white ring */
+        const bool sel = i == g->pt;
+        const float ps = gr_px(ui, sel ? 15.0f : 10.0f);
+        const GrColor fill = hue ? GR_RGB(hue_rgb(k->x[i], 0.16f, 0.6f)) : GR_RGB(col);
+        if (sel) gr_canvas_frame(c, (GrRectF){ sx - ps * 0.5f - 1.0f, sy - ps * 0.5f - 1.0f, ps + 2.0f, ps + 2.0f }, 0, ps * 0.5f + 1.0f, 1.0f, GR_RGBA(0x000000, 0xC0));
+        gr_canvas_frame(c, (GrRectF){ sx - ps * 0.5f, sy - ps * 0.5f, ps, ps }, fill, ps * 0.5f, fmaxf(1.0f, gr_px(ui, sel ? 2.0f : 1.5f)), sel ? GR_RGB(0xFFFFFF) : GR_RGBA(0x000000, 0xC0));
     }
     /* Over the picture: where the pixel under the pointer sits on the curve, so a drag there is foreseen */
     float pv;

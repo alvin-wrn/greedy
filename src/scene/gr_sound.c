@@ -203,7 +203,7 @@ static void compute_air(GrProduction* P) {
     const GrBank* b = &P->banks.items[0];
     if (b->running && b->from && b->to) {
         /* Equal power across a transition: the sum doesn't dip in the middle */
-        const float x = GR_CLAMP(b->pos, 0.0f, 1.0f);
+        const float x = gr_bank_shown(b);
         scene_air(P, b->from, cosf(x * 1.5707963f));
         scene_air(P, b->to, sinf(x * 1.5707963f));
     } else scene_air(P, b->program, 1.0f);

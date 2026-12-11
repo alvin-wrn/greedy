@@ -4,6 +4,7 @@
 #include "base/gr_log.h"
 #include "base/gr_settings.h"
 #include "ui/gr_controls.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -891,15 +892,15 @@ static void open_one(GrWorkspace* ws, GrWsPanel* rp, bool show) {
     layout_changed(ws);
 }
 
-void gr_ws_open_small(GrWorkspace* ws, GrPanel* p, float h_dip) {
+void gr_ws_open_small(GrWorkspace* ws, GrPanel* p, float w_dip, float h_dip) {
     GrWsPanel* rp = rec_of(ws, p);
     if (rp && !gr_ws_is_open(ws, p)) {
-        GrUi ui = ui_of(ws);
+        const GrUi ui = ui_of(ws);
         POINT c;
         GetCursorPos(&c);
         MONITORINFO mi = { sizeof mi, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0 };
         GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST), &mi);
-        const LONG w = (LONG)(GR_PANEL_MIN_W * ui.scale) + 24, h = (LONG)(h_dip * ui.scale);
+        const LONG w = (LONG)(fmaxf(w_dip, GR_PANEL_MIN_W) * ui.scale) + 24, h = (LONG)(h_dip * ui.scale);
         const LONG x = GR_CLAMP(c.x - w - (LONG)(24 * ui.scale), mi.rcWork.left, GR_MAX(mi.rcWork.left, mi.rcWork.right - w));
         const LONG y = GR_CLAMP(c.y - (LONG)(40 * ui.scale), mi.rcWork.top, GR_MAX(mi.rcWork.top, mi.rcWork.bottom - h));
         rp->place = GR_PLACE_FLOAT;

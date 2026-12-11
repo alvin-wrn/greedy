@@ -154,6 +154,12 @@ const wchar_t* gr_mt_type_name(GrMtType t) {
     return (unsigned)t < GR_COUNT(n) ? n[t] : L"?";
 }
 
+GrMtType gr_mt_file_type(const wchar_t* path) {
+    const wchar_t* dot = wcsrchr(path, L'.');
+    for (size_t i = 0; dot && i < GR_COUNT(kKnown); ++i) if (!_wcsicmp(kKnown[i].ext, dot + 1)) return (GrMtType)kKnown[i].type;
+    return GR_MT_OTHER;
+}
+
 static uint64_t hash_w(const wchar_t* s, int n) {
     uint64_t h = 1469598103934665603ull;
     for (int i = 0; i < n; ++i) { h ^= (uint64_t)s[i]; h *= 1099511628211ull; }

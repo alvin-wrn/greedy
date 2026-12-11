@@ -64,7 +64,7 @@ bool gr_grade_hue_active(const GrGrade* g) {
 
 /* Tangents for points xs, ys (n >= 2) that never overshoot (Fritsch-Carlson) */
 static void tangents(const float* xs, const float* ys, int n, float* m) {
-    float d[GR_CURVE_PTS + 4] = { 0 };
+    float d[GR_CURVE_PTS + 8] = { 0 };
     for (int i = 0; i < n - 1; ++i) d[i] = (ys[i + 1] - ys[i]) / fmaxf(xs[i + 1] - xs[i], 1e-6f);
     m[0] = d[0];
     m[n - 1] = d[n - 2];
@@ -85,20 +85,46 @@ static float hermite(const float* xs, const float* ys, const float* m, int n, fl
     return (2 * t3 - 3 * t2 + 1) * ys[lo] + (t3 - 2 * t2 + t) * h * m[lo] + (-2 * t3 + 3 * t2) * ys[hi] + (t3 - t2) * h * m[hi];
 }
 
-/* A periodic curve unrolled: two points borrowed from each side, so the ends join smoothly */
+/* A periodic curve unrolled. Where its points leave a wide gap it goes back to neutral between them, so a point
+   changes the colours around it and no others; as points get near (a third of the wheel) they join up. Then
+   two are borrowed from each side, so the ends join smoothly. */
+#define HUE_REACH (1.0f / 6.0f)
 static int unroll(const GrCurve* c, float* xs, float* ys) {
-    const int n = c->n, k = n < 2 ? n : 2;
+    float px[GR_CURVE_PTS + 4], py[GR_CURVE_PTS + 4];
+    const int n = c->n;
+    int m = 0;
+    for (int i = 0; i < n; ++i) {
+        px[m] = c->x[i];
+        py[m++] = c->y[i];
+        const int j = (i + 1) % n;
+        const float gap = i + 1 < n ? c->x[j] - c->x[i] : c->x[j] + 1.0f - c->x[i];
+        if (gap <= 2.0f * HUE_REACH || m + 2 > GR_CURVE_PTS + 4) continue;
+        const float k = fminf(1.0f, (gap - 2.0f * HUE_REACH) / HUE_REACH);
+        const float t = HUE_REACH / gap;
+        const float a = c->y[i] + (c->y[j] - c->y[i]) * t, b = c->y[i] + (c->y[j] - c->y[i]) * (1.0f - t);
+        px[m] = c->x[i] + HUE_REACH;       py[m++] = a + (0.5f - a) * k;
+        px[m] = c->x[i] + gap - HUE_REACH; py[m++] = b + (0.5f - b) * k;
+    }
+    /* Past the end of the wheel: they belong at its start */
+    while (m > 1 && px[m - 1] >= 1.0f) {
+        const float x = px[m - 1] - 1.0f, y = py[m - 1];
+        int at = m - 1;
+        while (at > 0 && (px[at - 1] >= 1.0f || px[at - 1] > x)) { px[at] = px[at - 1]; py[at] = py[at - 1]; at--; }
+        px[at] = x;
+        py[at] = y;
+    }
+    const int k = m < 2 ? m : 2;
     int o = 0;
-    for (int i = n - k; i < n; ++i) { xs[o] = c->x[i] - 1.0f; ys[o++] = c->y[i]; }
-    for (int i = 0; i < n; ++i) { xs[o] = c->x[i]; ys[o++] = c->y[i]; }
-    for (int i = 0; i < k; ++i) { xs[o] = c->x[i] + 1.0f; ys[o++] = c->y[i]; }
+    for (int i = m - k; i < m; ++i) { xs[o] = px[i] - 1.0f; ys[o++] = py[i]; }
+    for (int i = 0; i < m; ++i) { xs[o] = px[i]; ys[o++] = py[i]; }
+    for (int i = 0; i < k; ++i) { xs[o] = px[i] + 1.0f; ys[o++] = py[i]; }
     return o;
 }
 
 float gr_curve_eval(const GrCurve* c, bool periodic, float x) {
     if (c->n == 0) return periodic ? 0.5f : x;
-    if (c->n == 1) return c->y[0];
-    float xs[GR_CURVE_PTS + 4], ys[GR_CURVE_PTS + 4], m[GR_CURVE_PTS + 4];
+    if (c->n == 1 && !periodic) return c->y[0];
+    float xs[GR_CURVE_PTS + 8], ys[GR_CURVE_PTS + 8], m[GR_CURVE_PTS + 8];
     int n = c->n;
     if (periodic) { n = unroll(c, xs, ys); x -= floorf(x); }
     else { memcpy(xs, c->x, sizeof(float) * (size_t)n); memcpy(ys, c->y, sizeof(float) * (size_t)n); }
@@ -108,8 +134,8 @@ float gr_curve_eval(const GrCurve* c, bool periodic, float x) {
 
 /* A whole table at once: tangents once, then a walk along the points instead of a search per entry */
 static void sample(const GrCurve* c, bool periodic, float* out, int count) {
-    if (c->n < 2) { for (int i = 0; i < count; ++i) out[i] = c->n ? c->y[0] : periodic ? 0.5f : (float)i / (float)(count - 1); return; }
-    float xs[GR_CURVE_PTS + 4], ys[GR_CURVE_PTS + 4], m[GR_CURVE_PTS + 4];
+    if (c->n < (periodic ? 1 : 2)) { for (int i = 0; i < count; ++i) out[i] = c->n ? c->y[0] : periodic ? 0.5f : (float)i / (float)(count - 1); return; }
+    float xs[GR_CURVE_PTS + 8], ys[GR_CURVE_PTS + 8], m[GR_CURVE_PTS + 8];
     int n = c->n;
     if (periodic) n = unroll(c, xs, ys);
     else { memcpy(xs, c->x, sizeof(float) * (size_t)n); memcpy(ys, c->y, sizeof(float) * (size_t)n); }
@@ -127,17 +153,12 @@ static void sample(const GrCurve* c, bool periodic, float* out, int count) {
 
 /* ---- Editing ------------------------------------------------------------------------------------------ */
 
+/* A tone curve starts from its two ends; a hue curve from nothing: the only points are the ones put there */
 static void seed(GrCurve* c, bool periodic) {
-    if (c->n) return;
-    if (!periodic) { c->n = 2; c->x[0] = c->y[0] = 0.0f; c->x[1] = c->y[1] = 1.0f; return; }
-    /* Red, yellow, green, cyan, blue, magenta, where this hue axis puts them */
-    static const float kPrim[6][3] = { { 1, 0, 0 }, { 1, 1, 0 }, { 0, 1, 0 }, { 0, 1, 1 }, { 0, 0, 1 }, { 1, 0, 1 } };
-    float h[6];
-    for (int i = 0; i < 6; ++i) h[i] = gr_hue_of(kPrim[i][0], kPrim[i][1], kPrim[i][2], NULL, NULL);
-    /* in order around the wheel */
-    for (int i = 1; i < 6; ++i) for (int j = i; j > 0 && h[j] < h[j - 1]; --j) { const float t = h[j]; h[j] = h[j - 1]; h[j - 1] = t; }
-    c->n = 6;
-    for (int i = 0; i < 6; ++i) { c->x[i] = h[i]; c->y[i] = 0.5f; }
+    if (c->n || periodic) return;
+    c->n = 2;
+    c->x[0] = c->y[0] = 0.0f;
+    c->x[1] = c->y[1] = 1.0f;
 }
 
 int gr_curve_add(GrCurve* c, bool periodic, float x, float y) {
@@ -163,7 +184,6 @@ int gr_curve_move(GrCurve* c, bool periodic, int i, float x, float y) {
     const float gap = 0.004f;
     float lo = i > 0 ? c->x[i - 1] + gap : periodic ? 0.0f : 0.0f;
     float hi = i < c->n - 1 ? c->x[i + 1] - gap : periodic ? 1.0f - 1e-6f : 1.0f;
-    if (periodic) x -= floorf(x);
     c->x[i] = lo <= hi ? GR_CLAMP(x, lo, hi) : c->x[i];
     c->y[i] = GR_CLAMP(y, 0.0f, 1.0f);
     return i;

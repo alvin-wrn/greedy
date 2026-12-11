@@ -78,6 +78,31 @@ static void studio(void) {
     CHECK(b->running && fabsf(b->pos - 0.3f) < 1e-6f, "time does not move a T-bar transition");
     gr_bank_tbar(&P, b, 1.0f);
     CHECK(!b->running && b->program == s2id, "the T-bar to the end takes it");
+    /* Taking a scene to air in one go, and the transition's key points */
+    CHECK(!gr_bank_go(&P, b, s2id, MS(6000)) && !gr_bank_go(&P, b, 9999, MS(6000)), "the scene on air, or none, can't go on air");
+    CHECK(gr_bank_point_add(&P, b, 0.5f, 0.9f) == 1 && b->shape.n == 3, "a key point brings the transition's two ends");
+    CHECK(gr_bank_go(&P, b, s1id, MS(6000)) && b->running, "a scene goes to air with the transition");
+    gr_prod_tick(&P, MS(6500));
+    CHECK(fabsf(gr_bank_shown(b) - 0.9f) < 0.02f && fabsf(b->pos - 0.5f) < 0.01f, "halfway in time it is where its key point says");
+    CHECK(gr_bank_go(&P, b, s1id, MS(6600)) && !b->running && b->program == s1id, "asked again, it is there at once");
+    gr_bank_point_move(&P, b, 0, 0.3f, 0.2f);
+    CHECK(b->shape.x[0] == 0.0f && b->shape.y[0] == 0.2f, "a transition's first point stays at its start");
+    gr_bank_point_remove(&P, b, 0);
+    CHECK(b->shape.n == 3, "and isn't taken away while there are others");
+    gr_bank_point_move(&P, b, 0, 0.0f, 0.0f);
+    gr_bank_point_remove(&P, b, 1);
+    CHECK(b->shape.n == 0 && gr_bank_shape_is(b) == GR_SHAPE_EVEN, "with none left it goes evenly again");
+    {
+        gr_bank_shape_set(&P, b, GR_SHAPE_HOLD);
+        size_t tn;
+        char* txt = gr_prod_text(&P, &tn);
+        CHECK(txt && strstr(txt, "  shape = 0 0 0.35 0.5 0.65 0.5 1 1"), "the key points are in the production's file");
+        free(txt);
+        gr_bank_shape_set(&P, b, GR_SHAPE_EVEN);
+    }
+    b->trans = GR_TRANS_CUT;
+    CHECK(gr_bank_go(&P, b, s2id, MS(7000)) && b->program == s2id && !b->running, "with a cut it is on air at once");
+    b->trans = GR_TRANS_MIX;
 
     /* A task with parameters: show the score with the teams it is called with, take it away after 3 s */
     GrTask* t = gr_task_add(&P, L"Goal");
@@ -374,7 +399,25 @@ static void grading(void) {
     CHECK(fabsf(rgb[0] - 0.2f) + fabsf(rgb[1] - 0.6f) + fabsf(rgb[2] - 0.9f) < 1e-4f, "hue, chroma and luma give the colour back");
     GrCurve* hs = &g.curve[GR_CURVE_HUE_SAT];
     gr_curve_add(hs, true, 0.98f, 0.9f);
-    CHECK(hs->n == 7, "a hue curve starts from the six primaries and secondaries");
+    CHECK(hs->n == 1, "a hue curve has only the points put on it");
+    CHECK(fabsf(gr_curve_eval(hs, true, 0.98f) - 0.9f) < 1e-4f && gr_curve_eval(hs, true, 0.03f) > 0.6f, "a hue point changes the colours around it, across the ends");
+    CHECK(fabsf(gr_curve_eval(hs, true, 0.48f) - 0.5f) < 1e-5f && fabsf(gr_curve_eval(hs, true, 0.2f) - 0.5f) < 1e-5f, "and leaves the rest alone");
+    {
+        GrCurve two = { 0 };
+        gr_curve_add(&two, true, 0.1f, 0.8f);
+        float jump = 0.0f, was = -1.0f;
+        for (int q = 0; q < 900; ++q) {
+            GrCurve t2 = two;
+            gr_curve_add(&t2, true, 0.15f + q * 0.0009f, 0.8f);
+            const float yv = gr_curve_eval(&t2, true, 0.1f + (0.05f + q * 0.0009f) * 0.5f);
+            if (was >= 0.0f) jump = fmaxf(jump, fabsf(yv - was));
+            was = yv;
+        }
+        CHECK(jump < 0.02f, "two hue points drawn apart let go of each other smoothly");
+        float seam = 0.0f;
+        for (int q = 0; q <= 100; ++q) { GrCurve t3 = { 0 }; gr_curve_add(&t3, true, q / 100.0f, 0.9f); seam = fmaxf(seam, fabsf(gr_curve_eval(&t3, true, 0.9999f) - gr_curve_eval(&t3, true, 0.0f))); }
+        CHECK(seam < 0.01f, "a hue point anywhere leaves no seam at red");
+    }
     const float a = gr_curve_eval(hs, true, 0.999f), b = gr_curve_eval(hs, true, 0.001f);
     CHECK(fabsf(a - b) < 0.02f, "a hue curve joins itself across the ends");
     CHECK(gr_grade_hue_active(&g), "a raised hue curve turns the hue part on");
@@ -961,7 +1004,13 @@ static void design(void) {
         gr_proc_remove(&Q, ql, 0);
         CHECK(gr_proc_count(ql) == 2 && ql->proc[0].kind == GR_PROC_BLUR && ql->proc[2].kind == GR_PROC_NONE, "one taken away: the rest close up");
         while (gr_proc_add(&Q, ql, GR_PROC_INVERT) >= 0) {}
-        CHECK(gr_proc_count(ql) == GR_PROCS, "no more than it can hold");
+        CHECK(gr_proc_count(ql) == GR_PROCS && gr_proc_dup(&Q, ql, 0) == -1, "no more than it can hold");
+        {
+            GrLayer two = *ql;
+            memset(&two.proc[2], 0, sizeof two.proc[0] * (GR_PROCS - 2));
+            CHECK(gr_proc_dup(&Q, &two, 0) == 1 && gr_proc_count(&two) == 3 && two.proc[0].v[0] == 33.0f && two.proc[1].kind == GR_PROC_BLUR && two.proc[1].v[0] == 33.0f && two.proc[2].kind == ql->proc[1].kind,
+                  "one duplicated goes right after itself, with its settings");
+        }
         GrLayer* dup = gr_layer_duplicate(&Q, qs, starid);
         CHECK(dup && gr_proc_count(dup) == GR_PROCS && dup->proc[0].v[0] == 33.0f, "a copy of the layer has them too");
     }

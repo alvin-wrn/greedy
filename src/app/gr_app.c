@@ -30,7 +30,6 @@
 #include "ui/gr_composer_panel.h"
 #include "ui/gr_tasks_panel.h"
 #include "ui/gr_names_panel.h"
-#include "ui/gr_videoproc_panel.h"
 #include "ui/gr_mixer_panel.h"
 #include "scene/gr_pictures.h"
 #include "scene/gr_sound.h"
@@ -78,7 +77,7 @@ typedef struct MenuDef { const wchar_t* title; wchar_t mnemonic; const char* cmd
 static const MenuDef kMenuDefs[] = {
     { L"File",   L'f', { "app.exit" } },
     { L"View",   L'v', { "view.statusbar" } },
-    { L"Window", L'w', { "window.io_browser", "window.media_browser", "window.preview", "window.composer", "window.tasks", "window.names", "window.videoproc", "window.audioproc", "window.mixer", "window.properties", "-", "window.perfmon" } },
+    { L"Window", L'w', { "window.io_browser", "window.media_browser", "window.preview", "window.composer", "window.tasks", "window.names", "window.audioproc", "window.mixer", "window.properties", "-", "window.perfmon" } },
     { L"Help",   L'h', { "help.log", "help.incidents", "-", "help.website" } },
 };
 
@@ -117,10 +116,9 @@ typedef struct App {
     GrPanel*      composer_panel;
     GrPanel*      tasks_panel;
     GrPanel*      names_panel;
-    GrPanel*      videoproc_panel;
     GrPanel*      mixer_panel;
     GrPanel*      audioproc_panel;
-    GrPanel*      proc_panel[GR_PROC_PANELS];
+    GrPanel*      proc_panel;              /* Processors */
     bool          studio_fast;             /* TIMER_STUDIO at frame rate */
     uint32_t      sel_shown;               /* the last selection that brought Properties up */
     GrRectF       work_r, status_r, dock_area;   /* layout, pixels */
@@ -692,8 +690,6 @@ static void cmd_names(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ct
 static bool chk_names(void* ctx) { App* a = (App*)ctx; return a->names_panel && gr_ws_is_open(&a->ws, a->names_panel); }
 static void cmd_mixer(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ctx, ((App*)ctx)->mixer_panel); }
 static bool chk_mixer(void* ctx) { App* a = (App*)ctx; return a->mixer_panel && gr_ws_is_open(&a->ws, a->mixer_panel); }
-static void cmd_videoproc(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ctx, ((App*)ctx)->videoproc_panel); }
-static bool chk_videoproc(void* ctx) { App* a = (App*)ctx; return a->videoproc_panel && gr_ws_is_open(&a->ws, a->videoproc_panel); }
 static void cmd_audioproc(void* ctx, int64_t arg) { (void)arg; toggle_panel((App*)ctx, ((App*)ctx)->audioproc_panel); }
 static bool chk_audioproc(void* ctx) { App* a = (App*)ctx; return a->audioproc_panel && gr_ws_is_open(&a->ws, a->audioproc_panel); }
 static bool chk_props(void* ctx) { App* a = (App*)ctx; return a->props_panel && gr_ws_is_open(&a->ws, a->props_panel); }
@@ -785,7 +781,6 @@ static void register_commands(App* a) {
         { "window.composer",      L"Scene Composer",        L"Ctrl+Shift+C", 'C', true,  true,  false, cmd_composer, NULL, chk_composer, a },
         { "window.tasks",         L"Timeline",              L"Ctrl+Shift+T", 'T', true,  true,  false, cmd_tasks, NULL, chk_tasks, a },
         { "window.names",         L"IDs & Classes",         L"Ctrl+Shift+L", 'L', true,  true,  false, cmd_names, NULL, chk_names, a },
-        { "window.videoproc",     L"Video Processing",      L"Ctrl+Shift+V", 'V', true,  true,  false, cmd_videoproc, NULL, chk_videoproc, a },
         { "window.mixer",         L"Mixer",                 L"Ctrl+Shift+X", 'X', true,  true,  false, cmd_mixer, NULL, chk_mixer, a },
         { "window.audioproc",     L"Audio Processing",      L"Ctrl+Shift+A", 'A', true,  true,  false, cmd_audioproc, NULL, chk_audioproc, a },
         { "window.properties",    L"Properties",            L"Ctrl+Shift+R", 'R', true,  true,  false, cmd_props, NULL, chk_props, a },
@@ -966,9 +961,9 @@ static bool has_signal(void* ctx, uint32_t kind) {
     return false;
 }
 
-static void proc_open(void* ctx, GrPanel* p, bool open, float h_dip) {
+static void proc_open(void* ctx, GrPanel* p, bool open) {
     App* a = (App*)ctx;
-    if (open) gr_ws_open_small(&a->ws, p, h_dip); else gr_ws_open(&a->ws, p, false);
+    if (open) gr_ws_open_small(&a->ws, p, 760.0f, 540.0f); else gr_ws_open(&a->ws, p, false);
 }
 static bool proc_is_open(void* ctx, GrPanel* p) { return gr_ws_is_open(&((App*)ctx)->ws, p); }
 
@@ -1445,16 +1440,12 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     if (a->tasks_panel) gr_ws_add(&a->ws, a->tasks_panel, GR_PLACE_BOTTOM);
     a->names_panel = gr_names_panel_create();
     if (a->names_panel) gr_ws_add(&a->ws, a->names_panel, GR_PLACE_FLOAT);
-    a->videoproc_panel = gr_videoproc_panel_create();
-    if (a->videoproc_panel) gr_ws_add(&a->ws, a->videoproc_panel, GR_PLACE_RIGHT);
     a->mixer_panel = gr_mixer_panel_create();
     if (a->mixer_panel) gr_ws_add(&a->ws, a->mixer_panel, GR_PLACE_BOTTOM);
     a->audioproc_panel = gr_audioproc_panel_create();
     if (a->audioproc_panel) gr_ws_add(&a->ws, a->audioproc_panel, GR_PLACE_RIGHT);
-    for (int i = 0; i < GR_PROC_PANELS; ++i) {
-        a->proc_panel[i] = gr_proc_panel_create(i);
-        if (a->proc_panel[i]) gr_ws_add(&a->ws, a->proc_panel[i], GR_PLACE_FLOAT);
-    }
+    a->proc_panel = gr_proc_panel_create();
+    if (a->proc_panel) gr_ws_add(&a->ws, a->proc_panel, GR_PLACE_FLOAT);
     const GrProcHost effects = { a, proc_open, proc_is_open };
     gr_proc_panel_host(&effects);
 
@@ -1477,8 +1468,8 @@ int gr_app_run(HINSTANCE inst, int show, const wchar_t* workspace, int show_bus)
     ShowWindow(a->hwnd, maximized && !minimized ? SW_SHOWMAXIMIZED : show);
     a->shown = true;
     gr_ws_restore(&a->ws);                     /* the panels where this workstation left them */
-    for (int i = 0; i < GR_PROC_PANELS; ++i)   /* effects' windows are opened by hand */
-        if (a->proc_panel[i] && gr_ws_is_open(&a->ws, a->proc_panel[i])) gr_ws_open(&a->ws, a->proc_panel[i], false);
+    /* Processors is opened by hand, for a layer */
+    if (a->proc_panel && gr_ws_is_open(&a->ws, a->proc_panel)) gr_ws_open(&a->ws, a->proc_panel, false);
     relayout(a);
     render_now(a);
     gr_frame_set_cloaked(a->hwnd, false);
@@ -1532,10 +1523,9 @@ done:
     gr_composer_panel_destroy(a->composer_panel);
     gr_tasks_panel_destroy(a->tasks_panel);
     gr_names_panel_destroy(a->names_panel);
-    gr_videoproc_panel_destroy(a->videoproc_panel);
     gr_audioproc_panel_destroy(a->audioproc_panel);
     gr_mixer_panel_destroy(a->mixer_panel);
-    for (int i = 0; i < GR_PROC_PANELS; ++i) gr_proc_panel_destroy(a->proc_panel[i]);
+    gr_proc_panel_destroy(a->proc_panel);
     gr_signals_stop();
     gr_sound_stop();
     gr_studio_stop();

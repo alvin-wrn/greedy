@@ -81,6 +81,15 @@ int gr_proc_add(GrProduction* P, GrLayer* l, GrProcKind kind) {
     return n;
 }
 
+int gr_proc_dup(GrProduction* P, GrLayer* l, int at) {
+    const int n = gr_proc_count(l);
+    if (at < 0 || at >= n) return -1;
+    if (n >= GR_PROCS) { swprintf(P->error, 160, L"A layer takes %d effects at most", GR_PROCS); return -1; }
+    memmove(&l->proc[at + 1], &l->proc[at], (size_t)(n - at) * sizeof l->proc[0]);
+    gr_prod_touch(P, GR_OBJ_LAYER, l->id);
+    return at + 1;
+}
+
 void gr_proc_remove(GrProduction* P, GrLayer* l, int at) {
     const int n = gr_proc_count(l);
     if (at < 0 || at >= n) return;

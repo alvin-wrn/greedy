@@ -20,8 +20,14 @@ static int g_sub, g_files_sub, g_comp_sub;
 
 /* The presence thread found a file come or go: sources follow */
 static void files_changed(void* ctx, const GrEvent* e) { (void)ctx; (void)e; gr_prod_resolve(&g_prod); }
+/* A device came, went or changed: sources follow, once for all that arrive together (at the start, dozens) */
+static uint32_t g_found_topic;
+static bool g_finding;
+static int g_res_sub, g_found_sub;
+static void devices_changed(void* ctx, const GrEvent* e) { (void)ctx; (void)e; if (!g_finding) g_finding = gr_event_post(g_found_topic, 0, 0, NULL); }
+static void devices_found(void* ctx, const GrEvent* e) { (void)ctx; (void)e; g_finding = false; gr_prod_resolve(&g_prod); }
 static GrObjId g_rec;               /* the task being recorded */
-static GrTime  g_rec_t0;            /* when recording began: steps land at their moment from it */
+static GrTime  g_rec_t0;            /* its first action: steps land at their moment from it, however long it waited for that one */
 static uint32_t g_seen;             /* the version last told */
 static GrObjId g_edited;            /* the scene being edited */
 static bool g_live = true;
@@ -66,6 +72,9 @@ void gr_studio_start(void) {
     gr_fexist_start();
     g_files_sub = gr_event_subscribe(gr_fexist_topic(), files_changed, NULL);
     g_comp_sub = gr_event_subscribe(GR_EV_COMPONENT, on_component, NULL);
+    g_found_topic = gr_event_topic("studio.devices");
+    g_found_sub = gr_event_subscribe(g_found_topic, devices_found, NULL);
+    g_res_sub = gr_event_subscribe(GR_EV_RESOURCE, devices_changed, NULL);
     wchar_t* appdata = NULL;
     if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_RoamingAppData, 0, NULL, &appdata))) {
         wchar_t dir[MAX_PATH];
@@ -113,6 +122,8 @@ void gr_studio_stop(void) {
     gr_event_unsubscribe(g_sub);
     gr_event_unsubscribe(g_files_sub);
     gr_event_unsubscribe(g_comp_sub);
+    gr_event_unsubscribe(g_res_sub);
+    gr_event_unsubscribe(g_found_sub);
     gr_fexist_stop();
     g_prod.changed = NULL;
     gr_prod_free(&g_prod);
@@ -176,6 +187,7 @@ GrObjId gr_studio_recording(void) { return gr_task_get(&g_prod, g_rec) ? g_rec :
 void gr_studio_record(GrActKind act, const wchar_t* target, const char* prop, const wchar_t* value) {
     GrTask* t = gr_task_get(&g_prod, g_rec);
     if (!t) return;
+    if (!t->steps.count) g_rec_t0 = gr_now();
     /* The same property set again right away: one step with the last value (a drag is one move) */
     if (t->steps.count) {
         GrStep* last = &t->steps.items[t->steps.count - 1];

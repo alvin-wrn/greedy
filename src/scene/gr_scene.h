@@ -213,6 +213,8 @@ typedef struct GrBank {
     float       trans_ms;
     GrColor     dip;                            /* a dip's colour */
     GrObjId     stinger;                        /* a stinger's source */
+    GrCurve     shape;                          /* the transition's key points: how far it has got (y, 0 the old scene, 1 the
+                                                   new one) at each moment of its duration (x); none: evenly */
     /* A transition going on */
     bool        running, manual;                /* manual: the T-bar moves it */
     GrTime      t0;
@@ -420,6 +422,18 @@ void      gr_bank_program(GrProduction* P, GrBank* b, GrObjId scene);
 void      gr_bank_cut(GrProduction* P, GrBank* b);
 void      gr_bank_auto(GrProduction* P, GrBank* b, GrTime now);
 void      gr_bank_tbar(GrProduction* P, GrBank* b, float pos);
+/* A scene to air with the bank's transition (a cut: at once). Asked again for the one on its way, it is there
+   at once. False: it isn't a scene, or it is already on air */
+bool      gr_bank_go(GrProduction* P, GrBank* b, GrObjId scene, GrTime now);
+/* How far the transition going on has got, 0..1: its moment through its key points (what is seen and heard) */
+float     gr_bank_shown(const GrBank* b);
+/* Its key points: add gives the point's index (-1: full); move, its index after; a first one brings both ends */
+int       gr_bank_point_add(GrProduction* P, GrBank* b, float x, float y);
+int       gr_bank_point_move(GrProduction* P, GrBank* b, int i, float x, float y);
+void      gr_bank_point_remove(GrProduction* P, GrBank* b, int i);
+typedef enum GrShape { GR_SHAPE_EVEN, GR_SHAPE_SMOOTH, GR_SHAPE_SLOW_START, GR_SHAPE_SLOW_END, GR_SHAPE_HOLD, GR_SHAPES } GrShape;
+void      gr_bank_shape_set(GrProduction* P, GrBank* b, GrShape s);
+int       gr_bank_shape_is(const GrBank* b);    /* the one its points are, or -1 */
 
 GrTask*   gr_task_add(GrProduction* P, const wchar_t* name);
 GrTask*   gr_task_get(GrProduction* P, GrObjId id);

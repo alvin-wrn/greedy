@@ -103,8 +103,8 @@ void     gr_ws_init(GrWorkspace* ws, const GrWsHost* host);
 void     gr_ws_free(GrWorkspace* ws);
 void     gr_ws_add(GrWorkspace* ws, GrPanel* p, GrPlace place);    /* known, not open */
 void     gr_ws_open(GrWorkspace* ws, GrPanel* p, bool open);
-/* In a small window of its own by the mouse, this tall (device-independent pixels); already open: as it is */
-void     gr_ws_open_small(GrWorkspace* ws, GrPanel* p, float h_dip);
+/* In a small window of its own by the mouse, this size (device-independent pixels); already open: as it is */
+void     gr_ws_open_small(GrWorkspace* ws, GrPanel* p, float w_dip, float h_dip);
 bool     gr_ws_is_open(const GrWorkspace* ws, const GrPanel* p);
 void     gr_ws_restore(GrWorkspace* ws);         /* from the settings */
 void     gr_ws_save(GrWorkspace* ws);            /* into the settings */

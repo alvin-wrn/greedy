@@ -1,4 +1,5 @@
 #include "media/gr_preview.h"
+#include "media/gr_previewof.h"
 #include "ui/gr_io_panel.h"
 #include "ui/gr_dnd.h"
 #include "asio/gr_buses.h"
@@ -292,26 +293,7 @@ static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool sh
                 gr_select_resource(it->id);
                 if (clicks == 2) {                         /* to the Preview */
                     GrPreviewSource s;
-                    memset(&s, 0, sizeof s);
-                    switch (it->kind) {
-                        case GR_RES_DISPLAY:  s.kind = GR_PREVIEW_SCREEN; break;
-                        case GR_RES_WINDOW:   s.kind = GR_PREVIEW_WINDOW; break;
-                        case GR_RES_CAMERA:   s.kind = GR_PREVIEW_CAMERA; wcsncpy(s.path, it->key, MAX_PATH - 1); break;
-                        case GR_RES_ASIO_BUS: s.kind = GR_PREVIEW_BUS; break;
-                        case GR_RES_AUDIO_IN:
-                        case GR_RES_AUDIO_OUT:
-                        case GR_RES_AUDIO_LOOPBACK:
-                        case GR_RES_APP_LOOPBACK:
-                            s.kind = GR_PREVIEW_AUDIO;
-                            wcsncpy(s.path, it->key, MAX_PATH - 1);
-                            break;
-                        default:              s.kind = GR_PREVIEW_OTHER; break;
-                    }
-                    s.res = it->id;
-                    s.ext = s.kind == GR_PREVIEW_AUDIO ? (uint64_t)it->kind | (it->kind == GR_RES_APP_LOOPBACK ? it->ext << 32 : 0) : it->ext;
-                    wcsncpy(s.name, it->name, 127);
-                    wcsncpy(s.detail, it->detail, 127);
-                    gr_preview_show(&s);
+                    if (gr_preview_of_res(it->id, &s)) gr_preview_show(&s);
                 }
             }
             gr_panel_damage(p, v->list);

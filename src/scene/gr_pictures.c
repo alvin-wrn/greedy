@@ -274,6 +274,20 @@ ID3D11ShaderResourceView* gr_pictures_get(GrProduction* P, GrObjId source, GrDev
     return out ? out : hdr ? NULL : in;
 }
 
+ID3D11ShaderResourceView* gr_pictures_raw(GrProduction* P, GrObjId source, GrDevice* d, GrRawPicture* out) {
+    memset(out, 0, sizeof *out);
+    const GrSource* s = shown(P, source);
+    Pic* x = s ? find(s->id) : NULL;
+    if (!x) return NULL;
+    out->as = x->as;
+    ID3D11ShaderResourceView* in = gr_feed_picture(x->feed, d, &out->w, &out->h);
+    GrPreviewStats st;
+    gr_feed_stats(x->feed, &st);
+    out->frame = st.frames;
+    out->hdr = gr_feed_hdr(x->feed, &out->peak);
+    return in;
+}
+
 const wchar_t* gr_pictures_why(GrProduction* P, GrObjId source, wchar_t* out, int cap) {
     const GrSource* s = shown(P, source);
     Pic* x = s ? find(s->id) : NULL;

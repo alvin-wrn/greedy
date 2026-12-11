@@ -22,14 +22,16 @@ GrStepCat gr_step_cat(const GrStep* s) {
 }
 
 void gr_step_lane(const GrStep* s, wchar_t* key, int key_cap, wchar_t* label, int label_cap) {
+    const wchar_t* slash = s->target[0] == L'#' || s->target[0] == L'.' ? NULL : wcschr(s->target, L'/'), *nice = gr_prop_label(s->prop);
+    wchar_t prop[24];
     switch (gr_step_cat(s)) {
         case GR_CAT_SWITCHER:
             swprintf(key, (size_t)key_cap, L"switcher|%hs", s->act == GR_ACT_PREVIEW || s->act == GR_ACT_PROGRAM ? s->prop : "");
-            swprintf(label, (size_t)label_cap, L"Switcher");
+            swprintf(label, (size_t)label_cap, L"Scenes");
             break;
         case GR_CAT_LAYERS:
             swprintf(key, (size_t)key_cap, L"show|%ls", s->target);
-            swprintf(label, (size_t)label_cap, L"%ls \x00B7 shown", s->target);
+            swprintf(label, (size_t)label_cap, L"%ls \x00B7 shown", slash ? slash + 1 : s->target);
             break;
         case GR_CAT_TASKS:
             swprintf(key, (size_t)key_cap, L"tasks");
@@ -41,7 +43,8 @@ void gr_step_lane(const GrStep* s, wchar_t* key, int key_cap, wchar_t* label, in
             break;
         default:
             swprintf(key, (size_t)key_cap, L"set|%ls|%hs", s->target, s->prop);
-            swprintf(label, (size_t)label_cap, L"%ls \x00B7 %hs", s->target, s->prop);
+            swprintf(prop, 24, L"%hs", s->prop);
+            swprintf(label, (size_t)label_cap, L"%ls \x00B7 %ls", slash ? slash + 1 : s->target, nice ? nice : prop);
             break;
     }
 }
@@ -54,11 +57,11 @@ static void secs(float ms, wchar_t* out, int cap) {
 void gr_step_summary(const GrStep* s, wchar_t* out, int cap) {
     wchar_t d[24];
     switch (s->act) {
-        case GR_ACT_PREVIEW: swprintf(out, (size_t)cap, L"Preview %ls", s->target); break;
-        case GR_ACT_PROGRAM: swprintf(out, (size_t)cap, L"On air %ls", s->target); break;
+        case GR_ACT_PREVIEW: swprintf(out, (size_t)cap, L"Next: %ls", s->target); break;
+        case GR_ACT_PROGRAM: swprintf(out, (size_t)cap, L"Live: %ls", s->target); break;
         case GR_ACT_CUT:     swprintf(out, (size_t)cap, L"Cut"); break;
-        case GR_ACT_AUTO:    swprintf(out, (size_t)cap, L"Auto"); break;
-        case GR_ACT_TBAR:    swprintf(out, (size_t)cap, L"T-bar %ls", s->value); break;
+        case GR_ACT_AUTO:    swprintf(out, (size_t)cap, L"Transition"); break;
+        case GR_ACT_TBAR:    swprintf(out, (size_t)cap, L"Transition to %ls", s->value); break;
         case GR_ACT_SHOW:    swprintf(out, (size_t)cap, L"Show"); break;
         case GR_ACT_HIDE:    swprintf(out, (size_t)cap, L"Hide"); break;
         case GR_ACT_TOGGLE:  swprintf(out, (size_t)cap, L"Toggle"); break;

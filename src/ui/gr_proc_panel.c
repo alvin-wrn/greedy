@@ -3,22 +3,36 @@
 #include "scene/gr_paint.h"
 #include "scene/gr_proc.h"
 #include "scene/gr_studio.h"
+#include "scene/gr_gradeedit.h"
+#include "scene/gr_pictures.h"
 #include "ui/gr_controls.h"
+#include "ui/gr_gradeui.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
-enum { HIT_ON = 1, HIT_RESET, HIT_SCROLL };
-enum { KIND_SLIDER = 1, KIND_DIAL, KIND_SWITCH, KIND_VALUE, KIND_SWATCH, KIND_PICK };
+enum { HIT_ON = 1, HIT_RESET, HIT_SCROLL, HIT_LSCROLL, HIT_PICTURE };
+enum { KIND_SLIDER = 1, KIND_DIAL, KIND_SWITCH, KIND_VALUE, KIND_SWATCH, KIND_PICK, KIND_ROW, KIND_CHECK, KIND_DUP, KIND_BIN, KIND_NEW };
+/* What is selected, when not one of the layer's effects */
+enum { AT_NONE = -1, AT_GRADE = -2 };
+#define GRADE_ROW 100u
+#define LIST_DIP  210.0f
 
 typedef struct View {
     GrPanel   panel;
     GrObjId   scene, layer;             /* 0: nothing */
-    int       at;                       /* the effect */
-    uint32_t  shown;                    /* when it was last given something to show */
-    int       sub;
+    int       at;                       /* the effect selected, or AT_NONE, AT_GRADE */
+    int       sub, sub_pics;
+    GrScroll  lscroll;                  /* the list's */
+    GrRectF   list, set;                /* where the list and the settings are */
+    float     rows_y, row_h;            /* the first effect in use's row */
+    int       row, row_to;              /* a row being dragged, and where it would go (-1: none) */
+    bool      dragging;
+    GrGradeUi* grade;                   /* its source's curves, hue and levels */
+    bool      pics;                     /* it has the picture kept for them */
+    GrRectF   pic;
     wchar_t   title[96];
     GrScroll  scroll;
     GrRectF   body;
@@ -36,26 +50,60 @@ typedef struct View {
     GrRectF   r_sv, r_hue;
 } View;
 
-static View*      g_views[GR_PROC_PANELS];
+static View*      g_view;
 static GrProcHost g_host;
-static uint32_t   g_count;
 
 static View* view_of(GrPanel* p) { return (View*)p->ctx; }
 static GrFont* font(GrUi* ui, int weight, float px) { return gr_font_get(ui->fonts, GR_FONT_UI, weight, px * ui->scale); }
 void gr_proc_panel_host(const GrProcHost* host) { g_host = *host; }
 
 static GrLayer* layer_of(View* v) {
-    GrScene* sc = v->layer ? gr_scene_get(gr_studio(), v->scene) : NULL;
+    GrProduction* P = gr_studio();
+    GrScene* sc = v->layer ? gr_scene_get(P, v->scene) : NULL;
     GrLayer* l = sc ? gr_layer_get(sc, v->layer, NULL) : NULL;
-    return l && v->at < gr_proc_count(l) ? l : NULL;
+    /* From Live to Preparation, or back: the same layer, as the draft has it or as it is live */
+    GrScene* ed = gr_scene_get(P, gr_studio_edited());
+    if (ed && v->scene != ed->id && v->layer) {
+        GrObjId to = 0;
+        if (l && ed->draft_of == v->scene) { for (size_t i = 0; i < ed->layers.count; ++i) if (ed->layers.items[i].origin == l->id) to = ed->layers.items[i].id; }
+        else if (l && sc->draft_of == ed->id) to = l->origin;
+        GrLayer* n = to ? gr_layer_get(ed, to, NULL) : NULL;
+        if (n) { l = n; v->scene = ed->id; v->layer = to; v->ed = v->pick = -1; }
+    }
+    if (l && v->at >= gr_proc_count(l)) v->at = AT_NONE;
+    return l;
 }
-static GrProc* proc_of(View* v) { GrLayer* l = layer_of(v); return l ? &l->proc[v->at] : NULL; }
+static GrProc* proc_of(View* v) { GrLayer* l = layer_of(v); return l && v->at >= 0 ? &l->proc[v->at] : NULL; }
+
+/* Has the layer a picture of a source, whose curves and levels can be set? */
+static bool has_grade(const GrLayer* l) {
+    GrPreviewSource as;
+    const GrSource* s = l && l->kind == GR_LK_SOURCE ? gr_src_live(gr_studio(), l->source) : NULL;
+    return s && gr_pictures_source(s, &as);
+}
+static GrObjId grade_source(const GrLayer* l, bool make) {
+    GrPreviewSource as;
+    const GrSource* s = gr_src_live(gr_studio(), l->source);
+    return s && gr_pictures_source(s, &as) ? gr_grade_source(gr_studio(), as.res, as.path, make) : 0;
+}
+static bool grade_on(const GrLayer* l) {
+    GrGrade g;
+    gr_grade_of(gr_studio(), grade_source(l, false), &g);
+    return g.lv.on && !gr_grade_neutral(&g);
+}
 
 static void name_it(View* v) {
     const GrLayer* l = layer_of(v);
-    if (l) swprintf(v->title, 96, l->name[0] ? L"%ls \x00B7 %.60ls" : L"%ls", gr_proc_info(l->proc[v->at].kind)->label, l->name);
-    else wcscpy(v->title, L"Effect");
+    if (l && l->name[0]) swprintf(v->title, 96, L"Processors \x00B7 %.60ls", l->name);
+    else wcscpy(v->title, L"Processors");
     v->panel.title = v->title;
+}
+
+static void pick_one(View* v, int at) {
+    v->at = at;
+    v->ed = v->pick = -1;
+    v->scroll.pos = 0.0f;
+    gr_panel_damage_all(&v->panel);
 }
 
 /* ---- Changing it: as any property, so tasks record it ---- */
@@ -180,19 +228,183 @@ static float picker(View* v, GrUi* ui, GrColor col, float x, float y, float w) {
     return y + v->r_hue.h + gr_px(ui, 12.0f);
 }
 
+/* ---- The list ---- */
+
+static void check_box(GrUi* ui, GrPanel* p, uint32_t id, GrRectF r, bool on, const wchar_t* tip) {
+    const float s = gr_px(ui, 15.0f);
+    const GrRectF b = { roundf(r.x + (r.w - s) * 0.5f), roundf(r.y + (r.h - s) * 0.5f), s, s };
+    gr_canvas_frame(ui->canvas, b, on ? GR_C_ACCENT : GR_C_FIELD, gr_px(ui, 3.0f), fmaxf(1.0f, gr_px(ui, 1.0f)), p->hot == id ? GR_C_ACCENT_HI : on ? GR_C_ACCENT : GR_C_FIELD_LINE);
+    if (on) gr_draw_icon(ui, GR_ICON_CHECK, b, 11.0f, GR_RGB(0xFFFFFF));
+    gr_hit_add(p, id, r, GR_CURSOR_HAND);
+    gr_hit_tip(p, tip);
+}
+
+/* One row: its box, its name and, for those in use, what can be done with it */
+static void list_row(View* v, GrUi* ui, GrRectF r, uint32_t row, uint32_t check, const wchar_t* label, const wchar_t* tip, bool on, bool sel, int at) {
+    GrPanel* p = &v->panel;
+    const uint32_t dup = gr_id(KIND_DUP, (uint32_t)GR_MAX(at, 0)), bin = gr_id(KIND_BIN, (uint32_t)GR_MAX(at, 0));
+    const bool hot = p->hot == row || p->hot == check || (at >= 0 && (p->hot == dup || p->hot == bin));
+    if (sel) gr_canvas_rect(ui->canvas, r, GR_C_SELECTED, 0.0f);
+    else if (hot) gr_canvas_rect(ui->canvas, r, GR_C_HOVER, 0.0f);
+    gr_hit_add(p, row, r, GR_CURSOR_HAND);
+    gr_hit_tip(p, tip);
+    const float pad = gr_px(ui, 8.0f), bw = gr_px(ui, 22.0f);
+    check_box(ui, p, check, (GrRectF){ r.x + pad - gr_px(ui, 4.0f), r.y, bw, r.h }, on, on ? L"On\nUntick to see the layer without it (its settings are kept)" : L"Tick to use it");
+    float right = r.x + r.w - pad;
+    if (at >= 0 && (hot || sel)) {
+        right -= bw;
+        gr_icon_button(ui, p, bin, (GrRectF){ right, r.y + (r.h - bw) * 0.5f, bw, bw }, GR_ICON_TRASH, false);
+        gr_hit_tip(p, L"Remove\nTakes it off the layer, with its settings");
+        right -= bw;
+        gr_icon_button(ui, p, dup, (GrRectF){ right, r.y + (r.h - bw) * 0.5f, bw, bw }, GR_ICON_PLUS, false);
+        gr_hit_tip(p, L"Duplicate\nThe same one again right after it, with its settings");
+    }
+    GrFont* f = font(ui, sel ? 600 : 400, GR_LABEL_PX);
+    const float x = r.x + pad + bw + gr_px(ui, 2.0f);
+    gr_text(ui->canvas, f, x, roundf(r.y + (r.h + gr_font_cap(f)) * 0.5f), label, on || sel ? GR_C_TEXT : GR_C_TEXT_DIM, right - x - gr_px(ui, 4.0f));
+}
+
+static void list_head(GrUi* ui, GrRectF r, float* y, const wchar_t* t) {
+    GrFont* f = font(ui, 600, 10.0f);
+    gr_text(ui->canvas, f, r.x + gr_px(ui, 10.0f), roundf(*y + gr_px(ui, 18.0f)), t, GR_C_TEXT_FAINT, r.w - gr_px(ui, 20.0f));
+    *y += gr_px(ui, 26.0f);
+}
+
+static void draw_list(View* v, GrUi* ui, GrRectF r) {
+    GrPanel* p = &v->panel;
+    GrCanvas* c = ui->canvas;
+    const GrLayer* l = layer_of(v);
+    v->list = r;
+    v->rows_y = 0.0f;
+    gr_canvas_rect(c, r, GR_C_CHROME, 0.0f);
+    if (!l) return;
+    const float rh = v->row_h = gr_px(ui, 28.0f);
+    const int n = gr_proc_count(l);
+    const GrRectI o = gr_canvas_clip_push(c, gr_recti_of(r));
+    float y = r.y + gr_px(ui, 4.0f) - v->lscroll.pos;
+    if (has_grade(l)) {
+        list_row(v, ui, (GrRectF){ r.x, y, r.w, rh }, gr_id(KIND_ROW, GRADE_ROW), gr_id(KIND_CHECK, GRADE_ROW), L"Curves, hue and levels",
+                 L"Curves, hue and levels\nThe colour of the source itself, before everything else: it changes wherever the source is used", grade_on(l), v->at == AT_GRADE, -1);
+        y += rh;
+    }
+    wchar_t tip[260];
+    if (n) {
+        list_head(ui, r, &y, n > 1 ? L"IN USE, FIRST TO LAST" : L"IN USE");
+        v->rows_y = y;
+        for (int i = 0; i < n; ++i, y += rh) {
+            const GrProcInfo* k = gr_proc_info(l->proc[i].kind);
+            swprintf(tip, 260, L"%ls\n%ls. Drag it up or down to change when the picture goes through it", k->label, k->tip);
+            list_row(v, ui, (GrRectF){ r.x, y, r.w, rh }, gr_id(KIND_ROW, (uint32_t)i), gr_id(KIND_CHECK, (uint32_t)i), k->label, tip, l->proc[i].on, v->at == i, i);
+        }
+        if (v->dragging && v->row >= 0 && v->row_to >= 0 && v->row_to != v->row) {
+            const float line = fmaxf(2.0f, gr_px(ui, 2.0f));
+            gr_canvas_rect(c, (GrRectF){ r.x, v->rows_y + rh * (float)(v->row_to + (v->row_to > v->row)) - line * 0.5f, r.w, line }, GR_C_ACCENT, 0.0f);
+        }
+    }
+    list_head(ui, r, &y, n >= GR_PROCS ? L"NO ROOM FOR MORE THAN 8" : L"PROCESSORS");
+    for (int k = GR_PROC_NONE + 1; k < GR_PROC_KINDS; ++k) {
+        bool used = false;
+        for (int i = 0; i < n; ++i) used |= l->proc[i].kind == k;
+        if (used) continue;
+        const GrProcInfo* pi = gr_proc_info(k);
+        swprintf(tip, 260, L"%ls\n%ls. Click to use it", pi->label, pi->tip);
+        list_row(v, ui, (GrRectF){ r.x, y, r.w, rh }, gr_id(KIND_NEW, (uint32_t)k), gr_id(KIND_NEW, (uint32_t)k | 0x100u), pi->label, tip, false, false, -1);
+        y += rh;
+    }
+    v->lscroll.view = r.h;
+    v->lscroll.content = y + gr_px(ui, 6.0f) + v->lscroll.pos - r.y;
+    gr_scroll_clamp(&v->lscroll);
+    gr_canvas_clip(c, o);
+    gr_scroll_draw(ui, p, HIT_LSCROLL, &v->lscroll, r);
+}
+
+/* ---- The source's curves, with its picture ---- */
+
+static void centered(GrUi* ui, GrRectF r, const wchar_t* a, const wchar_t* b) {
+    GrFont* fa = font(ui, 600, 13.0f), *fb = font(ui, 400, 11.5f);
+    const float m = gr_px(ui, 16.0f), cy = r.y + r.h * 0.5f;
+    const float wa = fminf(gr_font_width(fa, a, -1), r.w - m * 2.0f), wb = fminf(gr_font_width(fb, b, -1), r.w - m * 2.0f);
+    gr_text(ui->canvas, fa, roundf(r.x + (r.w - wa) * 0.5f), roundf(cy - gr_px(ui, 4.0f)), a, GR_C_TEXT_DIM, r.w - m * 2.0f);
+    gr_text(ui->canvas, fb, roundf(r.x + (r.w - wb) * 0.5f), roundf(cy + gr_px(ui, 16.0f)), b, GR_C_TEXT_FAINT, r.w - m * 2.0f);
+}
+
+static void draw_grade(View* v, GrUi* ui, GrRectF r) {
+    GrPanel* p = &v->panel;
+    GrCanvas* c = ui->canvas;
+    GrProduction* P = gr_studio();
+    const GrLayer* l = layer_of(v);
+    v->pics = true;
+    gr_pictures_begin(GR_VIEW_PROCESSORS);
+    gr_pictures_use(P, l->source);
+    gr_pictures_end();
+    GrRawPicture raw;
+    ID3D11ShaderResourceView* srv = gr_pictures_raw(P, l->source, ui->dev, &raw);
+    if (!srv || raw.w <= 0 || raw.h <= 0) { centered(ui, r, l->name, L"Waiting for its picture\x2026"); return; }
+    const GrRectI o = gr_canvas_clip_push(c, gr_recti_of(r));
+    const GrRectF pic = gr_gradeui_layout_docked(v->grade, ui, r), tr = gr_gradeui_tabs_rect(v->grade);
+    gr_gradeui_tabs(v->grade, ui, p, tr);
+    gr_canvas_rect(c, (GrRectF){ r.x, tr.y + tr.h, r.w, fmaxf(1.0f, gr_px(ui, 1.0f)) }, GR_C_LINE, 0.0f);
+    v->pic = pic;
+    gr_canvas_rect(c, pic, GR_RGB(0x0B0B0E), 0.0f);
+    const float k = fminf(pic.w / (float)raw.w, pic.h / (float)raw.h), w = floorf((float)raw.w * k), h = floorf((float)raw.h * k);
+    gr_gradeui_signal(v->grade, raw.hdr, raw.peak);
+    ID3D11ShaderResourceView* shown = gr_gradeui_picture(v->grade, ui, &raw.as, srv, raw.w, raw.h, raw.frame, k);
+    const GrRectF at = { roundf(pic.x + (pic.w - w) * 0.5f), roundf(pic.y + (pic.h - h) * 0.5f), w, h };
+    if (w > 1.0f && h > 1.0f) {
+        gr_canvas_image(c, at, shown, (GrRectF){ 0, 0, 1, 1 }, 1.0f);
+        gr_hit_add(p, HIT_PICTURE, at, GR_CURSOR_CROSS);    /* under the tools' hits: the picture itself */
+    }
+    gr_gradeui_draw(v->grade, ui, p, at);
+    gr_canvas_clip(c, o);
+}
+
+static void let_go(View* v) { if (v->pics) { v->pics = false; gr_pictures_hide(GR_VIEW_PROCESSORS); } }
+
+static void draw_settings(View* v, GrUi* ui, GrRectF body);
+
 static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
     View* v = view_of(p);
     GrCanvas* c = ui->canvas;
     gr_canvas_rect(c, body, GR_C_PANEL, 0.0f);
+    const GrLayer* l = layer_of(v);
+    v->pic = (GrRectF){ 0, 0, 0, 0 };
+    if (!l) {
+        let_go(v);
+        v->list = (GrRectF){ 0, 0, 0, 0 };
+        v->set = body;
+        centered(ui, body, v->layer ? L"This layer is gone" : L"No layer", L"Right-click a layer in the Scene Composer, then Processors");
+        return;
+    }
+    if (v->at == AT_GRADE && !has_grade(l)) v->at = AT_NONE;
+    /* The list at the left; narrow, above */
+    const float line = fmaxf(1.0f, gr_px(ui, 1.0f)), lw = gr_px(ui, LIST_DIP);
+    GrRectF a = body, b = body;
+    if (body.w >= lw + gr_px(ui, 240.0f)) {
+        a.w = lw;
+        b.x += lw + line; b.w -= lw + line;
+        gr_canvas_rect(c, (GrRectF){ a.x + a.w, body.y, line, body.h }, GR_C_LINE, 0.0f);
+    } else {
+        a.h = roundf(body.h * 0.45f);
+        b.y += a.h + line; b.h -= a.h + line;
+        gr_canvas_rect(c, (GrRectF){ body.x, a.y + a.h, body.w, line }, GR_C_LINE, 0.0f);
+    }
+    v->set = b;
+    draw_list(v, ui, a);
+    if (v->at == AT_GRADE) { draw_grade(v, ui, b); return; }
+    let_go(v);
+    draw_settings(v, ui, b);
+}
+
+/* ---- The settings ---- */
+
+static void draw_settings(View* v, GrUi* ui, GrRectF body) {
+    GrPanel* p = &v->panel;
+    GrCanvas* c = ui->canvas;
     v->body = body;
     const GrProc* q = proc_of(v);
     GrFont* f = font(ui, 400, GR_LABEL_PX);
     const float pad = gr_px(ui, GR_PAD), ch = gr_px(ui, GR_CONTROL_H);
-    if (!q) {
-        gr_text(c, f, body.x + pad, body.y + gr_px(ui, 26.0f), L"Nothing to show", GR_C_TEXT_DIM, body.w - pad * 2.0f);
-        gr_text(c, f, body.x + pad, body.y + gr_px(ui, 44.0f), L"Click an effect under a layer to open it.", GR_C_TEXT_FAINT, body.w - pad * 2.0f);
-        return;
-    }
+    if (!q) { centered(ui, body, L"Tick a processor", L"Its settings show here"); return; }
     const GrProcInfo* k = gr_proc_info(q->kind);
     const bool dim = !q->on;
     const float x = body.x + pad, w = body.w - pad * 2.0f;
@@ -263,6 +475,38 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
 
 /* ---- Input ---- */
 
+static void set_on(View* v, int at, bool on) {
+    const int keep = v->at;
+    char prop[24];
+    v->at = at;
+    snprintf(prop, sizeof prop, "proc%d.on", at + 1);
+    set_num(v, prop, on);
+    tell(v, prop);
+    v->at = keep;
+}
+
+static void add_kind(View* v, int kind) {
+    GrLayer* l = layer_of(v);
+    const int at = l ? gr_proc_add(gr_studio(), l, (GrProcKind)kind) : -1;
+    if (at >= 0) pick_one(v, at);
+}
+
+static void remove_at(View* v, int at) {
+    GrLayer* l = layer_of(v);
+    if (!l) return;
+    gr_proc_remove(gr_studio(), l, at);
+    gr_proc_panel_moved(v->layer, at, -1);
+}
+
+static void toggle_grade(View* v) {
+    GrLayer* l = layer_of(v);
+    if (!l) return;
+    const bool on = grade_on(l);
+    const GrObjId s = grade_source(l, true);
+    if (s) gr_grade_set_bypass(gr_studio(), s, on);
+    if (!on) pick_one(v, AT_GRADE);
+}
+
 static void pick_at(View* v, int part, float x, float y) {
     if (v->pick < 0) return;
     if (part == 0) {
@@ -304,10 +548,21 @@ static void slide_to(View* v, int i, float x) {
 
 static void press(GrPanel* p, uint32_t id, float x, float y, int clicks, bool shift, bool ctrl) {
     View* v = view_of(p);
-    (void)ctrl;
+    const uint32_t kind = gr_id_kind(id);
+    v->row = v->row_to = -1;
+    v->dragging = false;
+    if (gr_gradeui_owns(id)) { if (layer_of(v)) gr_gradeui_press(v->grade, p, id, x, y, clicks, ctrl); gr_panel_damage_all(p); return; }
+    if (id == HIT_LSCROLL) { gr_scroll_press(&v->lscroll, &p->ui, v->list, y); return; }
+    if (kind == KIND_ROW) {
+        if (v->ed >= 0) commit(v);
+        const uint32_t r = gr_id_index(id);
+        pick_one(v, r == GRADE_ROW ? AT_GRADE : (int)r);
+        v->py = y;
+        if (r != GRADE_ROW) v->row = (int)r;
+        return;
+    }
     const GrProc* q = proc_of(v);
     if (!q) return;
-    const uint32_t kind = gr_id_kind(id);
     const int i = (int)gr_id_index(id);
     if (v->ed >= 0 && !(kind == KIND_VALUE && i == v->ed)) commit(v);
     v->px = x; v->py = y;
@@ -345,7 +600,18 @@ static void drag(GrPanel* p, uint32_t id, float x, float y) {
     View* v = view_of(p);
     const uint32_t kind = gr_id_kind(id);
     const int i = (int)gr_id_index(id);
+    if (gr_gradeui_owns(id)) { gr_gradeui_drag(v->grade, p, id, x, y); return; }
     if (id == HIT_SCROLL) { if (gr_scroll_drag(&v->scroll, &p->ui, v->body, y)) gr_panel_damage_all(p); return; }
+    if (id == HIT_LSCROLL) { if (gr_scroll_drag(&v->lscroll, &p->ui, v->list, y)) gr_panel_damage_all(p); return; }
+    if (kind == KIND_ROW && v->row >= 0) {
+        const GrLayer* l = layer_of(v);
+        if (!l || (!v->dragging && fabsf(y - v->py) < gr_px(&p->ui, 5.0f))) return;
+        v->dragging = true;
+        /* the row's middle decides which place it is over */
+        v->row_to = GR_CLAMP((int)floorf((y - v->rows_y) / fmaxf(1.0f, v->row_h)), 0, gr_proc_count(l) - 1);
+        gr_panel_damage_all(p);
+        return;
+    }
     if (kind == KIND_SLIDER) slide_to(v, i, x);
     else if (kind == KIND_PICK) pick_at(v, i, x, y);
     else if (kind == KIND_DIAL && i < GR_PROC_VALUES) {
@@ -364,11 +630,25 @@ static void release(GrPanel* p, uint32_t id, float x, float y, bool inside) {
     const uint32_t kind = gr_id_kind(id);
     const int i = (int)gr_id_index(id);
     char prop[24];
+    if (gr_gradeui_owns(id)) { gr_gradeui_release(v->grade); gr_panel_damage_all(p); return; }
+    if (v->dragging) {
+        if (l && v->row_to >= 0 && v->row_to != v->row) { gr_proc_move(gr_studio(), l, v->row, v->row_to); gr_proc_panel_moved(v->layer, v->row, v->row_to); }
+        v->dragging = false;
+        v->row = v->row_to = -1;
+        gr_panel_damage_all(p);
+        return;
+    }
+    v->row = -1;
     if (v->edited && (kind == KIND_SLIDER || kind == KIND_DIAL)) { gr_proc_prop(v->at, i, prop); tell(v, prop); }
     if (v->edited && kind == KIND_PICK) { color_prop(v, v->pick, prop); tell(v, prop); }
     v->edited = false;
     if (!inside || !l) return;
-    if (id == HIT_ON) { snprintf(prop, sizeof prop, "proc%d.on", v->at + 1); set_num(v, prop, !l->proc[v->at].on); tell(v, prop); }
+    if (kind == KIND_CHECK) { if ((uint32_t)i == GRADE_ROW) toggle_grade(v); else if (i < gr_proc_count(l)) { set_on(v, i, !l->proc[i].on); if (l->proc[i].on) pick_one(v, i); } }
+    else if (kind == KIND_NEW) add_kind(v, i & 0xFF);
+    else if (kind == KIND_DUP) { const int at = gr_proc_dup(gr_studio(), l, i); if (at >= 0) pick_one(v, at); }
+    else if (kind == KIND_BIN) remove_at(v, i);
+    else if (v->at < 0) ;
+    else if (id == HIT_ON) { snprintf(prop, sizeof prop, "proc%d.on", v->at + 1); set_num(v, prop, !l->proc[v->at].on); tell(v, prop); }
     else if (id == HIT_RESET) gr_proc_reset(gr_studio(), l, v->at);
     else if (kind == KIND_SWITCH && i < GR_PROC_VALUES) { gr_proc_prop(v->at, i, prop); set_num(v, prop, l->proc[v->at].v[i] < 0.5f); tell(v, prop); }
     else if (kind == KIND_SWATCH) { v->pick = v->pick == i ? -1 : i; v->was = 0; }
@@ -386,14 +666,23 @@ static bool wheel(GrPanel* p, float x, float y, float dy) {
         set_value(v, i, roundf((q->v[i] + (dy > 0 ? -step : step)) / step) * step);
         return true;
     }
-    if (!gr_scroll_by(&v->scroll, dy)) return false;
+    if (!gr_scroll_by(gr_rectf_has(v->list, x, y) ? &v->lscroll : &v->scroll, dy)) return false;
     gr_panel_damage_all(p);
     return true;
 }
 
 static bool key(GrPanel* p, UINT vk, bool ctrl, bool shift) {
     View* v = view_of(p);
-    if (v->ed < 0) return false;
+    if (v->ed < 0) {
+        if (v->at == AT_GRADE && gr_gradeui_key(v->grade, p, vk)) return true;
+        GrLayer* l = layer_of(v);
+        if (!l) return false;
+        if (vk == VK_DELETE && v->at >= 0) { remove_at(v, v->at); return true; }
+        if (vk == 'D' && ctrl && v->at >= 0) { const int at = gr_proc_dup(gr_studio(), l, v->at); if (at >= 0) pick_one(v, at); return true; }
+        if (vk == VK_UP && v->at > 0) { pick_one(v, v->at - 1); return true; }
+        if (vk == VK_DOWN && v->at >= 0 && v->at + 1 < gr_proc_count(l)) { pick_one(v, v->at + 1); return true; }
+        return false;
+    }
     if (vk == VK_RETURN) { commit(v); return true; }
     if (vk == VK_ESCAPE) { v->ed = -1; gr_panel_damage_all(p); return true; }
     bool moved = false;
@@ -414,70 +703,65 @@ static void on_studio(void* ctx, const GrEvent* e) {
     if (v->panel.shown) gr_panel_damage_all(&v->panel);
 }
 
-static void visible(GrPanel* p, bool on) { if (!on) view_of(p)->ed = -1; }
-
-/* ---- The windows ---- */
-
-/* As draw lays it out, with its tab and, for a colour, room for its picker */
-static float height_of(View* v) {
-    const GrProc* q = proc_of(v);
-    if (!q) return 200.0f;
-    const GrProcInfo* k = gr_proc_info(q->kind);
-    float h = GR_TAB_H + 10.0f + GR_CONTROL_H + 2.0f + 26.0f + GR_CONTROL_H + 14.0f + 12.0f;
-    for (int i = 0; i < GR_PROC_VALUES && k->v[i].label; ++i) h += k->v[i].unit == GR_PU_SWITCH ? GR_CONTROL_H + 6.0f : k->v[i].unit == GR_PU_DEG ? 54.0f : 46.0f;
-    for (int i = 0; i < 2; ++i) if (k->color[i]) h += GR_CONTROL_H + 6.0f;
-    if (k->color[0] || k->color[1]) h += 144.0f;
-    return h;
+static void on_pictures(void* ctx, const GrEvent* e) {
+    (void)e;
+    View* v = (View*)ctx;
+    if (v->panel.shown && v->at == AT_GRADE) gr_panel_damage(&v->panel, v->pic.w > 0.0f ? v->pic : v->set);
 }
 
-static bool is_open(View* v) { return g_host.is_open && g_host.is_open(g_host.ctx, &v->panel); }
+static void visible(GrPanel* p, bool on) {
+    View* v = view_of(p);
+    if (on) { gr_panel_damage_all(p); return; }
+    v->ed = -1;
+    let_go(v);
+}
+
+static void move(GrPanel* p, float x, float y, bool inside) {
+    View* v = view_of(p);
+    if (v->at == AT_GRADE && gr_gradeui_move(v->grade, x, y, inside)) gr_panel_damage_all(p);
+}
+
+/* ---- The window ---- */
 
 void gr_proc_panel_show(GrObjId scene, GrObjId layer, int at) {
-    View* best = NULL;
-    uint32_t best_age = 0;
-    for (int i = 0; i < GR_PROC_PANELS; ++i) {
-        View* v = g_views[i];
-        if (!v) continue;
-        const bool open = is_open(v);
-        if (open && v->layer == layer && v->at == at) { best = v; break; }
-        const uint32_t age = open ? v->shown + 1u : 0u;         /* a closed one first, then the oldest */
-        if (!best || age < best_age) { best = v; best_age = age; }
+    View* v = g_view;
+    if (!v) return;
+    const bool same = v->layer == layer && v->scene == scene;
+    v->scene = scene;
+    v->layer = layer;
+    if (at >= 0) pick_one(v, at);
+    else if (!same) {
+        const GrLayer* l = layer_of(v);
+        v->lscroll.pos = 0.0f;
+        pick_one(v, l && gr_proc_count(l) ? 0 : AT_NONE);
     }
-    if (!best) return;
-    best->scene = scene;
-    best->layer = layer;
-    best->at = at;
-    best->ed = best->pick = -1;
-    best->scroll.pos = 0.0f;
-    best->shown = ++g_count;
-    name_it(best);
-    if (g_host.open) g_host.open(g_host.ctx, &best->panel, true, height_of(best));
-    gr_panel_damage_all(&best->panel);
+    name_it(v);
+    if (g_host.open) g_host.open(g_host.ctx, &v->panel, true);
+    gr_panel_damage_all(&v->panel);
 }
 
 void gr_proc_panel_moved(GrObjId layer, int from, int to) {
-    for (int i = 0; i < GR_PROC_PANELS; ++i) {
-        View* v = g_views[i];
-        if (!v || v->layer != layer) continue;
-        if (v->at == from) {
-            if (to >= 0) v->at = to;
-            else { v->layer = 0; if (g_host.open && is_open(v)) g_host.open(g_host.ctx, &v->panel, false, 0.0f); }
-        }
-        else if (v->at > from && (to < 0 || v->at <= to)) v->at--;
-        else if (to >= 0 && v->at < from && v->at >= to) v->at++;
-        name_it(v);
-    }
+    View* v = g_view;
+    if (!v || v->layer != layer || v->at < 0) return;
+    if (v->at == from) v->at = to >= 0 ? to : AT_NONE;
+    else if (v->at > from && (to < 0 || v->at <= to)) v->at--;
+    else if (to >= 0 && v->at < from && v->at >= to) v->at++;
+    v->ed = v->pick = -1;
+    gr_panel_damage_all(&v->panel);
 }
 
-GrPanel* gr_proc_panel_create(int i) {
-    static const char* const kIds[GR_PROC_PANELS] = { "effect1", "effect2", "effect3", "effect4" };
-    if (i < 0 || i >= GR_PROC_PANELS) return NULL;
+GrPanel* gr_proc_panel_create(void) {
     View* v = (View*)calloc(1, sizeof *v);
     if (!v) return NULL;
-    v->ed = v->pick = -1;
+    v->grade = gr_gradeui_create();
+    if (!v->grade) { free(v); return NULL; }
+    gr_gradeui_dock(v->grade);
+    v->ed = v->pick = v->row = v->row_to = -1;
+    v->at = AT_NONE;
     v->sub = gr_event_subscribe(gr_studio_topic(), on_studio, v);
+    v->sub_pics = gr_event_subscribe(gr_pictures_topic(), on_pictures, v);
     GrPanel* p = &v->panel;
-    p->id = kIds[i];
+    p->id = "processors";
     p->ctx = v;
     p->draw = draw;
     p->press = press;
@@ -487,7 +771,8 @@ GrPanel* gr_proc_panel_create(int i) {
     p->key = key;
     p->chr = chr;
     p->visible = visible;
-    g_views[i] = v;
+    p->move = move;
+    g_view = v;
     name_it(v);
     return p;
 }
@@ -495,8 +780,11 @@ GrPanel* gr_proc_panel_create(int i) {
 void gr_proc_panel_destroy(GrPanel* p) {
     if (!p) return;
     View* v = view_of(p);
-    for (int i = 0; i < GR_PROC_PANELS; ++i) if (g_views[i] == v) g_views[i] = NULL;
+    if (g_view == v) g_view = NULL;
     gr_event_unsubscribe(v->sub);
+    gr_event_unsubscribe(v->sub_pics);
+    let_go(v);
+    gr_gradeui_destroy(v->grade);
     gr_panel_free(p);
     free(v);
 }

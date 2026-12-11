@@ -14,7 +14,7 @@
 #include "scene/gr_scene.h"
 
 enum { GR_PICTURES_MAX = 48 };                              /* sources captured at once: each is a thread and a texture */
-enum { GR_VIEW_COMPOSER, GR_VIEW_PREVIEW, GR_VIEWERS };
+enum { GR_VIEW_COMPOSER, GR_VIEW_PREVIEW, GR_VIEW_PROCESSORS, GR_VIEWERS };
 
 void     gr_pictures_start(void);
 void     gr_pictures_stop(void);
@@ -31,6 +31,9 @@ void     gr_pictures_hide(int viewer);                      /* it can't be seen 
 /* Its picture now, graded (NULL: none yet, or it has none). scale: screen pixels per picture pixel where it
    shows; opaque: its alpha is not to be read. Premultiplied. */
 ID3D11ShaderResourceView* gr_pictures_get(GrProduction* P, GrObjId source, GrDevice* d, float scale, int* w, int* h, bool* opaque);
+/* The same before its grade, as it comes, for who edits the grade: what it is, and which picture */
+typedef struct GrRawPicture { GrPreviewSource as; uint64_t frame; bool hdr; float peak; int w, h; } GrRawPicture;
+ID3D11ShaderResourceView* gr_pictures_raw(GrProduction* P, GrObjId source, GrDevice* d, GrRawPicture* out);
 /* Why it has none, or NULL */
 const wchar_t* gr_pictures_why(GrProduction* P, GrObjId source, wchar_t* out, int cap);
 

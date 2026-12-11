@@ -25,6 +25,8 @@ bool  gr_proc_active(const GrLayer* l);         /* any of them on */
 float gr_proc_reach(const GrProc* p);           /* how far past the layer it can draw, canvas pixels (off: 0) */
 /* A new one last, with its starting values: its place (0..), or -1 (no room) */
 int   gr_proc_add(GrProduction* P, GrLayer* l, GrProcKind kind);
+/* A copy of one right after it, with its settings: its place, or -1 (no room) */
+int   gr_proc_dup(GrProduction* P, GrLayer* l, int at);
 void  gr_proc_remove(GrProduction* P, GrLayer* l, int at);
 void  gr_proc_move(GrProduction* P, GrLayer* l, int from, int to);
 void  gr_proc_reset(GrProduction* P, GrLayer* l, int at);       /* its starting values again */

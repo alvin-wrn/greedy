@@ -672,8 +672,8 @@ static const wchar_t* prop_tip(const char* name) {
         { "fps", L"Frame rate\nPictures per second of the scene's output" }, { "rate", L"Rate\nSamples or frames per second" },
         { "sample_rate", L"Sample rate\nThe scene's sound: samples per second" },
         { "bg", L"Background\nThe colour behind every layer" },
-        { "program", L"Program (PGM)\nThe scene on air now: what the audience sees and hears" },
-        { "preview", L"Preview (PVW)\nThe scene ready to go on air next: Cut or Auto swaps it with Program" },
+        { "program", L"Live\nThe scene on air now: what the audience sees and hears" },
+        { "preview", L"Next\nThe scene a task's Cut or Auto takes to air: it changes places with the live one" },
         { "trans", L"Transition\nHow Auto takes Preview to air: cut, mix, dip through a colour, wipe or stinger" },
         { "trans_ms", L"Duration\nHow long Auto's transition takes, in milliseconds" },
         { "dip", L"Dip colour\nThe colour a dip transition passes through" },
@@ -683,7 +683,7 @@ static const wchar_t* prop_tip(const char* name) {
         { "replay_speed", L"Speed\nReplay speed: 0.5 is half speed" }, { "play_mark", L"Playing mark\nWhich marked moment plays" },
         { "auto_spare", L"Auto spare\nSwitches to the spare by itself when this source fails" },
         { "using_spare", L"Using spare\nThe spare is on now in place of this source" },
-        { "grade", L"Processing\nThe source's picture processing (curves, hue, levels): edited in Video Processing" },
+        { "grade", L"Processing\nThe source's picture processing (curves, hue, levels): edited in Processors, from the layer's menu" },
         { "fourcc", L"Format\nThe pixel format the device delivers" },
         { "title", L"Graphic\nThe kind of graphic: lower third, score, clock\x2026" }, { "color", L"Colour" },
         { "source", L"Source\nWhat the layer shows: the same source can be in many layers and scenes" },
@@ -847,7 +847,7 @@ static float obj_props(Props* v, GrUi* ui, float x, float y, float w, int slot, 
             if ((!strncmp(pr->name, "replay", 6) || !strcmp(pr->name, "play_mark")) && s->kind != GR_SRC_REPLAY) continue;
             if (!strncmp(pr->name, "fx.", 3)) continue;          /* the sound's processing: edited in Audio Processing */
             if (!strncmp(pr->name, "mix.", 4)) continue;         /* its place in the mix: edited in the Mixer */
-            if (!strncmp(pr->name, "grade.", 6)) continue;       /* its picture processing: edited in Video Processing */
+            if (!strncmp(pr->name, "grade.", 6)) continue;       /* its picture processing: edited in Processors */
         }
         if (t == GR_OBJ_BANK && (!strcmp(pr->name, "running") || !strcmp(pr->name, "manual") || !strcmp(pr->name, "pos") || !strcmp(pr->name, "from") || !strcmp(pr->name, "to"))) continue;
         if (t == GR_OBJ_SCENE && !strcmp(pr->name, "draft_of")) continue;      /* kept by Greedy: which scene a draft prepares */

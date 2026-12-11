@@ -291,7 +291,7 @@ void gr_bank_draw(GrUi* ui, GrProduction* P, const GrBank* b, GrRectF box, GrDra
     const GrRectF st = gr_scene_fit(box, shape->w, shape->h);
     gr_canvas_rect(c, st, GR_RGB(0x000000), 0.0f);
     if (!next) { if (on) gr_scene_draw(ui, P, on->id, st, false, 1.0f, scratch); return; }
-    const float t = GR_CLAMP(b->pos, 0.0f, 1.0f);
+    const float t = gr_bank_shown(b);
     switch (b->trans) {
         case GR_TRANS_DIP:
             /* Down to the colour, then up into the next scene */

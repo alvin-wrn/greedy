@@ -1390,6 +1390,73 @@ void gr_bank_tbar(GrProduction* P, GrBank* b, float pos) {
     touch(P, GR_OBJ_BANK, b->id);
 }
 
+bool gr_bank_go(GrProduction* P, GrBank* b, GrObjId scene, GrTime now) {
+    if (!gr_scene_get(P, scene)) return false;
+    if (b->running) {
+        const bool same = b->to == scene;
+        finish(P, b);
+        if (same) return true;
+    }
+    if (b->program == scene) return false;
+    gr_bank_preview(P, b, scene);
+    /* nothing on air yet: there is nothing to come from */
+    if (!gr_scene_get(P, b->program)) gr_bank_cut(P, b); else gr_bank_auto(P, b, now);
+    return true;
+}
+
+float gr_bank_shown(const GrBank* b) {
+    const float t = GR_CLAMP(b->pos, 0.0f, 1.0f);
+    return b->manual || !b->shape.n ? t : GR_CLAMP(gr_curve_eval(&b->shape, false, t), 0.0f, 1.0f);
+}
+
+int gr_bank_point_add(GrProduction* P, GrBank* b, float x, float y) {
+    const int i = gr_curve_add(&b->shape, false, x, y);
+    touch(P, GR_OBJ_BANK, b->id);
+    return i;
+}
+
+int gr_bank_point_move(GrProduction* P, GrBank* b, int i, float x, float y) {
+    /* Both ends stay at its start and its end: what is held there is drawn with points */
+    if (i == 0) x = 0.0f;
+    if (i == b->shape.n - 1) x = 1.0f;
+    const int at = gr_curve_move(&b->shape, false, i, x, y);
+    touch(P, GR_OBJ_BANK, b->id);
+    return at;
+}
+
+void gr_bank_point_remove(GrProduction* P, GrBank* b, int i) {
+    if (b->shape.n > 2 && (i == 0 || i == b->shape.n - 1)) return;
+    gr_curve_remove(&b->shape, false, i);
+    /* only its two ends left, where they began: evenly again */
+    if (b->shape.n == 2 && b->shape.y[0] == 0.0f && b->shape.y[1] == 1.0f) b->shape.n = 0;
+    touch(P, GR_OBJ_BANK, b->id);
+}
+
+static const struct { int n; float x[6], y[6]; } kShapes[GR_SHAPES] = {
+    { 0, { 0 }, { 0 } },
+    { 4, { 0, 0.25f, 0.75f, 1 }, { 0, 0.1f, 0.9f, 1 } },
+    { 3, { 0, 0.55f, 1 }, { 0, 0.18f, 1 } },
+    { 3, { 0, 0.45f, 1 }, { 0, 0.82f, 1 } },
+    { 4, { 0, 0.35f, 0.65f, 1 }, { 0, 0.5f, 0.5f, 1 } },
+};
+
+void gr_bank_shape_set(GrProduction* P, GrBank* b, GrShape s) {
+    if (s < 0 || s >= GR_SHAPES) return;
+    memset(&b->shape, 0, sizeof b->shape);
+    b->shape.n = kShapes[s].n;
+    for (int i = 0; i < kShapes[s].n; ++i) { b->shape.x[i] = kShapes[s].x[i]; b->shape.y[i] = kShapes[s].y[i]; }
+    touch(P, GR_OBJ_BANK, b->id);
+}
+
+int gr_bank_shape_is(const GrBank* b) {
+    for (int s = 0; s < GR_SHAPES; ++s) {
+        bool same = b->shape.n == kShapes[s].n;
+        for (int i = 0; same && i < kShapes[s].n; ++i) same = fabsf(b->shape.x[i] - kShapes[s].x[i]) < 1e-4f && fabsf(b->shape.y[i] - kShapes[s].y[i]) < 1e-4f;
+        if (same) return s;
+    }
+    return -1;
+}
+
 /* ---- Tasks --------------------------------------------------------------------------------------- */
 
 GrTask* gr_task_add(GrProduction* P, const wchar_t* name) {
@@ -2662,6 +2729,12 @@ char* gr_prod_text(GrProduction* P, size_t* len) {
     for (size_t i = 0; i < P->banks.count; ++i) {
         out_head(&o, "", "bank", P->banks.items[i].id);
         out_props(&o, "  ", GR_OBJ_BANK, &P->banks.items[i]);
+        const GrCurve* sh = &P->banks.items[i].shape;
+        if (sh->n) {
+            out_str(&o, "  shape =");
+            for (int q = 0; q < sh->n; ++q) { out_chr(&o, ' '); out_num(&o, sh->x[q], true); out_chr(&o, ' '); out_num(&o, sh->y[q], true); }
+            out_chr(&o, '\n');
+        }
         out_str(&o, "end\n");
     }
     for (size_t i = 0; i < P->tasks.count; ++i) {
@@ -2746,6 +2819,20 @@ static void get_text(const char* in, wchar_t* out, int cap) {
         } else out[o++] = (wchar_t)c;
     }
     out[o] = 0;
+}
+
+/* A curve's points, x y after x y, in order and within bounds (a damaged file never makes a curve that can't be drawn) */
+static void get_points(char* at, GrCurve* cv) {
+    cv->n = 0;
+    while (cv->n < GR_CURVE_PTS) {
+        char* e2;
+        const float x = strtof(at, &e2);
+        if (e2 == at) break;
+        const float y = strtof(e2, &at);
+        if (at == e2) break;
+        if (!(x >= 0.0f && x <= 1.0f && y >= 0.0f && y <= 1.0f) || (cv->n && x <= cv->x[cv->n - 1])) continue;
+        cv->x[cv->n] = x; cv->y[cv->n] = y; cv->n++;
+    }
 }
 
 /* The fields of a tab-separated value (escaped tabs are not separators) */
@@ -2898,16 +2985,9 @@ static Loaded load_file(GrProduction* P, const wchar_t* path) {
                 if (k < 0 || k >= GR_CURVES) continue;
                 GrCurve* cv = gr_src_curves((GrSource*)obj);
                 if (!cv) continue;
-                cv += k;
-                cv->n = 0;
-                while (cv->n < GR_CURVE_PTS) {
-                    char* e2;
-                    const float x = strtof(end, &e2);
-                    if (e2 == end) break;
-                    const float y = strtof(e2, &end);
-                    if (end == e2) break;
-                    cv->x[cv->n] = x; cv->y[cv->n] = y; cv->n++;
-                }
+                get_points(end, cv + k);
+            } else if (t == GR_OBJ_BANK && !strcmp(s, "shape")) {
+                get_points(val, &((GrBank*)obj)->shape);
             } else if (t == GR_OBJ_SCENE && !strcmp(s, "guide")) {
                 GrGuide g = { val[0] == 'v', strtof(val + 1, NULL) };
                 gr_vec_push(&((GrScene*)obj)->guides, g);

@@ -4,6 +4,8 @@
 #include "media/gr_preview.h"
 #include "scene/gr_studio.h"
 #include "scene/gr_pictures.h"
+#include "media/gr_previewof.h"
+#include "ui/gr_dnd.h"
 #include "ui/gr_scenedraw.h"
 #include "ui/gr_buswire.h"
 #include "ui/gr_controls.h"
@@ -47,6 +49,7 @@ typedef struct View {
     GrDrawList      scratch;                /* a scene's draw list, kept between frames */
     GrGradeUi*      grade;                  /* the colour tools: tabs in the bar, tools over the picture */
     GrRectF         shown;                  /* where the picture went, fitted */
+    bool            dropping;               /* something that can be shown here is being dragged over it */
     GrRectF         tabs_at;                /* where the colour tools' tabs went in the bar */
 } View;
 
@@ -392,7 +395,7 @@ static bool is_picture(int kind) {
 }
 
 /* A picture as it leaves its source's processing (its grade, applied on the card at the size it is seen). The
-   Preview is a monitor: the processing is edited in the Video Processing window, never over this picture. */
+   Preview is a monitor: the processing is edited in the Processors window, never over this picture. */
 static void show_picture(View* v, GrUi* ui, GrRectF s, ID3D11ShaderResourceView* srv, int pw, int ph, uint64_t frame) {
     if (!v->grade) { draw_picture(v, ui, s, srv, pw, ph, true); return; }
     const float scale = v->zoom > 0.0f ? v->zoom : fminf(s.w / (float)pw, s.h / (float)ph);
@@ -695,12 +698,29 @@ static void scene_picture(View* v, GrUi* ui, GrRectF s) {
     const GrRectF box = { s.x + gr_px(ui, 8.0f), s.y + gr_px(ui, 8.0f), s.w - gr_px(ui, 16.0f), s.h - gr_px(ui, 16.0f) };
     if (!v->src.ext) {
         if (b && (b->program || b->running)) gr_bank_draw(ui, P, b, box, &v->scratch);
-        else centered(ui, s, NULL, L"Nothing on air: take a scene to program in the Scene Composer");
+        else centered(ui, s, NULL, L"Nothing is live: press Go live in the Scene Composer");
         return;
     }
     const GrScene* sc = gr_scene_get(P, (GrObjId)v->src.ext);
     if (!sc) { centered(ui, s, L"This scene is gone", NULL); return; }
-    gr_scene_draw(ui, P, sc->id, gr_scene_fit(box, sc->w, sc->h), false, 1.0f, &v->scratch);
+    const GrObjId id = sc->id;
+    const size_t layers = sc->layers.count;
+    const GrRectF at = gr_scene_fit(box, sc->w, sc->h);
+    gr_scene_draw(ui, P, id, at, false, 1.0f, &v->scratch);
+    /* Never just black: why there is nothing to see */
+    if (v->scratch.count) return;
+    if (!layers) { centered(ui, at, L"This scene is empty", L"Add something to it in the Scene Composer"); return; }
+    size_t hidden = 0, missing = 0;
+    gr_scene_plan(P, id, &v->scratch);
+    for (size_t i = 0; i < v->scratch.count; ++i) {
+        if (v->scratch.items[i].state & GR_ITEM_MISSING) missing++;
+        else if (v->scratch.items[i].state & GR_ITEM_HIDDEN) hidden++;
+    }
+    wchar_t why[128];
+    if (missing && hidden) swprintf(why, 128, L"%zu of its layers have their source missing, the rest are hidden", missing);
+    else if (missing) swprintf(why, 128, missing == 1 ? L"The source of its layer isn't connected or can't be found" : L"The sources of its %zu layers aren't connected or can't be found", missing);
+    else wcscpy(why, L"All of its layers are hidden: click their eyes in the Scene Composer");
+    centered(ui, at, L"Nothing to see in this scene", why);
 }
 
 /* A scene, or the bank on air: drawn from the production as it is now, transitions as they move, with the live
@@ -753,7 +773,7 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
 
     /* What it is, and how it arrives. Hit regions are recorded again with every drawing, of any part: when the
        bar isn't drawn, the tabs keep the place they were last drawn at */
-    const float tabs_w = 0.0f;                          /* the colour tools moved to Video Processing */
+    const float tabs_w = 0.0f;                          /* the colour tools moved to Processors */
     GrRectF tabs_at = tabs_w > 0.0f ? v->tabs_at : (GrRectF){ 0 };
     if (gr_canvas_visible(c, bar)) {
         tabs_at = (GrRectF){ 0 };
@@ -840,10 +860,35 @@ static void draw(GrPanel* p, GrUi* ui, GrRectF body) {
                                                          : L"No preview for this kind of source yet");
             break;
         default:
-            centered(ui, s, NULL, L"Double-click a source in the I/O or Media Browser to see it here");
+            centered(ui, s, NULL, L"Drag a device, a file or a scene here, or double-click it where it is");
             break;
     }
+    if (v->dropping) gr_canvas_frame(c, s, GR_C_ACCENT_SOFT, 0.0f, fmaxf(2.0f, gr_px(ui, 2.0f)), GR_C_ACCENT);
     gr_canvas_clip(c, outer);
+}
+
+/* A device, a file or a scene dropped here is shown */
+static bool drop(GrPanel* p, const GrDragItem* it, int phase, float x, float y) {
+    (void)x; (void)y;
+    View* v = view_of(p);
+    const bool over = phase == GR_DROP_OVER;
+    if (over != v->dropping) { v->dropping = over; gr_panel_damage_all(p); }
+    if (phase != GR_DROP_HERE) return over;
+    GrPreviewSource s;
+    memset(&s, 0, sizeof s);
+    bool ok = false;
+    if (it->kind == GR_DRAG_RES) ok = gr_preview_of_res(it->res, &s);
+    else if (it->kind == GR_DRAG_FILE) ok = gr_preview_of_file(it->path, &s);
+    else if (it->kind == GR_DRAG_SCENE) {
+        const GrScene* sc = gr_scene_get(gr_studio(), it->scene);
+        ok = sc != NULL;
+        s.kind = GR_PREVIEW_SCENE;
+        s.ext = it->scene;
+        wcsncpy(s.name, it->name, 127);
+        wcscpy(s.detail, sc && sc->draft_of ? L"preparation" : L"scene");
+    }
+    if (ok) gr_preview_show(&s);
+    return ok;
 }
 
 static void visible(GrPanel* p, bool on) {
@@ -860,6 +905,7 @@ GrPanel* gr_preview_panel_create(void) {
     v->panel.title = L"Preview";
     v->panel.ctx = v;
     v->panel.draw = draw;
+    v->panel.drop = drop;
     v->panel.visible = visible;
     v->panel.press = press;
     v->panel.drag = drag;

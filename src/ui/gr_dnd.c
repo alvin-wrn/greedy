@@ -105,6 +105,8 @@ bool gr_dnd_begin(GrPanel* from, const GrDragItem* item) {
 
 bool gr_dnd_active(const GrPanel* from) { return D.from && D.from == from; }
 
+bool gr_dnd_elsewhere(const GrPanel* from) { return gr_dnd_active(from) && D.over; }
+
 void gr_dnd_cancel(void) {
     if (!D.from) return;
     leave();

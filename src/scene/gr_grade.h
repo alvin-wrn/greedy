@@ -51,8 +51,9 @@ static inline bool gr_curve_periodic(int id) { return id >= GR_CURVE_HUE_HUE; }
 
 float gr_curve_eval(const GrCurve* c, bool periodic, float x);
 /* Editing, keeping the points in order. add: the index it took (-1: full). move: its index after (a point
-   never passes its neighbours). An empty curve given its first point starts from its neutral shape: a tone
-   curve from its two ends, a hue curve from six points at the primaries and secondaries. */
+   never passes its neighbours). A tone curve given its first point gets its two ends with it; a hue
+   curve has only the points put on it, each changing the colours around it (a sixth of the wheel to each
+   side, where there is no other point) and leaving the rest alone. */
 int   gr_curve_add(GrCurve* c, bool periodic, float x, float y);
 int   gr_curve_move(GrCurve* c, bool periodic, int i, float x, float y);
 void  gr_curve_remove(GrCurve* c, bool periodic, int i);

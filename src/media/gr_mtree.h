@@ -119,5 +119,6 @@ int             gr_mt_watching(const GrMtree* t);                     /* folders
 uint64_t        gr_mt_changes(const GrMtree* t);                      /* changes applied as they happened */
 double          gr_mt_last_read_ms(const GrMtree* t, uint32_t* entries);   /* the last folder read */
 const wchar_t*  gr_mt_type_name(GrMtType type);
+GrMtType        gr_mt_file_type(const wchar_t* path);      /* by its extension alone */
 
 #endif
