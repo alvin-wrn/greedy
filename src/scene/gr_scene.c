@@ -2191,16 +2191,28 @@ static void flatten_scene(Flat* f, const GrScene* sc, const Ctx* cx, const Scope
 void gr_drawlist_free(GrDrawList* l) { gr_vec_free(l); gr_vec_free(&l->looks); gr_vec_free(&l->texts); }
 
 /* Once the list stops growing: items point at their copies, copies at their texts */
+static inline void finish_look(GrDrawList* out, GrDrawItem* it) {
+    const intptr_t v = (intptr_t)it->look;
+    if (v <= -2) it->look = &out->looks.items[-v - 2];
+}
+
+/* Bottom to top (marks were made with the order they will have: a group's END first), and every copy's
+   place made a pointer, in one pass */
 static void finish_list(GrDrawList* out) {
     for (size_t i = 0; i < out->looks.count; ++i) {
         GrLayer* c = &out->looks.items[i];
         const uintptr_t t = (uintptr_t)c->text;
         c->text = t ? out->texts.items + (t - 1) : NULL;
     }
-    for (size_t i = 0; i < out->count; ++i) {
-        const intptr_t v = (intptr_t)out->items[i].look;
-        if (v <= -2) out->items[i].look = &out->looks.items[-v - 2];
+    const size_t k = out->count;
+    for (size_t i = 0; i < k / 2; ++i) {
+        GrDrawItem* a = &out->items[i];
+        GrDrawItem* b = &out->items[k - 1 - i];
+        const GrDrawItem x = *a; *a = *b; *b = x;
+        finish_look(out, a);
+        finish_look(out, b);
     }
+    if (k & 1) finish_look(out, &out->items[k / 2]);
 }
 
 size_t gr_scene_flatten_at(GrProduction* P, GrObjId scene, GrDrawList* out, bool plan, float min_px, size_t max_items, bool* cut) {
@@ -2232,8 +2244,6 @@ size_t gr_scene_flatten_at(GrProduction* P, GrObjId scene, GrDrawList* out, bool
         f.ident = most <= ident_n ? ident : NULL;
         flatten_scene(&f, sc, &cx, &root, 0, NULL);
     }
-    /* bottom to top: turned round (marks were made with the order they will have: a group's END first) */
-    for (size_t i = 0, k = out->count; i < k / 2; ++i) { const GrDrawItem x = out->items[i]; out->items[i] = out->items[k - 1 - i]; out->items[k - 1 - i] = x; }
     finish_list(out);
     if (cut) *cut = f.cut;
     return out->count;
