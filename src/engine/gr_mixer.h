@@ -83,6 +83,15 @@ double   gr_mix_rate(const GrMixer* m);
 int      gr_mix_open_live(GrMixer* m, int channels, double rate);               /* a slot, -1: full or bad */
 /* A clip: frames interleaved, taken over (freed with free() when the channel goes) */
 int      gr_mix_open_clip(GrMixer* m, float* frames, int64_t count, int channels, double rate, bool loop);
+/* A clip too long to hold whole: its first frames (interleaved, taken over) stay in memory, so it starts at
+   once whenever it is cued; the rest goes through a ring its reader keeps full. The reader asks what is wanted
+   (the run: a new one each time it is cued again; from which frame on; how many fit), reads the file, puts. */
+int      gr_mix_open_stream(GrMixer* m, float* head, int64_t head_n, int channels, double rate, bool loop);
+bool     gr_mix_stream_want(GrMixer* m, int slot, int* run, int64_t* at, int64_t* room);
+void     gr_mix_stream_put(GrMixer* m, int slot, int run, const float* frames, int64_t n);
+void     gr_mix_stream_end(GrMixer* m, int slot, int64_t total);             /* the file has this many frames */
+/* Where a clip is (seconds; len 0: not known yet) and whether it plays; the meters are left alone */
+bool     gr_mix_clip_at(GrMixer* m, int slot, double* pos, double* len);
 void     gr_mix_close(GrMixer* m, int slot);        /* a live input's pushing must have stopped */
 void     gr_mix_set(GrMixer* m, int slot, const GrMixChParams* p);
 void     gr_mix_set_fx(GrMixer* m, int slot, const GrStripParams* p);

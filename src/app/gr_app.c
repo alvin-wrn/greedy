@@ -66,7 +66,7 @@ static const GUID kAcDc  = { 0x5d3e9a59, 0xe9d5, 0x4b00, { 0xa6, 0xbd, 0xff, 0x3
 static const GUID kSaver = { 0xe00958c0, 0xc213, 0x4ace, { 0xac, 0x77, 0xfe, 0xcc, 0xed, 0x2e, 0xee, 0xa5 } };
 static const GUID kBatt  = { 0xa7ad8041, 0xb45a, 0x4cae, { 0x87, 0xa3, 0xee, 0xcb, 0xb4, 0x68, 0xa9, 0xe1 } };
 
-enum { ITEM_GPU, ITEM_CPU, ITEM_WORKERS, ITEM_VIDEO, ITEM_RAM, ITEM_FRAME, ITEM_DISPLAY, ITEM_POWER, ITEM_COUNT };
+enum { ITEM_FAULT, ITEM_GPU, ITEM_CPU, ITEM_WORKERS, ITEM_VIDEO, ITEM_RAM, ITEM_FRAME, ITEM_DISPLAY, ITEM_POWER, ITEM_COUNT };
 
 /* The menus name commands; what each shows (label, keys, check) comes from the command itself */
 typedef struct MenuDef { const wchar_t* title; wchar_t mnemonic; const char* cmds[12]; } MenuDef;
@@ -289,6 +289,10 @@ static void update_status(App* a) {
             swprintf(t, GR_COUNT(t), L"UI %ls%ls \x00B7 Compute %ls", a->dev.name, drives ? L" (drives this screen)" : L"",
                      hw->gpus.gpu[comp].name);
     }
+    /* A fault was contained: first of all, until Greedy is started again */
+    wchar_t ft[160] = L"";
+    if (gr_fault_contained()) wcscpy(ft, L"Something failed and was stopped: restart Greedy when you can");
+    set_item(a, ITEM_FAULT, GR_STATUS_LEFT, -1, GR_C_WARN, ft);
     set_item(a, ITEM_GPU, GR_STATUS_LEFT, 0, a->has_dev && !a->dev.warp ? GR_C_ACCENT : GR_C_WARN, t);
 
     widen(gr_simd_name(hw->cpu.simd), w1, GR_COUNT(w1));
@@ -936,7 +940,7 @@ static void on_layout(void* ctx, const GrEvent* e) {
 
 static void on_component(void* ctx, const GrEvent* e) {
     App* a = (App*)ctx;
-    if (e->b == GR_COMP_FAULTED) invalidate_all(a);          /* the monitor and any panel that shows it */
+    if (e->b == GR_COMP_FAULTED) { update_status(a); invalidate_all(a); }          /* the monitor and any panel that shows it */
 }
 
 static void save_window(App* a) {

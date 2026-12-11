@@ -5,7 +5,7 @@
 #include "base/gr_jobs.h"
 #include "base/gr_log.h"
 #include "media/gr_audiopeek.h"
-#include "media/gr_audiofile.h"
+#include "media/gr_soundread.h"
 #include "media/gr_video.h"
 #include "media/gr_wgc.h"
 #include <dxgi1_5.h>
@@ -94,6 +94,9 @@ struct GrFeed {
     volatile LONG   paused;
     volatile LONG64 seek_to;              /* a time to show next (100 ns), or -1 */
     volatile LONG64 vpos;                 /* the time of the frame shown */
+    /* Its sound plays elsewhere (the mixer): the picture keeps to it (under the lock) */
+    bool            follow;
+    double          follow_ms, follow_at; /* where the sound was, and when (gr_clock_ms) */
     int64_t         vdur;
     double          vfps;
     /* An audio file's history: made by a worker, which lets go of it if the source changes meanwhile */
@@ -152,6 +155,8 @@ typedef struct Cap {
     double                  base;         /* a file: when its time 0 was shown (ms, gr_clock_ms) */
     int64_t                 drop_until;   /* a file after a seek: frames before this time are decoded, not shown (-1: none) */
     int                     since_seek;   /* frames read since */
+    double                  shown;        /* when a frame was last shown */
+    double                  jumped;       /* when it last went to where its sound was */
     HANDLE                  frame_ev;     /* the window's frames are announced on it */
     ID3D11Texture2D*        shared;       /* on the card: handed to the view */
     IDXGIKeyedMutex*        keyed;
@@ -513,6 +518,23 @@ static void window_step(Cap* c, HWND hwnd) {
     }
 }
 
+/* Where the file's sound is now (ms), if it is playing */
+static bool sound_pos(GrFeed* P, double* ms) {
+    AcquireSRWLockShared(&P->lock);
+    const bool on = P->follow && gr_clock_ms() - P->follow_at < 2000.0;
+    *ms = P->follow_ms + (gr_clock_ms() - P->follow_at);
+    ReleaseSRWLockShared(&P->lock);
+    return on;
+}
+
+void gr_feed_follow(GrFeed* P, bool on, double seconds) {
+    AcquireSRWLockExclusive(&P->lock);
+    P->follow = on;
+    P->follow_ms = seconds * 1000.0;
+    P->follow_at = gr_clock_ms();
+    ReleaseSRWLockExclusive(&P->lock);
+}
+
 static void video_step(Cap* c) {
     GrFeed* P = c->feed;
     const bool file = c->kind == GR_PREVIEW_VIDEO;
@@ -528,6 +550,7 @@ static void video_step(Cap* c) {
     }
     GrVideoFrame f;
     bool gone = false;
+    double heard = 0.0;
     if (gr_video_read(c->cam, &f, &gone)) {
         if (file) {
             const double due = (double)f.time / 10000.0;
@@ -539,6 +562,25 @@ static void video_step(Cap* c) {
                 if (f.time + half < c->drop_until && !looped) { gr_video_done(c->cam); return; }
                 c->drop_until = -1;
                 c->base = gr_clock_ms() - due;          /* shown now; playing goes on from here */
+            } else if (sound_pos(P, &heard)) {
+                /* Its sound sets the time: early waits; late reads on without showing until it has caught up (decoding is
+                   many times faster than playing); far off goes there. Round the end of a
+                   file that repeats, the nearer way. */
+                const double dur = (double)P->vdur / 10000.0;
+                double wait = due - heard;
+                if (dur > 0.0) { if (wait > dur * 0.5) wait -= dur; else if (wait < -dur * 0.5) wait += dur; }
+                c->base = gr_clock_ms() - due;
+                if ((wait > 700.0 || wait < -5000.0) && gr_clock_ms() - c->jumped > 500.0) {
+                    c->jumped = gr_clock_ms();
+                    gr_video_done(c->cam);
+                    InterlockedExchange64(&P->seek_to, (LONG64)((dur > 0.0 ? fmod(heard, dur) : heard) * 10000.0));
+                    return;
+                }
+                if (wait < -50.0 && gr_clock_ms() - c->shown < 250.0) { gr_video_done(c->cam); return; }
+                if (wait > 1.0 && WaitForSingleObject(P->wake, (DWORD)GR_MIN(wait, 500.0)) == WAIT_OBJECT_0) {
+                    gr_video_done(c->cam);
+                    return;
+                }
             } else if (!P->paused) {
                 /* A file is shown at its own pace: each frame waits for its time */
                 double wait = due - (gr_clock_ms() - c->base);
@@ -546,11 +588,11 @@ static void video_step(Cap* c) {
                 if (f.restart || wait > 1000.0 || wait < -250.0) { c->base = gr_clock_ms() - due; wait = 0.0; }
                 if (wait > 1.0 && WaitForSingleObject(P->wake, (DWORD)wait) == WAIT_OBJECT_0) {
                     gr_video_done(c->cam);
-                    SetEvent(P->wake);                   /* the loop sees what changed */
                     return;
                 }
             }
         }
+        c->shown = gr_clock_ms();
         if (f.tex) cap_texture(c, f.tex, f.sub, f.w, f.h);
         else cap_pixels(c, f.pixels, f.pitch, f.w, f.h);
         if (file) InterlockedExchange64(&P->vpos, f.time);
@@ -657,11 +699,11 @@ static void load_sound(void* arg) {
     GrFeed* P = j->feed;
     const HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     const wchar_t* why = NULL;
-    GrAudioFile* f = gr_audiofile_open(j->path, &why);
+    GrSoundInfo si;
+    GrSoundRead* f = gr_soundread_open(j->path, &si, &why);
     GrScope* s = NULL;
     if (f) {
-        const double secs = gr_audiofile_seconds(f);
-        s = gr_scope_make_for(gr_audiofile_channels(f), gr_audiofile_rate(f), secs > 0.0 ? secs : 3600.0);
+        s = gr_scope_make_for(si.channels, si.rate, si.seconds > 0.0 ? si.seconds : 3600.0);
         if (!s) why = L"Not enough memory for this file";
     }
     bool mine = false;
@@ -670,8 +712,8 @@ static void load_sound(void* arg) {
         if (s) {
             P->scope = P->fs = s;
             P->fs_running = mine = true;
-            P->alen = (int64_t)(gr_audiofile_seconds(f) * gr_audiofile_rate(f) + 0.5);
-            wcsncpy(P->info, gr_audiofile_format(f), 95);
+            P->alen = (int64_t)(si.seconds * si.rate + 0.5);
+            wcsncpy(P->info, si.format, 95);
             P->info[95] = 0;
         } else {
             wcsncpy(P->status, why ? why : L"This file can't be read here", 95);
@@ -683,7 +725,7 @@ static void load_sound(void* arg) {
     int64_t n = 0;
     if (mine) {
         double told = gr_clock_ms();
-        while ((n = gr_audiofile_read(f, s)) > 0 && j->gen == P->gen) {
+        while ((n = gr_soundread_scope(f, s)) > 0 && j->gen == P->gen) {
             const double now = gr_clock_ms();
             if (now - told >= 33.0 && !InterlockedExchange(&P->fresh, 1)) {     /* the view follows, ~30 times a second */
                 told = now;
@@ -703,7 +745,7 @@ static void load_sound(void* arg) {
     } else {
         gr_scope_free(s);
     }
-    gr_audiofile_close(f);
+    gr_soundread_close(f);
     if (SUCCEEDED(com)) CoUninitialize();
     feed_release(P);
     free(j);

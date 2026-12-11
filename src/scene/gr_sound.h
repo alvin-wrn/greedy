@@ -2,7 +2,7 @@
 #define GR_SOUND_H
 
 /* The production's sound, as a service of the interface thread: one mixer channel (engine/gr_mixer) for
-   every source with sound (audio inputs, loopbacks, a program's sound, sound files), opened on its devices
+   every source with sound (audio inputs, loopbacks, a program's sound, Greedy's buses, sound files, videos), opened on its devices
    (engine/gr_mixio) while the source is there, and kept in step with it on every tick:
    - its strip (fx.*) and its place in the mix (mix.fader, mix.pan, mix.mute, saved with the production);
    - audio follows video (mix.afv): how much of it is on air comes from the first bank's programme scene,
@@ -36,6 +36,8 @@ typedef struct GrSoundCh {
 bool      gr_sound_channel(GrObjId source, GrSoundCh* out);
 void      gr_sound_solo(GrObjId source, bool on);
 void      gr_sound_clip(GrObjId source, bool play);     /* a sound file, by hand */
+/* A file's sound is playing: where it is, as heard (its picture keeps to it) */
+bool      gr_sound_playing(GrObjId source, double* seconds);
 void      gr_sound_learn(GrObjId source, float seconds);
 
 void      gr_sound_master(GrMixMaster* out);

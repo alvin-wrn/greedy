@@ -6,6 +6,7 @@
 #include "base/gr_log.h"
 #include "base/gr_mclock.h"
 #include "base/gr_path.h"
+#include "media/gr_soundread.h"
 #include <shellapi.h>
 #include <wchar.h>
 
@@ -19,6 +20,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     /* Elevated, to list the buses among the system's ASIO drivers: that, and nothing else */
     if (argv && argc >= 4 && !_wcsicmp(argv[1], L"--asio-register")) {
         const int r = gr_buses_register_main(argc - 2, argv + 2);
+        LocalFree(argv);
+        return r;
+    }
+    /* A sound file's decoder, apart from Greedy (media/gr_soundread) */
+    if (argv && argc >= 3 && !_wcsicmp(argv[1], L"--decode-sound")) {
+        const int r = gr_soundread_main(argv[2]);
         LocalFree(argv);
         return r;
     }

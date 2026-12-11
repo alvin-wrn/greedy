@@ -1,8 +1,11 @@
 #include "scene/gr_pictures.h"
 #include "base/gr_clock.h"
 #include "base/gr_events.h"
+#include "base/gr_log.h"
+#include "app/gr_framestat.h"
 #include "gfx/gr_gradepass.h"
 #include "media/gr_feed.h"
+#include "scene/gr_sound.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +19,7 @@ typedef struct Pic {
     GrPreviewSource as;
     GrFeed*         feed;
     uint32_t        viewers, touched;
-    bool            watched;
+    bool            watched, following;
     double          idle;           /* since when nothing shows it */
     /* Its grade on the card */
     GrGradePass*    pass;
@@ -197,8 +200,25 @@ static void warm(GrProduction* P, GrObjId scene, int depth) {
     }
 }
 
+/* A video whose sound plays in the mixer keeps to it */
+static void follow(void) {
+    for (int i = 0; i < GR_PICTURES_MAX; ++i) {
+        Pic* x = &s_pic[i];
+        if (!x->src || x->as.kind != GR_PREVIEW_VIDEO) continue;
+        double at = 0.0;
+        const bool on = gr_sound_playing(x->src, &at);
+        if (on || x->following) gr_feed_follow(x->feed, on, at);
+        x->following = on;
+        if (on && g_framestat_on) {
+            static double told;
+            GrPreviewTransport tr;
+            gr_feed_transport(x->feed, &tr);
+            if (gr_clock_ms() - told > 1000.0) { told = gr_clock_ms(); gr_log("Stats    video: picture %.3f s, sound %.3f s", (double)tr.pos / 1e7, at); }
+        }    }
+}
+
 void gr_pictures_tick(GrProduction* P) {
-    static double last;
+    follow();    static double last;
     if (gr_clock_ms() - last < 200.0) return;
     last = gr_clock_ms();
     for (int i = 0; i < GR_PICTURES_MAX; ++i) { s_pic[i].touched &= ~WARM; s_pic[i].level = s_pic[i].next_level; s_pic[i].next_level = 16; }

@@ -20,7 +20,7 @@
 #define SNAPS       32              /* a snapshot every half second: the rates are measured over up to 16 s */
 
 enum { SLOT_FREE, SLOT_ACTIVE, SLOT_CLOSING, SLOT_DEAD };
-enum { KIND_LIVE, KIND_CLIP };
+enum { KIND_LIVE, KIND_CLIP, KIND_STREAM };
 
 typedef struct Chan {
     volatile LONG  slot_state;
@@ -50,6 +50,13 @@ typedef struct Chan {
     int64_t        clip_len, clip_pos;
     bool           loop;
     volatile LONG  play, restart;
+    /* A clip read as it plays: the clip above is its first frames, the ring the rest */
+    float*         ring;
+    int64_t        ring_cap;        /* frames, a power of two */
+    volatile LONG64 spos;           /* the next frame it plays (the clock thread) */
+    volatile LONG64 sw;             /* frames read so far, from the start of the run */
+    volatile LONG  run, ring_run;   /* the run playing, and the one the ring holds */
+    volatile LONG64 total;          /* the file's length, once its end was seen */
     /* The way through */
     GrAsrc*        asrc;
     GrStrip*       strip;
@@ -210,6 +217,7 @@ static void chan_free(Chan* c) {
     for (int k = 0; k < GR_DSP_MAX_CH; ++k) { free(c->inb[k]); free(c->buf[k]); free(c->dly[k]); }
     free(c->q);
     free(c->clip);
+    free(c->ring);
     free(c);
 }
 
@@ -304,6 +312,60 @@ int gr_mix_open_clip(GrMixer* m, float* frames, int64_t count, int channels, dou
     return s;
 }
 
+#define RING_FRAMES (1 << 18)         /* 5.5 s at 48 kHz: longer than a busy disk keeps anyone waiting */
+
+int gr_mix_open_stream(GrMixer* m, float* head, int64_t head_n, int channels, double rate, bool loop) {
+    EnterCriticalSection(&m->lock);
+    collect(m);
+    Chan* c = chan_new(m, channels, rate);
+    if (c) c->ring = (float*)malloc((size_t)RING_FRAMES * (size_t)channels * sizeof(float));
+    if (!c || !c->ring) { if (c) chan_free(c); free(head); LeaveCriticalSection(&m->lock); return -1; }
+    c->kind = KIND_STREAM;
+    c->clip = head;
+    c->clip_len = head_n;
+    c->ring_cap = RING_FRAMES;
+    c->sw = head_n;
+    c->loop = loop;
+    c->state = GR_MIX_IDLE;
+    const int s = place(m, c);
+    LeaveCriticalSection(&m->lock);
+    return s;
+}
+
+static Chan* stream_of(GrMixer* m, int slot) {
+    if (slot < 0 || slot >= GR_MIX_MAX) return NULL;
+    Chan* c = m->ch[slot];
+    return c && c->kind == KIND_STREAM && c->slot_state == SLOT_ACTIVE ? c : NULL;
+}
+
+bool gr_mix_stream_want(GrMixer* m, int slot, int* run, int64_t* at, int64_t* room) {
+    Chan* c = stream_of(m, slot);
+    if (!c) return false;
+    *run = (int)c->run;
+    if (c->ring_run != *run) { c->sw = c->clip_len; MemoryBarrier(); InterlockedExchange(&c->ring_run, *run); }   /* only this thread fills it */
+    *at = c->sw;
+    *room = c->ring_cap - (c->sw - GR_MAX(c->spos, c->clip_len)) - 64;
+    return true;
+}
+
+void gr_mix_stream_put(GrMixer* m, int slot, int run, const float* frames, int64_t n) {
+    Chan* c = stream_of(m, slot);
+    if (!c || c->run != run || c->ring_run != run) return;          /* cued again meanwhile: that was the old run */
+    const int64_t mask = c->ring_cap - 1;
+    for (int64_t i = 0; i < n;) {
+        const int64_t at = (c->sw + i) & mask, k = GR_MIN(n - i, c->ring_cap - at);
+        memcpy(c->ring + at * c->ch, frames + i * c->ch, (size_t)k * (size_t)c->ch * sizeof(float));
+        i += k;
+    }
+    MemoryBarrier();
+    c->sw += n;
+}
+
+void gr_mix_stream_end(GrMixer* m, int slot, int64_t total) {
+    Chan* c = stream_of(m, slot);
+    if (c) InterlockedExchange64(&c->total, total);
+}
+
 void gr_mix_close(GrMixer* m, int slot) {
     if (slot < 0 || slot >= GR_MIX_MAX) return;
     EnterCriticalSection(&m->lock);
@@ -349,11 +411,27 @@ GrStrip* gr_mix_strip(GrMixer* m, int slot) {
 void gr_mix_clip_play(GrMixer* m, int slot, bool play, bool from_start) {
     EnterCriticalSection(&m->lock);
     Chan* c = live_slot(m, slot);
-    if (c && c->kind == KIND_CLIP) {
+    if (c && c->kind != KIND_LIVE) {
         if (from_start) InterlockedExchange(&c->restart, 1);
         InterlockedExchange(&c->play, play ? 1 : 0);
     }
     LeaveCriticalSection(&m->lock);
+}
+
+bool gr_mix_clip_at(GrMixer* m, int slot, double* pos, double* len) {
+    *pos = *len = 0.0;
+    EnterCriticalSection(&m->lock);
+    Chan* c = live_slot(m, slot);
+    bool on = false;
+    if (c && c->kind != KIND_LIVE) {
+        const int64_t total = c->kind == KIND_CLIP ? c->clip_len : c->total;
+        const int64_t p = c->kind == KIND_CLIP ? c->clip_pos : c->spos;
+        *pos = c->restart ? 0.0 : (double)(total > 0 && c->loop ? p % total : p) / c->rate;
+        *len = (double)total / c->rate;
+        on = c->play != 0;
+    }
+    LeaveCriticalSection(&m->lock);
+    return on;
 }
 
 void gr_mix_set_master(GrMixer* m, const GrMixMaster* p) { m->mp = *p; InterlockedIncrement(&m->mver); }
@@ -424,6 +502,30 @@ static bool take_inputs(GrMixer* m, Chan* c, int n, int* need_out, GrTime now) {
             c->clip_pos++;
         }
         if (c->clip_pos >= c->clip_len && !c->loop) InterlockedExchange(&c->play, 0);   /* it has played out (its tail goes on through) */
+        *need_out = need;
+        return true;
+    }
+    if (c->kind == KIND_STREAM) {
+        if (InterlockedExchange(&c->restart, 0)) {
+            if (c->spos > 0) { InterlockedIncrement(&c->run); c->spos = 0; }      /* its reader starts over; the head plays meanwhile */
+            gr_asrc_reset(c->asrc);
+        }
+        const int64_t end = c->loop ? 0 : c->total;
+        if (!c->play) { c->state = end && c->spos >= end ? GR_MIX_ENDED : GR_MIX_IDLE; return false; }
+        c->state = GR_MIX_RUNNING;
+        const int need = gr_asrc_need(c->asrc, n);
+        int64_t p = c->spos;
+        const int64_t sw = c->ring_run == c->run ? c->sw : c->clip_len, mask = c->ring_cap - 1;
+        bool dry = false;
+        for (int i = 0; i < need; ++i) {
+            const float* s = p < c->clip_len ? c->clip + p * ch : p < sw && p >= sw - c->ring_cap ? c->ring + (p & mask) * ch : NULL;
+            if (!s) { for (int k = 0; k < ch; ++k) c->inb[k][i] = 0.0f; dry = dry || !end || p < end; continue; }
+            for (int k = 0; k < ch; ++k) c->inb[k][i] = s[k];
+            p++;
+        }
+        c->spos = p;
+        if (dry) InterlockedIncrement(&c->underruns);
+        if (end && p >= end) InterlockedExchange(&c->play, 0);
         *need_out = need;
         return true;
     }
@@ -702,6 +804,10 @@ void gr_mix_ch_meters(GrMixer* m, int slot, GrMixChMeters* out) {
     out->overruns = (uint32_t)c->overruns;
     out->queue_ms = c->queue_ms;
     out->ppm = c->ppm;
+    if (c->kind == KIND_STREAM) {
+        out->clip_pos = (double)(c->total > 0 ? c->spos % c->total : c->spos) / c->rate;
+        out->clip_len = (double)c->total / c->rate;
+    }
     if (c->kind == KIND_CLIP) { out->clip_pos = (double)c->clip_pos / c->rate; out->clip_len = (double)c->clip_len / c->rate; }
     LeaveCriticalSection(&m->lock);
 }

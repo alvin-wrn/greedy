@@ -1,7 +1,6 @@
 #include "engine/gr_mixio.h"
 #include "media/gr_audiopeek.h"
-#include "media/gr_audiofile.h"
-#include "media/gr_scope.h"
+#include "media/gr_soundread.h"
 #include "base/gr_mclock.h"
 #include "base/gr_clock.h"
 #include <mmdeviceapi.h>
@@ -28,7 +27,7 @@ static const GUID kSubFloat        = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00,
 #define STREAM_SRC_QUALITY 0x08000000u       /* AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY */
 
 typedef struct In {
-    bool        used, file, loop;
+    bool        used, file, loop, push;
     GrResKind   kind;
     wchar_t     key[520];
     uint32_t    pid;
@@ -43,6 +42,7 @@ typedef struct In {
     bool        have_last, filled;           /* filled: silence was made up for a quiet loopback */
     double      retry_at;
     HANDLE      loader;                      /* a file being decoded */
+    GrSoundRead* reader;                     /* under the lock */
     struct GrMixIo* io;
 } In;
 
@@ -384,54 +384,121 @@ static void in_open(GrMixIo* io, In* in) {
     in_status(io, in, GR_MIXIO_RUNNING, NULL);
 }
 
-/* A sound file decoded whole, on its own thread */
+/* ---- Sound files ---- */
+
+static GrSoundRead* reader_open(GrMixIo* io, In* in, GrSoundInfo* si, const wchar_t** why) {
+    GrSoundRead* r = gr_soundread_open(in->key, si, why);
+    EnterCriticalSection(&io->lock);
+    in->reader = r;
+    LeaveCriticalSection(&io->lock);
+    return r;
+}
+
+static void reader_close(GrMixIo* io, In* in) {
+    EnterCriticalSection(&io->lock);
+    GrSoundRead* r = in->reader;
+    in->reader = NULL;
+    LeaveCriticalSection(&io->lock);
+    gr_soundread_close(r);
+}
+
+/* Another thread wants this input gone: a read that waits gives up */
+static void reader_stop(GrMixIo* io, In* in) {
+    EnterCriticalSection(&io->lock);
+    gr_soundread_stop(in->reader);
+    LeaveCriticalSection(&io->lock);
+}
+
+#define PIECE 4096                           /* frames read at a time */
+
+/* Mono to GR_DSP_MAX_CH: the first channels of each frame, in place */
+static void first_channels(float* x, int64_t n, int from, int to) {
+    if (from == to) return;
+    for (int64_t i = 0; i < n; ++i) memmove(x + i * to, x + i * from, (size_t)to * sizeof(float));
+}
+
+/* A long file, read as it plays until it is closed */
+static const wchar_t* stream_run(GrMixIo* io, In* in, GrSoundInfo* si, int ch, int64_t have) {
+    float* buf = (float*)malloc((size_t)PIECE * (size_t)si->channels * sizeof(float));
+    if (!buf) return L"Not enough memory for this file";
+    int run = 0;
+    int64_t file_at = have, skip = 0;        /* the next frame the reader gives, and how many to let by first */
+    bool ended = false;
+    const wchar_t* why = NULL;
+    while (!in->close_req && !io->quit) {
+        int want;
+        int64_t at, room;
+        if (!gr_mix_stream_want(io->m, in->info.slot, &want, &at, &room)) break;
+        if (want != run || (ended && in->loop)) {
+            /* Cued again (its first frames are in memory), or round to the start */
+            skip = want != run ? at : 0;
+            run = want;
+            ended = false;
+            file_at = 0;
+            reader_close(io, in);
+            if (!reader_open(io, in, si, &why)) break;
+        }
+        if (ended || room < PIECE) { Sleep(20); continue; }
+        int64_t n = gr_soundread_next(in->reader, buf, PIECE);
+        if (n < 0) { if (!in->close_req) why = L"Decoding stopped partway: the file may be damaged"; break; }
+        if (n == 0) {
+            if (file_at == 0) { why = L"This file can't be read"; break; }
+            ended = true;
+            gr_mix_stream_end(io->m, in->info.slot, file_at);
+            continue;
+        }
+        first_channels(buf, n, si->channels, ch);
+        file_at += n;
+        const int64_t drop = GR_MIN(skip, n);
+        skip -= drop;
+        if (n > drop) gr_mix_stream_put(io->m, in->info.slot, run, buf + drop * ch, n - drop);
+    }
+    free(buf);
+    return why;
+}
+
+/* A sound file, on its own thread: one that ends within its first seconds is held whole, a longer one
+   keeps those and is read on as it plays */
 static DWORD WINAPI file_main(LPVOID arg) {
     In* in = (In*)arg;
     GrMixIo* io = in->io;
     const HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     const wchar_t* why = NULL;
-    GrAudioFile* f = gr_audiofile_open(in->key, &why);
-    GrScope* s = NULL;
+    GrSoundInfo si;
     float* frames = NULL;
-    int64_t count = 0;
-    int ch = 0;
-    double rate = 0.0;
-    if (f) {
-        ch = GR_MIN(gr_audiofile_channels(f), GR_DSP_MAX_CH);
-        rate = gr_audiofile_rate(f);
-        s = gr_scope_make_for(gr_audiofile_channels(f), rate, gr_audiofile_seconds(f) > 0.0 ? gr_audiofile_seconds(f) + 1.0 : 600.0);
-        while (s && !in->close_req && !io->quit && gr_audiofile_read(f, s) > 0) {}
-        count = s ? gr_scope_written(s) : 0;
-        if (s && gr_scope_oldest(s) > 0) { why = L"This file is too long to play from memory"; count = 0; }
-        frames = count > 0 ? (float*)malloc((size_t)count * (size_t)ch * sizeof(float)) : NULL;
-        if (frames) {
-            float* col = (float*)malloc(65536 * sizeof(float));
-            for (int c = 0; c < ch && col; ++c)
-                for (int64_t at = 0; at < count; at += 65536) {
-                    const int n = gr_scope_read(s, c, at, col, (int)GR_MIN(65536, count - at));
-                    for (int i = 0; i < n; ++i) frames[(at + i) * ch + c] = col[i];
-                }
-            free(col);
+    GrSoundRead* r = reader_open(io, in, &si, &why);
+    if (r) {
+        const int ch = GR_MIN(si.channels, GR_DSP_MAX_CH);
+        const int64_t head = (int64_t)(si.rate * 10.0);
+        int64_t count = 0, n = 0;
+        frames = (float*)malloc((size_t)head * (size_t)si.channels * sizeof(float));
+        while (frames && count < head && !in->close_req && !io->quit && (n = gr_soundread_next(r, frames + count * ch, GR_MIN(head - count, PIECE))) > 0) {
+            first_channels(frames + count * ch, n, si.channels, ch);
+            count += n;
         }
-        EnterCriticalSection(&io->lock);
-        wcsncpy(in->info.format, gr_audiofile_format(f), 63);
-        in->info.format[63] = 0;
-        LeaveCriticalSection(&io->lock);
-        gr_scope_free(s);
-        gr_audiofile_close(f);
+        if (!frames) why = L"Not enough memory for this file";
+        else if (n < 0) why = L"Decoding stopped partway: the file may be damaged";
+        else if (count == 0) why = L"No sound in this file";
+        if (!why && !in->close_req && !io->quit) {
+            const bool whole = n == 0;
+            if (whole) reader_close(io, in);
+            const int slot = whole ? gr_mix_open_clip(io->m, frames, count, ch, si.rate, in->loop)
+                                   : gr_mix_open_stream(io->m, frames, count, ch, si.rate, in->loop);
+            frames = NULL;                                              /* the mixer's now */
+            EnterCriticalSection(&io->lock);
+            in->info.slot = slot;
+            in->info.channels = ch;
+            in->info.rate = si.rate;
+            wcsncpy(in->info.format, si.format, 63);
+            in->info.format[63] = 0;
+            LeaveCriticalSection(&io->lock);
+            in_status(io, in, slot >= 0 ? GR_MIXIO_RUNNING : GR_MIXIO_FAILED, slot >= 0 ? NULL : L"The mixer is full");
+            if (slot >= 0 && !whole) why = stream_run(io, in, &si, ch, count);
+        }
     }
-    if (frames && !in->close_req) {
-        const int slot = gr_mix_open_clip(io->m, frames, count, ch, rate, in->loop);
-        EnterCriticalSection(&io->lock);
-        in->info.slot = slot;
-        in->info.channels = ch;
-        in->info.rate = rate;
-        LeaveCriticalSection(&io->lock);
-        in_status(io, in, slot >= 0 ? GR_MIXIO_RUNNING : GR_MIXIO_FAILED, slot >= 0 ? NULL : L"The mixer is full");
-    } else {
-        free(frames);
-        in_status(io, in, GR_MIXIO_FAILED, why ? why : L"This file can't be read");
-    }
+    free(frames);
+    reader_close(io, in);
+    if (why) in_status(io, in, GR_MIXIO_FAILED, why);
     if (SUCCEEDED(com)) CoUninitialize();
     return 0;
 }
@@ -451,7 +518,7 @@ static DWORD WINAPI capture_main(LPVOID arg) {
             In* in = &io->in[i];
             if (!in->used) continue;
             if (in->close_req) {
-                if (in->loader && WaitForSingleObject(in->loader, 0) != WAIT_OBJECT_0) continue;   /* let it see the request first */
+                if (in->loader && WaitForSingleObject(in->loader, 0) != WAIT_OBJECT_0) { reader_stop(io, in); continue; }   /* let it see the request first */
                 if (in->loader) { CloseHandle(in->loader); in->loader = NULL; }
                 gr_peek_close(in->peek);
                 in->peek = NULL;
@@ -462,6 +529,7 @@ static DWORD WINAPI capture_main(LPVOID arg) {
                 LeaveCriticalSection(&io->lock);
                 continue;
             }
+            if (in->push) continue;
             if (in->file) {
                 if (!in->loader && in->info.state == GR_MIXIO_OPENING) {
                     in->io = io;
@@ -493,7 +561,10 @@ static DWORD WINAPI capture_main(LPVOID arg) {
     }
     for (int i = 0; i < MAX_IN; ++i) {
         In* in = &io->in[i];
-        if (in->loader) { WaitForSingleObject(in->loader, INFINITE); CloseHandle(in->loader); }
+        if (in->loader) {
+            while (WaitForSingleObject(in->loader, 50) == WAIT_TIMEOUT) reader_stop(io, in);
+            CloseHandle(in->loader);
+        }
         gr_peek_close(in->peek);
         free(in->tmp);
     }
@@ -613,6 +684,33 @@ int gr_mixio_open_file(GrMixIo* io, const wchar_t* path, bool loop) {
     }
     LeaveCriticalSection(&io->lock);
     return i;
+}
+
+int gr_mixio_open_push(GrMixIo* io, int channels, double rate, const wchar_t* format) {
+    const int ch = GR_CLAMP(channels, 1, GR_DSP_MAX_CH);
+    const int slot = gr_mix_open_live(io->m, ch, rate);
+    if (slot < 0) return -1;
+    EnterCriticalSection(&io->lock);
+    const int i = new_in(io);
+    if (i >= 0) {
+        In* in = &io->in[i];
+        in->push = true;
+        in->info.state = GR_MIXIO_RUNNING;
+        in->info.slot = slot;
+        in->info.channels = ch;
+        in->info.rate = rate;
+        wcsncpy(in->info.format, format ? format : L"", 63);
+        MemoryBarrier();
+        in->used = true;
+    }
+    LeaveCriticalSection(&io->lock);
+    if (i < 0) gr_mix_close(io->m, slot);
+    return i;
+}
+
+void gr_mixio_push(GrMixIo* io, int id, const float* frames, int count, GrTime t) {
+    if (id < 0 || id >= MAX_IN || !io->in[id].push) return;
+    gr_mix_push(io->m, io->in[id].info.slot, frames, count, t);
 }
 
 void gr_mixio_close_input(GrMixIo* io, int id) {

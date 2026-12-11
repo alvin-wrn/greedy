@@ -12,11 +12,12 @@
    a lock. 1024 is far more components than Greedy has kinds of things; instances of a kind share one. */
 #define MAX_COMPS 1024
 
-typedef struct Comp { char name[32]; volatile LONG state; volatile LONG faults; DWORD code; uintptr_t addr; } Comp;
+typedef struct Comp { char name[32]; volatile LONG state; volatile LONG faults, dumped; DWORD code; uintptr_t addr; } Comp;
 
 static Comp     g_comps[MAX_COMPS];
 static volatile LONG g_count;
 static SRWLOCK  g_lock = SRWLOCK_INIT;
+static volatile LONG g_contained;
 static DWORD    g_tls = TLS_OUT_OF_INDEXES;
 static wchar_t  g_dump_dir[MAX_PATH];
 
@@ -58,6 +59,7 @@ void gr_comp_stop(int c) {
     gr_event_post(GR_EV_COMPONENT, (uint64_t)c, GR_COMP_STOPPED, NULL);
 }
 
+int gr_fault_contained(void) { return (int)g_contained; }
 int gr_comp_count(void) { return (int)g_count; }
 
 GrCompInfo gr_comp_info(int c) {
@@ -99,6 +101,13 @@ static bool recoverable(DWORD code) {
     }
 }
 
+/* Inside Windows' core: the heap, the loader, the locks. Going on from there is never safe. */
+static bool in_core(uintptr_t addr) {
+    HMODULE m = NULL;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)addr, &m) || !m) return false;
+    return m == GetModuleHandleW(L"ntdll.dll") || m == GetModuleHandleW(L"kernelbase.dll");
+}
+
 /* "greedy.exe+0x1a2b3" */
 static void where(uintptr_t addr, char* out, int cap) {
     HMODULE m = NULL;
@@ -135,9 +144,10 @@ bool gr_guard(int comp, GrGuardFn fn, void* arg) {
             InterlockedIncrement(&c->faults);
             InterlockedExchange(&c->state, GR_COMP_FAULTED);
         }
+        InterlockedIncrement(&g_contained);
         char at[MAX_PATH + 32];
         where(f.addr, at, sizeof at);
-        gr_incident(GR_INC_FAULT, comp, "comp.fault", "%s: %s (0x%08lX) at %s; the component is stopped, the rest goes on",
+        gr_incident(GR_INC_FAULT, comp, "comp.fault", "%s: %s (0x%08lX) at %s; the component is stopped; the rest goes on but may not be sound: restart Greedy when you can",
                     gr_comp_info(comp).name, code_name(f.code), (unsigned long)f.code, at);
         gr_event_post(GR_EV_COMPONENT, (uint64_t)comp, GR_COMP_FAULTED, NULL);
         return false;
@@ -158,7 +168,7 @@ static DWORD WINAPI write_dump(LPVOID p) {
     GetSystemTime(&st);
     wchar_t path[MAX_PATH * 2];
     CreateDirectoryW(g_dump_dir, NULL);
-    swprintf(path, GR_COUNT(path), L"%ls\\greedy-%04u%02u%02u-%02u%02u%02u.dmp", g_dump_dir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    swprintf(path, GR_COUNT(path), L"%ls\\greedy-%04u%02u%02u-%02u%02u%02u-%03u.dmp", g_dump_dir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
     HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE) return 1;
     MINIDUMP_EXCEPTION_INFORMATION mei = { j->thread, j->ep, FALSE };
@@ -175,7 +185,14 @@ static DWORD WINAPI write_dump(LPVOID p) {
 static LONG WINAPI top_filter(EXCEPTION_POINTERS* ep) {
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
     Frame* f = g_tls != TLS_OUT_OF_INDEXES ? (Frame*)TlsGetValue(g_tls) : NULL;
-    if (f && recoverable(code)) {
+    const uintptr_t pc = (uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+    if (f && recoverable(code) && !in_core(pc)) {
+        /* The evidence first (once per component: a panel failing again says nothing new) */
+        if (f->comp >= 0 && f->comp < (int)g_count && InterlockedExchange(&g_comps[f->comp].dumped, 1) == 0) {
+            DumpJob dj = { ep, GetCurrentThreadId() };
+            HANDLE dt = CreateThread(NULL, 0, write_dump, &dj, 0, NULL);
+            if (dt) { WaitForSingleObject(dt, 5000); CloseHandle(dt); }
+        }
         /* Nobody handled it and it happened inside a guard: continue at `recover` on the same stack,
            below where it was, with the stack aligned as a call would leave it */
         f->code = code;

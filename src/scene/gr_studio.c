@@ -1,5 +1,6 @@
 #include "scene/gr_studio.h"
 #include "base/gr_events.h"
+#include "base/gr_fault.h"
 #include "base/gr_log.h"
 #include "base/gr_settings.h"
 #include "base/gr_writer.h"
@@ -13,7 +14,7 @@ static uint32_t g_topic;
 static bool g_posted;               /* a change event is on its way: the next changes ride on it */
 static GrTime g_changed_at;
 static wchar_t g_path[MAX_PATH];
-static int g_sub, g_files_sub;
+static int g_sub, g_files_sub, g_comp_sub;
 
 /* The presence thread found a file come or go: sources follow */
 static void files_changed(void* ctx, const GrEvent* e) { (void)ctx; (void)e; gr_prod_resolve(&g_prod); }
@@ -31,6 +32,20 @@ static void changed(void* ctx, GrObjType what, GrObjId id) {
 /* First subscriber of the topic: the batch is delivered, the next change posts again */
 static void delivered(void* ctx, const GrEvent* e) { (void)ctx; (void)e; g_posted = false; }
 
+/* A fault was contained (base/gr_fault): what is in memory may no longer be right, and the next autosave
+   would write it over the last good one. That one is copied aside first, once; from then on saves go on. */
+static void on_component(void* ctx, const GrEvent* e) {
+    (void)ctx;
+    static bool kept;
+    if (e->b != GR_COMP_FAULTED || kept || !g_path[0]) return;
+    kept = true;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t to[MAX_PATH];
+    swprintf(to, MAX_PATH, L"%ls.before-fault-%04u%02u%02u-%02u%02u%02u", g_path, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    if (CopyFileW(g_path, to, TRUE)) gr_log("Studio   a component failed: the production as last saved is kept in %ls", to);
+}
+
 /* A production to start from: one bank and one empty scene, the size of the main screen's picture standard */
 static void fresh(GrProduction* P) {
     GrScene* sc = gr_scene_add(P, L"Scene 1", 1920, 1080, (GrRate){ 60, 1 });
@@ -45,6 +60,7 @@ void gr_studio_start(void) {
     g_sub = gr_event_subscribe(g_topic, delivered, NULL);
     gr_fexist_start();
     g_files_sub = gr_event_subscribe(gr_fexist_topic(), files_changed, NULL);
+    g_comp_sub = gr_event_subscribe(GR_EV_COMPONENT, on_component, NULL);
     wchar_t* appdata = NULL;
     if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_RoamingAppData, 0, NULL, &appdata))) {
         wchar_t dir[MAX_PATH];
@@ -73,6 +89,7 @@ void gr_studio_stop(void) {
     }
     gr_event_unsubscribe(g_sub);
     gr_event_unsubscribe(g_files_sub);
+    gr_event_unsubscribe(g_comp_sub);
     gr_fexist_stop();
     g_prod.changed = NULL;
     gr_prod_free(&g_prod);

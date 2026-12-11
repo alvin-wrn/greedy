@@ -15,8 +15,8 @@ static int checks, failures;
 #define CHECK(cond, what) do { checks++; if (!(cond)) { failures++; printf("  FAILED: %s (line %d)\n", what, __LINE__); } } while (0)
 
 /* A 16-bit stereo WAV: a 1 kHz sine at half scale, 3 s, 44.1 kHz (not the mixer's rate) */
-static bool write_wav(const wchar_t* path) {
-    const int rate = 44100, n = rate * 3;
+static bool write_wav(const wchar_t* path, int secs) {
+    const int rate = 44100, n = rate * secs;
     FILE* f = _wfopen(path, L"wb");
     if (!f) return false;
     const uint32_t data = (uint32_t)n * 4, riff = 36 + data, fmt = 16, byterate = (uint32_t)rate * 4, srate = (uint32_t)rate;
@@ -40,7 +40,7 @@ int main(void) {
     wchar_t path[MAX_PATH];
     GetTempPathW(MAX_PATH, path);
     wcscat(path, L"gr_mixiotest.wav");
-    CHECK(write_wav(path), "a test file is written");
+    CHECK(write_wav(path, 3), "a test file is written");
 
     GrMixer* m = gr_mix_create(48000);
     GrMixIo* io = gr_mixio_create(m);
@@ -84,6 +84,64 @@ int main(void) {
     gr_mixio_close_input(io, id);
     Sleep(100);
     CHECK(!gr_mixio_input(io, id, &in), "and closes");
+
+    /* A long file: its first seconds held, the rest read as it plays; cued again it starts at once */
+    CHECK(write_wav(path, 40), "a long test file is written");
+    const int lg = gr_mixio_open_file(io, path, false);
+    memset(&in, 0, sizeof in);
+    for (int k = 0; k < 500 && gr_mixio_input(io, lg, &in) && in.state == GR_MIXIO_OPENING; ++k) Sleep(10);
+    CHECK(in.state == GR_MIXIO_RUNNING && in.slot >= 0, "a long file opens");
+    gr_mix_set(m, in.slot, &p);
+    gr_mix_clip_play(m, in.slot, true, true);
+    Sleep(11500);                                         /* past what is held */
+    gr_mix_meters(m, &mm);
+    Sleep(1500);
+    gr_mix_meters(m, &mm);
+    gr_mix_ch_meters(m, in.slot, &cm);
+    double at, len;
+    const bool on = gr_mix_clip_at(m, in.slot, &at, &len);
+    printf("  long file: at %.2f s, programme peak %.2f dBFS, %u underruns\n", at, mm.prog_db[0], cm.underruns);
+    CHECK(on && at > 12.5 && at < 14.0 && fabs(mm.prog_db[0] + 6.02) < 0.1 && cm.underruns == 0, "past its first seconds it goes on without a gap");
+    gr_mix_clip_play(m, in.slot, true, true);
+    Sleep(500);
+    gr_mix_clip_at(m, in.slot, &at, &len);
+    CHECK(at > 0.3 && at < 0.8, "cued again it starts at once");
+    Sleep(11500);
+    gr_mix_meters(m, &mm);
+    Sleep(500);
+    gr_mix_meters(m, &mm);
+    gr_mix_ch_meters(m, in.slot, &cm);
+    gr_mix_clip_at(m, in.slot, &at, &len);
+    printf("  again: at %.2f s, programme peak %.2f dBFS, %u underruns\n", at, mm.prog_db[0], cm.underruns);
+    CHECK(at > 12.0 && fabs(mm.prog_db[0] + 6.02) < 0.1 && cm.underruns == 0, "and goes on without a gap again");
+    const double c0 = gr_clock_ms();
+    gr_mixio_close_input(io, lg);
+    for (int k = 0; k < 100 && gr_mixio_input(io, lg, &in); ++k) Sleep(5);
+    Sleep(60);
+    CHECK(gr_clock_ms() - c0 < 1000.0, "a file being read closes at once");
+
+    /* Something pushed (a bus): heard, in time */
+    const int pu = gr_mixio_open_push(io, 2, 48000.0, L"test");
+    CHECK(pu >= 0 && gr_mixio_input(io, pu, &in) && in.state == GR_MIXIO_RUNNING && in.slot >= 0, "a pushed input opens");
+    gr_mix_set(m, in.slot, &p);
+    int64_t sent = 0;
+    const GrTime t1 = gr_now();
+    const double p0 = gr_clock_ms();
+    while (gr_clock_ms() - p0 < 2500.0) {
+        const int64_t due = gr_time_to_samples(gr_now() - t1, 48000);
+        while (sent + 64 <= due) {
+            float b[128];
+            for (int i = 0; i < 64; ++i) b[2 * i] = b[2 * i + 1] = 0.25f * (float)sin(2.0 * 3.14159265358979 * 1000.0 * (double)(sent + i) / 48000.0);
+            gr_mixio_push(io, pu, b, 64, t1 + gr_samples_to_time(sent + 63, 48000));
+            sent += 64;
+        }
+        Sleep(1);
+        if (gr_clock_ms() - p0 < 1500.0) gr_mix_meters(m, &mm);
+    }
+    gr_mix_meters(m, &mm);
+    gr_mix_ch_meters(m, in.slot, &cm);
+    printf("  pushed: programme peak %.2f dBFS, %.1f ms queued, %u underruns\n", mm.prog_db[0], cm.queue_ms, cm.underruns);
+    CHECK(fabs(mm.prog_db[0] + 12.04) < 0.2 && cm.underruns == 0, "what is pushed is heard at its level, without a gap");
 
     gr_mixio_free(io);
     gr_mix_free(m);

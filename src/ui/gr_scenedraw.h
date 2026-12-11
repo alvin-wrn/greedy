@@ -3,7 +3,7 @@
 
 /* A scene of the production drawn on the canvas, fitted into a box: as a layout (every layer's box, named,
    for the composer) or as the result (mattes, titles with their texts, the scene's background; device and
-   file sources as labelled slates until the GPU compositor gives them their pictures). A bank's output is
+   file sources with their live pictures (scene/gr_pictures), a labelled slate while one has none). A bank's output is
    drawn with its transition as it stands: mix, dip, wipe, push. */
 
 #include "scene/gr_scene.h"

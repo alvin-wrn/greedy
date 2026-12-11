@@ -30,6 +30,8 @@ const GrScope* gr_feed_scope_lock(GrFeed* f);
 void gr_feed_transport(GrFeed* f, GrPreviewTransport* out);
 void gr_feed_play(GrFeed* f, bool on);
 void gr_feed_seek(GrFeed* f, int64_t t);
+/* A video file's sound plays in the mixer and is there now (told again every quarter of a second): the picture keeps to it */
+void gr_feed_follow(GrFeed* f, bool on, double seconds);
 void gr_feed_step(GrFeed* f, int frames);
 bool gr_feed_pixel(GrFeed* f, GrDevice* d, int x, int y, uint32_t* bgra);
 bool gr_feed_hdr(GrFeed* f, float* peak_nits);

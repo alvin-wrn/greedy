@@ -29,6 +29,9 @@ struct GrAudioFile {
     float*           tmp;            /* more channels than a history keeps: the first ones */
     size_t           tmp_cap;
     wchar_t          format[96];
+    IMFSample*       sm;             /* the piece handed out last */
+    IMFMediaBuffer*  buf;
+    bool             locked;
 };
 
 /* What the file holds, by its format tag */
@@ -50,8 +53,17 @@ static const wchar_t* codec_name(const GUID* g) {
     }
 }
 
+static void let_go(GrAudioFile* f) {
+    if (f->buf) { if (f->locked) f->buf->lpVtbl->Unlock(f->buf); f->buf->lpVtbl->Release(f->buf); }
+    if (f->sm) f->sm->lpVtbl->Release(f->sm);
+    f->buf = NULL;
+    f->sm = NULL;
+    f->locked = false;
+}
+
 void gr_audiofile_close(GrAudioFile* f) {
     if (!f) return;
+    let_go(f);
     if (f->reader) f->reader->lpVtbl->Release(f->reader);
     free(f->tmp);
     free(f);
@@ -129,40 +141,41 @@ double         gr_audiofile_rate(const GrAudioFile* f) { return f->rate; }
 double         gr_audiofile_seconds(const GrAudioFile* f) { return f->secs; }
 const wchar_t* gr_audiofile_format(const GrAudioFile* f) { return f->format; }
 
-int64_t gr_audiofile_read(GrAudioFile* f, GrScope* s) {
+int64_t gr_audiofile_next(GrAudioFile* f, const float** frames) {
+    *frames = NULL;
+    let_go(f);
     DWORD stream = 0, flags = 0;
     LONGLONG ts = 0;
-    IMFSample* sm = NULL;
-    const HRESULT hr = f->reader->lpVtbl->ReadSample(f->reader, FIRST_AUDIO, 0, &stream, &flags, &ts, &sm);
-    if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) { if (sm) sm->lpVtbl->Release(sm); return -1; }
-    if (!sm) return (flags & MF_SOURCE_READERF_ENDOFSTREAM) ? 0 : 1;      /* a gap with nothing in it: go on */
-    IMFMediaBuffer* b = NULL;
-    int64_t got = -1;
+    const HRESULT hr = f->reader->lpVtbl->ReadSample(f->reader, FIRST_AUDIO, 0, &stream, &flags, &ts, &f->sm);
+    if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) { let_go(f); return -1; }
+    if (!f->sm) return (flags & MF_SOURCE_READERF_ENDOFSTREAM) ? 0 : 1;      /* a gap with nothing in it: go on */
     BYTE* p = NULL;
     DWORD len = 0;
-    if (SUCCEEDED(sm->lpVtbl->ConvertToContiguousBuffer(sm, &b)) && SUCCEEDED(b->lpVtbl->Lock(b, &p, NULL, &len))) {
-        const int64_t frames = (int64_t)(len / (4u * (DWORD)f->ch));
-        const float* in = (const float*)p;
-        const int keep = gr_scope_channels(s);
-        if (keep == f->ch) {
-            gr_scope_push(s, in, frames);
-        } else {
-            /* The first channels the history keeps */
-            const size_t need = (size_t)frames * (size_t)keep;
-            if (need > f->tmp_cap) {
-                float* n = (float*)realloc(f->tmp, need * sizeof(float));
-                if (n) { f->tmp = n; f->tmp_cap = need; }
-            }
-            if (need <= f->tmp_cap) {
-                for (int64_t i = 0; i < frames; ++i)
-                    for (int c = 0; c < keep; ++c) f->tmp[i * keep + c] = c < f->ch ? in[i * f->ch + c] : 0.0f;
-                gr_scope_push(s, f->tmp, frames);
-            }
-        }
-        b->lpVtbl->Unlock(b);
-        got = frames > 0 ? frames : 1;
+    if (FAILED(f->sm->lpVtbl->ConvertToContiguousBuffer(f->sm, &f->buf))) { let_go(f); return -1; }
+    if (FAILED(f->buf->lpVtbl->Lock(f->buf, &p, NULL, &len))) { let_go(f); return -1; }
+    f->locked = true;
+    const int64_t n = (int64_t)(len / (4u * (DWORD)f->ch));
+    if (n <= 0) return 1;
+    *frames = (const float*)p;
+    return n;
+}
+
+int64_t gr_audiofile_read(GrAudioFile* f, GrScope* s) {
+    const float* in;
+    const int64_t frames = gr_audiofile_next(f, &in);
+    if (frames <= 0 || !in) return frames;
+    const int keep = gr_scope_channels(s);
+    if (keep == f->ch) { gr_scope_push(s, in, frames); return frames; }
+    /* The first channels the history keeps */
+    const size_t need = (size_t)frames * (size_t)keep;
+    if (need > f->tmp_cap) {
+        float* n = (float*)realloc(f->tmp, need * sizeof(float));
+        if (!n) return frames;
+        f->tmp = n;
+        f->tmp_cap = need;
     }
-    if (b) b->lpVtbl->Release(b);
-    sm->lpVtbl->Release(sm);
-    return got;
+    for (int64_t i = 0; i < frames; ++i)
+        for (int c = 0; c < keep; ++c) f->tmp[i * keep + c] = c < f->ch ? in[i * f->ch + c] : 0.0f;
+    gr_scope_push(s, f->tmp, frames);
+    return frames;
 }

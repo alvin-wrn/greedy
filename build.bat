@@ -36,6 +36,9 @@ set "BASESRC="
 for %%f in (src\base\*.c) do set "BASESRC=!BASESRC! "%%f""
 gcc %CFLAGS% -Wno-missing-field-initializers -o build\gr_busbench.exe tools\gr_busbench.c src\asio\gr_buses.c !BASESRC! -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
 echo build\gr_busbench.exe
+rem What a contained fault does, and what is never contained (tools\gr_faulttest.c)
+gcc %CFLAGS% -Wno-missing-field-initializers -o build\gr_faulttest.exe tools\gr_faulttest.c !BASESRC! -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion || exit /b 1
+echo build\gr_faulttest.exe
 rem The latency solver's bench (tools\gr_latbench.c): a production worked by hand, then big graphs timed
 gcc %CFLAGS% -o build\gr_latbench.exe tools\gr_latbench.c src\engine\gr_latency.c src\base\gr_clock.c || exit /b 1
 echo build\gr_latbench.exe
@@ -58,7 +61,7 @@ rem The mixer's checks with every clock simulated, no audio device, and its timi
 gcc %CFLAGS% -o build\gr_mixtest.exe tools\gr_mixtest.c src\engine\gr_mixer.c src\dsp\gr_dsp.c src\dsp\gr_fft.c src\dsp\gr_eq.c src\dsp\gr_dyn.c src\dsp\gr_limiter.c src\dsp\gr_loudness.c src\dsp\gr_denoise.c src\dsp\gr_strip.c src\dsp\gr_asrc.c src\base\gr_clock.c src\base\gr_mclock.c || exit /b 1
 echo build\gr_mixtest.exe
 rem The mixer's device engine with no device opened: its own clock, a sound file in (tools\gr_mixiotest.c)
-gcc %CFLAGS% -o build\gr_mixiotest.exe tools\gr_mixiotest.c src\engine\gr_mixio.c src\engine\gr_mixer.c src\media\gr_audiopeek.c src\media\gr_audiofile.c src\media\gr_scope.c src\dsp\gr_dsp.c src\dsp\gr_fft.c src\dsp\gr_eq.c src\dsp\gr_dyn.c src\dsp\gr_limiter.c src\dsp\gr_loudness.c src\dsp\gr_denoise.c src\dsp\gr_strip.c src\dsp\gr_asrc.c !BASESRC! -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion -lmfplat -lmfreadwrite -lmfuuid || exit /b 1
+gcc %CFLAGS% -o build\gr_mixiotest.exe tools\gr_mixiotest.c src\engine\gr_mixio.c src\engine\gr_mixer.c src\media\gr_audiopeek.c src\media\gr_audiofile.c src\media\gr_soundread.c src\media\gr_scope.c src\dsp\gr_dsp.c src\dsp\gr_fft.c src\dsp\gr_eq.c src\dsp\gr_dyn.c src\dsp\gr_limiter.c src\dsp\gr_loudness.c src\dsp\gr_denoise.c src\dsp\gr_strip.c src\dsp\gr_asrc.c !BASESRC! -lole32 -luuid -lshell32 -ladvapi32 -luser32 -ldbghelp -lpdh -lversion -lmfplat -lmfreadwrite -lmfuuid || exit /b 1
 echo build\gr_mixiotest.exe
 where i686-w64-mingw32-gcc >nul 2>nul || (echo i686-w64-mingw32-gcc not found: no 32-bit driver & exit /b 0)
 i686-w64-mingw32-gcc -std=c99 -O2 -march=pentium4 -msse2 -mfpmath=sse -Wall -Wextra -Isrc %DEFS% -shared -o bin\GreedyAsio32.dll %DRVSRC% %DRVLIBS% || exit /b 1
